@@ -1998,4 +1998,41 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn video_media_omits_remote_http_thumbnail_and_keeps_local_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_path = dir.path().join("thumb.jpg");
+        std::fs::write(&thumb_path, b"jpg").unwrap();
+
+        let batch = vec![
+            MediaItemPayload::Video {
+                media: MediaRef::Source("https://v/1.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some("https://pbs.twimg.com/thumb.jpg".into()),
+                fallback_url: None,
+            },
+            MediaItemPayload::Video {
+                media: MediaRef::Source("https://v/2.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some(thumb_path.to_string_lossy().into_owned()),
+                fallback_url: None,
+            },
+        ];
+        let built = build_media_group(&batch, Some("cap")).unwrap();
+        match &built[0] {
+            teloxide::types::InputMedia::Video(v) => assert!(
+                v.thumbnail.is_none(),
+                "remote HTTP thumbnail must be omitted from InputMediaVideo"
+            ),
+            other => panic!("expected Video, got {other:?}"),
+        }
+        match &built[1] {
+            teloxide::types::InputMedia::Video(v) => assert!(
+                v.thumbnail.is_some(),
+                "local file thumbnail should still be attached"
+            ),
+            other => panic!("expected Video, got {other:?}"),
+        }
+    }
 }

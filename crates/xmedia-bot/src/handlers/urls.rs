@@ -145,21 +145,11 @@ fn dedupe_urls(urls: Vec<String>) -> Vec<String> {
     out
 }
 
-/// For locally produced media (encoded ugoira MP4) the thumbnail URL is a
-/// hotlink-protected remote URL Telegram may not fetch; let Telegram generate
-/// its own thumbnail instead.
-fn thumbnail_for(media: &Media) -> Option<String> {
-    let url = media.url();
-    if url.starts_with("http://") || url.starts_with("https://") {
-        // An empty thumbnail string (misskey video/gif files without a
-        // thumbnailUrl) must not reach Telegram; let it generate its own.
-        media
-            .thumbnail_url()
-            .map(str::to_string)
-            .filter(|t| !t.is_empty())
-    } else {
-        None
-    }
+/// Telegram Bot API only accepts multipart file uploads (`attach://...`) for
+/// `InputMediaVideo.thumbnail`, not remote HTTP(S) URLs; remote thumbnails are
+/// therefore omitted here so Telegram generates its own video preview cleanly.
+fn thumbnail_for(_media: &Media) -> Option<String> {
+    None
 }
 
 /// The link-cache snapshot of a freshly fetched post: its caption and raw

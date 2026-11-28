@@ -84,11 +84,13 @@ pub(super) fn media_from(
             InputMedia::Animation(media)
         }
     };
-    // The thumbnail comes off the item itself — every caller passed exactly
-    // that, and only a video uses it (Telegram takes it as a separate
-    // upload/URL).
+    // The thumbnail comes off the item itself — only local multipart files are
+    // attached because Telegram Bot API rejects remote HTTP(S) URLs on
+    // `InputMediaVideo.thumbnail`.
     match (item.thumbnail_url(), media) {
-        (Some(thumb), InputMedia::Video(video)) => {
+        (Some(thumb), InputMedia::Video(video))
+            if !thumb.starts_with("http://") && !thumb.starts_with("https://") =>
+        {
             Ok(InputMedia::Video(video.thumbnail(input_file_for(thumb)?)))
         }
         (_, media) => Ok(media),
