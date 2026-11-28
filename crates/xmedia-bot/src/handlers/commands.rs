@@ -674,6 +674,16 @@ pub(crate) async fn execute_command(
                 .await?;
                 return Ok(());
             }
+            if !super::check_user_fetch_limit(
+                ctx,
+                message.chat.id.0,
+                message.id,
+                message.from.as_ref().map(|u| u.id.0 as i64),
+            )
+            .await
+            {
+                return Ok(());
+            }
             let _command_fetch = x_media::site::acquire_command_fetch_slot().await;
             log::info!("test: sending [key={}]", log_key(url));
             url_media(
@@ -696,6 +706,16 @@ pub(crate) async fn execute_command(
                     "Usage: /debug <post url>",
                 )
                 .await?;
+                return Ok(());
+            }
+            if !super::check_user_fetch_limit(
+                ctx,
+                message.chat.id.0,
+                message.id,
+                message.from.as_ref().map(|u| u.id.0 as i64),
+            )
+            .await
+            {
                 return Ok(());
             }
             let _command_fetch = x_media::site::acquire_command_fetch_slot().await;

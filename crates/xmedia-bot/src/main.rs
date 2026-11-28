@@ -155,6 +155,13 @@ async fn main() {
         }
     );
     log::debug!("config: admin ids {:?}", CONFIG.admin_ids);
+    if !CONFIG.allowed_users.is_empty() || !CONFIG.allowed_chats.is_empty() {
+        log::info!(
+            "allowlist: {} user(s), {} chat(s)",
+            CONFIG.allowed_users.len(),
+            CONFIG.allowed_chats.len()
+        );
+    }
 
     // Site login validation before startup repair so invalid credentials
     // disable failing sites before any queued task is re-fetched.

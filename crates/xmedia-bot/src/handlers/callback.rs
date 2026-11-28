@@ -27,6 +27,16 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
         return respond(());
     };
     let ctx = AppContext::from_statics(&bot);
+    if !ctx
+        .config
+        .is_allowed(Some(message.chat().id.0), Some(query.from.id.0 as i64))
+    {
+        let _ = ctx
+            .sender
+            .answer_callback_query(query.id, Some("Not authorized.".to_string()))
+            .await;
+        return respond(());
+    }
     handle_callback(
         &ctx,
         query.id.clone(),

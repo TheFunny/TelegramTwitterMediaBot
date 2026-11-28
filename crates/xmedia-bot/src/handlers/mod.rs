@@ -46,6 +46,33 @@ fn bot_username() -> &'static str {
     BOT_USERNAME.get().map(String::as_str).unwrap_or("")
 }
 
+/// Non-admin per-user fetch throttle: consumes one fetch permit and replies
+/// when exhausted. Returns `false` if throttled.
+pub(crate) async fn check_user_fetch_limit(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    reply_to: MessageId,
+    user_id: Option<i64>,
+) -> bool {
+    let Some(uid) = user_id else {
+        return true;
+    };
+    if ctx.config.admin_ids.contains(&uid) {
+        return true;
+    }
+    if crate::rate_limit::try_acquire_user_fetch(uid).is_some() {
+        let _ = reply(
+            ctx.sender,
+            chat_id,
+            reply_to,
+            "Too many requests — please wait a few seconds and try again.",
+        )
+        .await;
+        return false;
+    }
+    true
+}
+
 /// Reply to a message by id, keeping the reply decoration even if the
 /// original was already deleted.
 pub(crate) async fn reply(
@@ -225,6 +252,14 @@ pub(crate) async fn handle_message(
     bot: &Bot,
     message: Message,
 ) -> Result<(), RequestError> {
+    let user_id = message.from.as_ref().map(|from| from.id.0 as i64);
+    if !ctx.config.is_allowed(Some(message.chat.id.0), user_id) {
+        log::debug!(
+            "ignoring message from unauthorized chat={} user={user_id:?}",
+            message.chat.id
+        );
+        return respond(());
+    }
     let is_private = message.chat.is_private();
     let sender = message
         .from
@@ -284,6 +319,16 @@ pub(crate) async fn handle_message(
             log::debug!("queuing {} supported URL(s): {keys:?}", urls.len());
         }
         for url in urls {
+            if let Some(key) = x_media::site::cache_key(&url)
+                && ctx
+                    .link_cache
+                    .get(&key, ctx.config.link_cache_ttl)
+                    .await
+                    .is_none()
+                && !check_user_fetch_limit(ctx, message.chat.id.0, message.id, user_id).await
+            {
+                break;
+            }
             // Clone out of the lock: the parking_lot guard is !Send and must
             // not be held across the await below.
             let Some(tx) = URL_JOBS.lock().clone() else {
@@ -590,5 +635,49 @@ mod tests {
             caption.encode_utf16().count()
         );
         assert!(caption.ends_with("</b>"), "balanced closing tag: {caption}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allowlist_drops_unauthorized_and_throttles_uncached_link_bursts() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let mut stores = TestStores::new();
+        stores.config_mut().allowed_users = vec![500];
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+
+        let unauthorized: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 1,
+            "date": 0,
+            "chat": { "id": 999, "type": "private" },
+            "from": { "id": 999, "is_bot": false, "first_name": "u" },
+            "text": "/help",
+        }))
+        .unwrap();
+        handle_message(&ctx, &bot, unauthorized).await.unwrap();
+        assert!(
+            sender.calls().is_empty(),
+            "unauthorized user must be ignored"
+        );
+
+        // Authorized non-admin user (unique high user_id so parallel tests do
+        // not share its bucket): 10 uncached links pass, 11th triggers reply.
+        let allowed_link = |idx: i32| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "message_id": idx,
+                "date": 0,
+                "chat": { "id": 500, "type": "private" },
+                "from": { "id": 500, "is_bot": false, "first_name": "u" },
+                "text": "https://x.com/u/status/1",
+                "entities": [{ "type": "url", "offset": 0, "length": 24 }],
+            }))
+            .unwrap()
+        };
+        for i in 1..=10 {
+            handle_message(&ctx, &bot, allowed_link(i)).await.unwrap();
+        }
+        assert!(sender.messages().is_empty());
+        handle_message(&ctx, &bot, allowed_link(11)).await.unwrap();
+        assert_eq!(sender.messages().len(), 1);
+        assert!(sender.messages()[0].contains("Too many requests"));
     }
 }

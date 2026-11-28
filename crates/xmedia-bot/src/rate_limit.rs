@@ -26,6 +26,11 @@ const REFILL_PER_SEC: f64 = 20.0 / 60.0;
 const GLOBAL_CAPACITY: f64 = 30.0;
 const GLOBAL_REFILL_PER_SEC: f64 = 30.0;
 
+/// Per-user fetch budget: prevents a single user from starving `FETCH_SLOTS`
+/// with rapid bursts of uncached links, `/test`, `/debug`, or inline fetches.
+const USER_FETCH_CAPACITY: f64 = 10.0;
+const USER_FETCH_REFILL_PER_SEC: f64 = 10.0 / 60.0;
+
 struct State {
     /// Current token balance; may go negative (debt from an acquire larger
     /// than the capacity, repaid by subsequent refills).
@@ -91,6 +96,22 @@ impl TokenBucket {
         tokio::time::sleep(Duration::from_secs_f64(wait)).await;
     }
 
+    /// Non-blocking check-and-consume: consumes `n` tokens and returns `None`
+    /// when available; otherwise leaves the balance untouched and returns how
+    /// long until `n` tokens are refilled.
+    pub fn try_acquire(&self, n: f64) -> Option<Duration> {
+        let mut state = self.state.lock();
+        self.refill(&mut state);
+        if state.tokens >= n {
+            state.tokens -= n;
+            None
+        } else {
+            Some(Duration::from_secs_f64(
+                (n - state.tokens) / self.refill_per_sec,
+            ))
+        }
+    }
+
     /// Current balance, refilled to now.
     fn balance(&self) -> f64 {
         let mut state = self.state.lock();
@@ -137,16 +158,40 @@ pub async fn acquire_global(n: f64) {
     GLOBAL_LIMITER.acquire(n).await;
 }
 
-/// Drops limiters that are idle (refilled to capacity, so the chat has not
-/// sent recently) and are not still held by an in-flight sender. The map
-/// would otherwise keep one bucket per chat that ever sent media, forever.
-/// Called from the periodic sweep; returns how many were dropped.
-pub fn prune_idle() -> usize {
-    let mut limiters = LIMITERS.lock();
+/// Per-user fetch buckets, created on first uncached fetch.
+static USER_FETCH_LIMITERS: LazyLock<Mutex<HashMap<i64, Arc<TokenBucket>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Checks and consumes one fetch permit for `user_id`. Returns `None` when
+/// allowed, or `Some(wait)` when the user has exhausted their fetch burst.
+pub fn try_acquire_user_fetch(user_id: i64) -> Option<Duration> {
+    let bucket = USER_FETCH_LIMITERS
+        .lock()
+        .entry(user_id)
+        .or_insert_with(|| {
+            Arc::new(TokenBucket::new(
+                USER_FETCH_CAPACITY,
+                USER_FETCH_REFILL_PER_SEC,
+            ))
+        })
+        .clone();
+    bucket.try_acquire(1.0)
+}
+
+fn prune_map(map: &Mutex<HashMap<i64, Arc<TokenBucket>>>) -> usize {
+    let mut limiters = map.lock();
     let before = limiters.len();
     // Lock order map → bucket, the only order taken anywhere.
     limiters.retain(|_, bucket| Arc::strong_count(bucket) > 1 || !bucket.is_idle());
     before - limiters.len()
+}
+
+/// Drops limiters that are idle (refilled to capacity, so the chat/user has
+/// not sent recently) and are not still held by an in-flight sender. The map
+/// would otherwise keep one bucket per chat or user forever. Called from the
+/// periodic sweep; returns how many were dropped.
+pub fn prune_idle() -> usize {
+    prune_map(&LIMITERS) + prune_map(&USER_FETCH_LIMITERS)
 }
 
 #[cfg(test)]
@@ -228,5 +273,28 @@ mod tests {
         assert!(limiters.contains_key(&9_001), "held bucket pruned");
         assert!(!limiters.contains_key(&9_002), "idle unheld bucket kept");
         assert!(limiters.contains_key(&9_003), "indebted bucket pruned");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn try_acquire_throttles_without_debt_and_recovers_after_refill() {
+        let bucket = TokenBucket::new(2.0, 1.0);
+        assert!(bucket.try_acquire(1.0).is_none());
+        assert!(bucket.try_acquire(1.0).is_none());
+        let wait = bucket.try_acquire(1.0).expect("burst exhausted");
+        assert!(wait >= Duration::from_millis(999), "wait={wait:?}");
+        // Must stay non-negative (does not borrow into debt).
+        assert!(bucket.tokens() >= 0.0);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(bucket.try_acquire(1.0).is_none());
+
+        // Per-user helper enforces burst and is pruned once refilled & idle.
+        for _ in 0..10 {
+            assert!(try_acquire_user_fetch(99_001).is_none());
+        }
+        assert!(try_acquire_user_fetch(99_001).is_some());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(prune_idle() >= 1);
+        assert!(!USER_FETCH_LIMITERS.lock().contains_key(&99_001));
     }
 }

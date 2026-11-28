@@ -133,6 +133,9 @@ static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
 
 pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
     let ctx = AppContext::from_statics(&bot);
+    if !ctx.config.is_allowed(None, Some(query.from.id.0 as i64)) {
+        return answer(ctx.sender, query.id, Vec::new()).await;
+    }
     let trimmed = query.query.trim();
     if trimmed.is_empty() {
         return answer_inline_query(&ctx, query).await.map(|_| ());
@@ -226,6 +229,15 @@ async fn answer_inline_query(
     // skipped outright, so a pixiv link answered empty.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
         return answer_cached(ctx, query.id, &cached).await;
+    }
+    let uid = query.from.id.0 as i64;
+    if x_media::site::supports_inline_fetch(query_text)
+        && !ctx.config.admin_ids.contains(&uid)
+        && crate::rate_limit::try_acquire_user_fetch(uid).is_some()
+    {
+        log::debug!("inline fetch throttled for user={uid}");
+        answer(ctx.sender, query.id, Vec::new()).await?;
+        return Ok(false);
     }
     // No retries: the debounce plus a 1s/2s backoff would outlast the inline
     // query the answer belongs to. Skip sites/embeds that only yield local or

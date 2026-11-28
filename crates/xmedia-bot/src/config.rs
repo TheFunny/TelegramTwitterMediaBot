@@ -9,6 +9,12 @@ use std::time::Duration;
 pub struct Config {
     /// BOT_ADMIN: comma-separated ints; empty when unset.
     pub admin_ids: Vec<i64>,
+    /// ALLOWED_USERS: comma-separated user IDs; empty means unrestricted (unless
+    /// `allowed_chats` is set).
+    pub allowed_users: Vec<i64>,
+    /// ALLOWED_CHATS: comma-separated chat IDs; empty means unrestricted
+    /// (unless `allowed_users` is set).
+    pub allowed_chats: Vec<i64>,
     /// EDIT_MESSAGE_TTL_SECONDS, default 86400 (24h).
     pub edit_message_ttl: Duration,
     /// LINK_CACHE_TTL_SECONDS, default 604800 (7 days).
@@ -26,7 +32,48 @@ pub struct Config {
     pub webhook_secret_token: Option<String>,
 }
 
+fn parse_i64_list_str(raw: &str, name: &str) -> Vec<i64> {
+    let mut bad = Vec::new();
+    let ids: Vec<i64> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| match part.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                bad.push(part);
+                None
+            }
+        })
+        .collect();
+    if !bad.is_empty() {
+        log::warn!("{name}: ignoring {} non-numeric id(s)", bad.len());
+    }
+    ids
+}
+
+fn parse_i64_list(name: &str) -> Vec<i64> {
+    env::var(name)
+        .map(|s| parse_i64_list_str(&s, name))
+        .unwrap_or_default()
+}
+
 impl Config {
+    /// True when the sender/chat may use the bot. When neither allowlist is
+    /// configured, access is open; otherwise bot admins always pass and any
+    /// matching user ID or chat ID is permitted.
+    pub fn is_allowed(&self, chat_id: Option<i64>, user_id: Option<i64>) -> bool {
+        if self.allowed_users.is_empty() && self.allowed_chats.is_empty() {
+            return true;
+        }
+        if user_id.is_some_and(|uid| self.admin_ids.contains(&uid)) {
+            return true;
+        }
+        let user_ok = user_id.is_some_and(|uid| self.allowed_users.contains(&uid));
+        let chat_ok = chat_id.is_some_and(|cid| self.allowed_chats.contains(&cid));
+        user_ok || chat_ok
+    }
+
     pub fn load() -> Config {
         // Fail-fast helpers: a misspelled value must not silently fall back
         // to a default and run with different behavior than the operator
@@ -52,27 +99,9 @@ impl Config {
             })
         }
 
-        let admin_ids = env::var("BOT_ADMIN")
-            .map(|s| {
-                let mut bad = Vec::new();
-                let ids: Vec<i64> = s
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .filter_map(|part| match part.parse::<i64>() {
-                        Ok(id) => Some(id),
-                        Err(_) => {
-                            bad.push(part);
-                            None
-                        }
-                    })
-                    .collect();
-                if !bad.is_empty() {
-                    log::warn!("BOT_ADMIN: ignoring {} non-numeric id(s)", bad.len());
-                }
-                ids
-            })
-            .unwrap_or_default();
+        let admin_ids = parse_i64_list("BOT_ADMIN");
+        let allowed_users = parse_i64_list("ALLOWED_USERS");
+        let allowed_chats = parse_i64_list("ALLOWED_CHATS");
 
         let edit_message_ttl =
             Duration::from_secs(parse_u64("EDIT_MESSAGE_TTL_SECONDS", 24 * 3600));
@@ -97,6 +126,8 @@ impl Config {
 
         Config {
             admin_ids,
+            allowed_users,
+            allowed_chats,
             edit_message_ttl,
             link_cache_ttl,
             caption_quote_text_chars,
@@ -220,5 +251,39 @@ mod tests {
         assert_eq!(blank.webhook_secret_token, None, "blank must read as unset");
         assert_eq!(present.webhook_cert.as_deref(), Some("/x/cert.pem"));
         assert_eq!(present.webhook_secret_token.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn parse_i64_list_handles_negative_chat_ids_and_garbage() {
+        assert_eq!(
+            parse_i64_list_str(" 7 , -100123, bad , 42 ", "ALLOWED_CHATS"),
+            vec![7, -100123, 42]
+        );
+    }
+
+    #[test]
+    fn allowlist_truth_table() {
+        let mut cfg = Config::load();
+        cfg.admin_ids = vec![1];
+        cfg.allowed_users = vec![];
+        cfg.allowed_chats = vec![];
+
+        // Open when both lists are empty.
+        assert!(cfg.is_allowed(Some(-100), Some(99)));
+        assert!(cfg.is_allowed(None, Some(99)));
+
+        // Restricted to users: admin + listed user pass, others fail.
+        cfg.allowed_users = vec![2];
+        assert!(cfg.is_allowed(Some(2), Some(1)));
+        assert!(cfg.is_allowed(None, Some(1)));
+        assert!(cfg.is_allowed(Some(99), Some(2)));
+        assert!(!cfg.is_allowed(Some(99), Some(3)));
+        assert!(!cfg.is_allowed(Some(99), None));
+
+        // Combined user + chat allowlists allow either match.
+        cfg.allowed_chats = vec![-100];
+        assert!(cfg.is_allowed(Some(-100), Some(3)));
+        assert!(!cfg.is_allowed(Some(-200), Some(3)));
+        assert!(!cfg.is_allowed(None, Some(3)));
     }
 }
