@@ -97,6 +97,63 @@ fn escape_concat_path(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "'\\''")
 }
 
+const TARGET_UGOIRA_BYTES: u64 = 45 * 1024 * 1024;
+
+fn ugoira_duration_secs(frames: &[UgoiraFrameModel]) -> f64 {
+    frames
+        .iter()
+        .map(|f| f.delay.max(1) as f64 / 1000.0)
+        .sum::<f64>()
+        .max(0.1)
+}
+
+fn target_ugoira_bitrate_kbps(duration_secs: f64, target_bytes: u64) -> u64 {
+    let duration = duration_secs.max(0.1);
+    (((target_bytes as f64 * 8.0) / duration / 1000.0).floor() as u64).clamp(200, 20_000)
+}
+
+fn encode_ugoira_with_bitrate(
+    list_str: &str,
+    vf: &str,
+    kbps: u64,
+    output_str: &str,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let bitrate_arg = format!("{kbps}k");
+    let maxrate_arg = format!("{}k", kbps * 5 / 4);
+    let bufsize_arg = format!("{}k", kbps * 2);
+    crate::site::run_ffmpeg(
+        &[
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            list_str,
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-b:v",
+            &bitrate_arg,
+            "-maxrate",
+            &maxrate_arg,
+            "-bufsize",
+            &bufsize_arg,
+            "-movflags",
+            "+faststart",
+            output_str,
+        ],
+        timeout,
+    )?;
+    std::fs::metadata(output_str)
+        .map(|m| m.len())
+        .map_err(|e| format!("ugoira mp4 metadata: {e}"))
+}
+
 /// Builds an ffmpeg concat demuxer playlist honoring each ugoira frame's
 /// filename (when present) and individual millisecond delay.
 fn build_ugoira_concat_list(
@@ -438,17 +495,20 @@ impl PixivAPI {
                 std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
 
                 let output = out_dir.path().join("ugoira.mp4");
-                let mut child = std::process::Command::new("ffmpeg")
-                    .args([
+                let list_str = list_path.to_string_lossy().into_owned();
+                let output_str = output.to_string_lossy().into_owned();
+                let timeout = std::time::Duration::from_secs(300);
+                // libx264 needs even dimensions; pixiv ugoira frames can be
+                // odd-sized (e.g. 277x405).
+                crate::site::run_ffmpeg(
+                    &[
                         "-y",
                         "-f",
                         "concat",
                         "-safe",
                         "0",
                         "-i",
-                        &list_path.to_string_lossy(),
-                        // libx264 needs even dimensions; pixiv ugoira frames can
-                        // be odd-sized (e.g. 277x405).
+                        &list_str,
                         "-vf",
                         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                         "-c:v",
@@ -457,33 +517,45 @@ impl PixivAPI {
                         "yuv420p",
                         "-movflags",
                         "+faststart",
-                        &output.to_string_lossy(),
-                    ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-                loop {
-                    match child
-                        .try_wait()
-                        .map_err(|e| format!("ffmpeg wait failed: {e}"))?
-                    {
-                        Some(status) => {
-                            if !status.success() {
-                                return Err(format!("ffmpeg exited with {status}"));
-                            }
-                            break;
+                        &output_str,
+                    ],
+                    timeout,
+                )?;
+                let encoded_size = std::fs::metadata(&output)
+                    .map_err(|e| format!("ugoira mp4 metadata: {e}"))?
+                    .len();
+                if encoded_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                    let duration_secs = ugoira_duration_secs(&frames);
+                    let kbps = target_ugoira_bitrate_kbps(duration_secs, TARGET_UGOIRA_BYTES);
+                    let fit_output = out_dir.path().join("ugoira_fit.mp4");
+                    let fit_str = fit_output.to_string_lossy().into_owned();
+                    let fit_size = encode_ugoira_with_bitrate(
+                        &list_str,
+                        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        kbps,
+                        &fit_str,
+                        timeout,
+                    )?;
+                    if fit_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                        std::fs::rename(&fit_output, &output)
+                            .map_err(|e| format!("ugoira mp4 rename: {e}"))?;
+                    } else {
+                        let _ = std::fs::remove_file(&fit_output);
+                        let half_size = encode_ugoira_with_bitrate(
+                            &list_str,
+                            "scale=trunc(iw/4)*2:trunc(ih/4)*2",
+                            (kbps * 7 / 10).max(200),
+                            &output_str,
+                            timeout,
+                        )?;
+                        if half_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                            return Err(
+                                "ugoira mp4 exceeds Telegram 50 MiB upload limit".to_string()
+                            );
                         }
-                        None if std::time::Instant::now() >= deadline => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err("ffmpeg exceeded 300s".to_string());
-                        }
-                        None => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
                 }
-                Ok((output.to_string_lossy().into_owned(), out_dir))
+                Ok((output_str, out_dir))
             })
             .await
             .map_err(|e| {
@@ -733,5 +805,36 @@ mod tests {
             map_detail_error(PixivError::Status(403)),
             FetchError::Pixiv(PixivError::Status(403))
         ));
+    }
+
+    #[test]
+    fn ugoira_duration_and_target_bitrate_stay_within_bounds() {
+        let frames = vec![
+            UgoiraFrameModel {
+                file: "000000.jpg".into(),
+                delay: 0,
+            },
+            UgoiraFrameModel {
+                file: "000001.jpg".into(),
+                delay: 500,
+            },
+            UgoiraFrameModel {
+                file: "000002.jpg".into(),
+                delay: 1500,
+            },
+        ];
+        // Zero-delay frame is clamped to >=1ms so total is 2.001s.
+        let duration = ugoira_duration_secs(&frames);
+        assert!((duration - 2.001).abs() < 1e-6);
+
+        // Very short clip clamps upward to the 20_000 kbps cap.
+        assert_eq!(target_ugoira_bitrate_kbps(1.0, TARGET_UGOIRA_BYTES), 20_000);
+        // 100s clip for 45 MiB => 45 * 1024 * 1024 * 8 / 100 / 1000 = 3774 kbps.
+        assert_eq!(target_ugoira_bitrate_kbps(100.0, TARGET_UGOIRA_BYTES), 3774);
+        // Very long clip floors at 200 kbps.
+        assert_eq!(
+            target_ugoira_bitrate_kbps(10_000.0, TARGET_UGOIRA_BYTES),
+            200
+        );
     }
 }
