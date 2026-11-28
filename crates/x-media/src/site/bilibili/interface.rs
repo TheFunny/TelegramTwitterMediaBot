@@ -72,14 +72,10 @@ static COOKIE: LazyLock<Option<String>> = LazyLock::new(|| {
         .filter(|s| !s.is_empty())
 });
 
-/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. The outer `Option`
-/// is "an attempt has been made", the inner one "it produced a cookie": a
-/// failed attempt is remembered too, since it arrives at the request path as
-/// no cookie either way. Caching only success meant every later post asked the
-/// fingerprint endpoint again — one extra round trip per post, and on a
-/// flagged IP the endpoint is what fails.
-static BUVID: LazyLock<tokio::sync::Mutex<Option<Option<String>>>> =
-    LazyLock::new(Default::default);
+/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Only a successful
+/// fetch is cached so a transient startup/network hiccup can recover on a later
+/// request while avoiding extra round trips once cookies are obtained.
+static BUVID: LazyLock<tokio::sync::Mutex<Option<String>>> = LazyLock::new(Default::default);
 
 /// Registry entry for the bilibili adapter (see [`crate::site::Site`]).
 pub struct BilibiliSite;
@@ -154,19 +150,20 @@ async fn cookie() -> Option<String> {
         // behind one round trip.
         let cached = BUVID.lock().await;
         if let Some(cookie) = cached.as_ref() {
-            return cookie.clone();
+            return Some(cookie.clone());
         }
     }
     let fetched = match fetch_buvid().await {
-        Ok(cookie) => cookie,
+        Ok(Some(cookie)) => cookie,
+        Ok(None) => return None,
         Err(e) => {
             log::debug!("bilibili fingerprint unavailable: {e}");
-            None
+            return None;
         }
     };
     // A caller that got there first wins (`get_or_insert`): two requests racing
     // the first time cost a duplicate fingerprint call, never a wrong cookie.
-    BUVID.lock().await.get_or_insert(fetched).clone()
+    Some(BUVID.lock().await.get_or_insert(fetched).clone())
 }
 
 /// Fetches the device cookies bilibili hands to any visitor. The result is
@@ -174,6 +171,9 @@ async fn cookie() -> Option<String> {
 /// requests go out without a cookie.
 async fn fetch_buvid() -> Result<Option<String>, FetchError> {
     let response = crate::site::CLIENT.get(SPI_URL).send().await?;
+    if !response.status().is_success() {
+        return Err(crate::site::status_error("bilibili", &response));
+    }
     let fingerprint: model::Fingerprint = crate::site::response_json(response, "bilibili").await?;
     Ok(buvid_cookie(&fingerprint))
 }
@@ -443,10 +443,12 @@ fn own_media(item: &model::Item) -> Vec<Media> {
 /// is an animation rather than a photo.
 fn image(url: &str) -> Option<Media> {
     let url = to_https(url);
-    if !url.starts_with("https://") {
+    let parsed = url::Url::parse(&url).ok()?;
+    if parsed.scheme() != "https" {
         return None;
     }
-    Some(if url.ends_with(".gif") {
+    let path = parsed.path();
+    Some(if path.to_ascii_lowercase().ends_with(".gif") {
         Media::Animated {
             url,
             // Left empty on purpose: the `@518w.jpg` variant is unverified for
@@ -454,9 +456,15 @@ fn image(url: &str) -> Option<Media> {
             thumbnail_url: String::new(),
         }
     } else {
+        let thumbnail_url = if path.contains('@') {
+            url.clone()
+        } else {
+            let mut thumb = parsed.clone();
+            thumb.set_path(&format!("{path}{THUMB_SUFFIX}"));
+            thumb.to_string()
+        };
         Media::Illustration {
-            // Written before `url` moves so the formatting borrows it.
-            thumbnail_url: Some(format!("{url}{THUMB_SUFFIX}")),
+            thumbnail_url: Some(thumbnail_url),
             url,
             fallback_url: None,
         }
@@ -1008,5 +1016,23 @@ mod tests {
             }
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn image_handles_uppercase_gif_queries_and_existing_resize_suffix() {
+        assert!(matches!(
+            image("http://i0.hdslb.com/bfs/new_dyn/a.GIF?w=100"),
+            Some(Media::Animated { url, .. }) if url == "https://i0.hdslb.com/bfs/new_dyn/a.GIF?w=100"
+        ));
+        assert!(matches!(
+            image("https://i0.hdslb.com/bfs/new_dyn/b.jpg?x=1"),
+            Some(Media::Illustration { thumbnail_url: Some(t), .. })
+                if t == "https://i0.hdslb.com/bfs/new_dyn/b.jpg@518w.jpg?x=1"
+        ));
+        assert!(matches!(
+            image("https://i0.hdslb.com/bfs/new_dyn/c.jpg@100w.jpg"),
+            Some(Media::Illustration { thumbnail_url: Some(t), .. })
+                if t == "https://i0.hdslb.com/bfs/new_dyn/c.jpg@100w.jpg"
+        ));
     }
 }

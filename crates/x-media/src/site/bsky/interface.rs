@@ -122,7 +122,7 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
 pub fn cache_key(url: &str) -> Option<String> {
     PATTERN
         .captures(url)
-        .map(|caps| format!("bsky:{}/{}", &caps[1], &caps[2]))
+        .map(|caps| format!("bsky:{}/{}", caps[1].to_ascii_lowercase(), &caps[2]))
 }
 
 /// Segments fetched (and written) at once while remuxing an HLS video. Small
@@ -380,8 +380,15 @@ impl Post {
         match json.thread {
             model::Thread::Post { post } => {
                 let text = post.record.text;
-                let author = post.author.display_name.unwrap_or_default();
                 let author_id = post.author.handle;
+                let author = post
+                    .author
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&author_id)
+                    .to_string();
                 let mut media = vec![];
                 if let Some(embed) = post.embed {
                     let embed = match embed {
@@ -553,9 +560,11 @@ mod tests {
         assert_eq!(fetched.content, "hello <world>");
         assert_eq!(fetched.media.len(), 1);
         assert!(!fetched.sensitive);
-        // display_name absent -> empty fallback
+        // display_name absent -> falls back to handle
         assert!(
-            fetched.caption.contains("</a>: hello &lt;world&gt;"),
+            fetched
+                .caption
+                .contains(">user.bsky.social</a>: hello &lt;world&gt;"),
             "caption: {}",
             fetched.caption
         );
@@ -705,5 +714,29 @@ mod tests {
         assert!(!fetched.caption.is_empty());
         assert!(!fetched.media.is_empty(), "expected photos in {url}");
         assert!(fetched.sensitive, "expected a label on {url}");
+    }
+
+    #[test]
+    fn normalizes_cache_key_handle_case_and_falls_back_missing_display_name() {
+        assert_eq!(
+            cache_key("https://bsky.app/profile/Alice.Bsky.Social/post/3abc"),
+            Some("bsky:alice.bsky.social/3abc".to_string())
+        );
+
+        let missing_name = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "alice.bsky.social", "displayName": "   " },
+                "record": { "$type": "app.bsky.feed.post", "text": "hi" }
+            }
+        }));
+        let fetched: Fetched = Post::from_json(&missing_name.to_string(), "3abc".into())
+            .unwrap()
+            .into();
+        assert!(
+            fetched.caption.contains(">alice.bsky.social</a>"),
+            "missing/blank displayName should fall back to handle: {}",
+            fetched.caption
+        );
     }
 }

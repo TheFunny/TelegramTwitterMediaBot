@@ -105,7 +105,16 @@ impl From<model::Note> for Fetched {
             .filter(|n| !n.is_empty())
             .unwrap_or(&content.user.username)
             .to_string();
-        let author_url = format!("https://misskey.io/@{}", content.user.username);
+        let host = content
+            .user
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c == '/'));
+        let author_url = match host {
+            Some(host) => format!("https://misskey.io/@{}@{host}", content.user.username),
+            None => format!("https://misskey.io/@{}", content.user.username),
+        };
         let cw = content.cw.as_deref().unwrap_or_default();
         // Notes carry hashtags inline in the text (no structured tags array);
         // a CW note gets the marker prefixed so recipients see the spoiler.
@@ -347,5 +356,32 @@ mod tests {
         assert_eq!(fetched.media.len(), 1);
         assert!(fetched.sensitive);
         assert!(!fetched.caption.is_empty());
+    }
+
+    #[test]
+    fn federated_author_url_includes_host_while_local_does_not() {
+        let mut federated = base_note();
+        federated["user"] = serde_json::json!({
+            "name": "Fed",
+            "username": "alice",
+            "host": "mastodon.social"
+        });
+        let fed_fetched: Fetched = note_json(federated).into();
+        assert!(
+            fed_fetched
+                .caption
+                .contains("https://misskey.io/@alice@mastodon.social"),
+            "{}",
+            fed_fetched.caption
+        );
+
+        let local_fetched: Fetched = note_json(base_note()).into();
+        assert!(
+            local_fetched
+                .caption
+                .contains("https://misskey.io/@donyan47897\""),
+            "{}",
+            local_fetched.caption
+        );
     }
 }

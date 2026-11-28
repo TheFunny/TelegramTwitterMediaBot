@@ -19,6 +19,8 @@ pub(crate) struct Note {
 pub(crate) struct User {
     pub(crate) name: Option<String>,
     pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) host: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
