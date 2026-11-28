@@ -183,6 +183,14 @@ impl LinkCache {
             )
             .await
     }
+
+    pub async fn count(&self) -> i64 {
+        self.pool
+            .with_conn_or(log::Level::Warn, "link cache count failed", -1, |conn| {
+                conn.query_row("SELECT COUNT(*) FROM link_cache", [], |row| row.get(0))
+            })
+            .await
+    }
 }
 
 #[cfg(test)]

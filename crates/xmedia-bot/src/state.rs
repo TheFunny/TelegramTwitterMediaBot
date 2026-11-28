@@ -316,6 +316,22 @@ impl ChatStore {
     pub async fn wal_checkpoint(&self) -> Option<(i64, i64, i64)> {
         self.pool.wal_checkpoint().await
     }
+
+    pub async fn db_healthy(&self) -> bool {
+        self.pool.health_check().await
+    }
+
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.cache.lock().len(), self.locks.lock().len())
+    }
+
+    pub async fn live_edit_count(&self) -> i64 {
+        self.pool
+            .with_conn_or(log::Level::Warn, "edit_messages count failed", -1, |conn| {
+                conn.query_row("SELECT COUNT(*) FROM edit_messages", [], |row| row.get(0))
+            })
+            .await
+    }
 }
 
 #[cfg(test)]

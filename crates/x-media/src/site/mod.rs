@@ -736,6 +736,30 @@ pub fn site_ids() -> Vec<&'static str> {
     SITES.iter().map(|site| site.id()).collect()
 }
 
+/// `(site_id, enabled)` for every registered site in dispatch order.
+pub fn site_statuses() -> Vec<(&'static str, bool)> {
+    SITES
+        .iter()
+        .map(|site| (site.id(), site.enabled()))
+        .collect()
+}
+
+pub fn twitter_auth_enabled() -> bool {
+    twitter::auth_enabled()
+}
+
+pub fn bilibili_cookie_configured() -> bool {
+    bilibili::cookie_configured()
+}
+
+pub fn pixiv_configured() -> bool {
+    pixiv::is_configured()
+}
+
+pub async fn recheck_pixiv() -> Result<(), String> {
+    pixiv::recheck().await.map_err(|e| e.to_string())
+}
+
 /// Runs every enabled site's startup validation and returns the failures
 /// (site id + message). The caller logs / notifies; failing sites disable
 /// themselves (pixiv disables on a bad token).

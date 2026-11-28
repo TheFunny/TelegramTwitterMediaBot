@@ -80,6 +80,17 @@ pub async fn start_url_workers() {
     *URL_WORKER_HANDLES.lock() = Some(handles);
 }
 
+/// `(running, queued_jobs)` for `/status` and `/health`.
+pub fn status() -> (bool, usize) {
+    let running = !URL_STOP.load(std::sync::atomic::Ordering::Relaxed);
+    let queued = URL_JOBS
+        .lock()
+        .as_ref()
+        .map(|tx| tx.max_capacity().saturating_sub(tx.capacity()))
+        .unwrap_or(0);
+    (running && URL_JOBS.lock().is_some(), queued)
+}
+
 /// Stops the URL workers: sets the stop flag, drops the job channel (so
 /// workers blocked in \`recv()\` wake with \`None\` and exit) and awaits the
 /// worker tasks. Each worker finishes its in-flight job first; jobs still

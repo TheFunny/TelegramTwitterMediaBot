@@ -267,6 +267,7 @@ async fn dispatch_send(
             message: err_message,
             task,
         }) => {
+            crate::telemetry::record_send_error(&err_message);
             send::settle_task(ctx, &task, send::Settled::Failed).await;
             log::error!(
                 "send for [key={}] chat={chat_id} failed permanently after {ms}ms: {err_message}",
@@ -642,10 +643,15 @@ async fn url_media_inner(
         }
         // Retries exhausted: notify the user (Rust-only requirement 3).
         Err(e) => {
+            let err_text = e.to_string();
+            let site = x_media::site::cache_key(url)
+                .and_then(|k| k.split(':').next().map(str::to_string))
+                .unwrap_or_else(|| "unknown".into());
+            crate::telemetry::record_fetch_error(&site, &err_text);
             log::error!(
                 "fetch [key={}]: {}",
                 log_key(url),
-                super::log_escape(&e.to_string())
+                super::log_escape(&err_text)
             );
             let _ = reply(ctx.sender, chat_id, reply_to, fetch_error_message(e)).await;
         }

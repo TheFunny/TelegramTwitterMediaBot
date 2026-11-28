@@ -593,6 +593,7 @@ pub(crate) async fn dead_letter_notify(
     payload: serde_json::Value,
     message: String,
 ) {
+    crate::telemetry::record_send_error(&message);
     // A dead-lettered task never runs again, and the queue dead-letters retry
     // exhaustion itself (the handler is not called again), so this is the only
     // place that sees the final payload.

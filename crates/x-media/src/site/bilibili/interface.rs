@@ -72,6 +72,10 @@ static COOKIE: LazyLock<Option<String>> = LazyLock::new(|| {
         .filter(|s| !s.is_empty())
 });
 
+pub(crate) fn cookie_configured() -> bool {
+    COOKIE.is_some()
+}
+
 /// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Only a successful
 /// fetch is cached so a transient startup/network hiccup can recover on a later
 /// request while avoiding extra round trips once cookies are obtained.

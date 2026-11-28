@@ -40,6 +40,10 @@ pub(crate) enum Command {
     Settings,
     #[command(description = "Show chat state (debug; admin only)")]
     BotDict,
+    #[command(description = "Show bot runtime status (admin only)")]
+    Status,
+    #[command(description = "Re-validate and re-enable Pixiv (admin only)")]
+    RecheckPixiv,
     #[command(
         description = "Set site caption format (- to reset)",
         parse_with = parse_arg_remainder
@@ -515,6 +519,29 @@ pub(crate) async fn execute_command(
             let text = cap_text(debug, MAX_DEBUG_DUMP_CHARS);
             reply(ctx.sender, message.chat.id.0, message.id, text).await?;
         }
+        Command::Status => {
+            if require_admin(ctx, message).await?.is_none() {
+                return Ok(());
+            }
+            let text = build_status_report(ctx).await;
+            reply(ctx.sender, message.chat.id.0, message.id, text).await?;
+        }
+        Command::RecheckPixiv => {
+            let Some(sender_id) = require_admin(ctx, message).await? else {
+                return Ok(());
+            };
+            let text = match x_media::site::recheck_pixiv().await {
+                Ok(()) => {
+                    log::info!("pixiv re-enabled by admin {sender_id}");
+                    "Pixiv token validated; Pixiv support is enabled.".to_string()
+                }
+                Err(e) => {
+                    log::warn!("pixiv recheck failed (requested by {sender_id}): {e}");
+                    format!("Pixiv recheck failed: {e}")
+                }
+            };
+            reply(ctx.sender, message.chat.id.0, message.id, text).await?;
+        }
         Command::SetFormat(arg) => {
             if !require_chat_admin(ctx, bot, message).await? {
                 return Ok(());
@@ -871,6 +898,85 @@ async fn require_admin(
 /// `"y"` for one, `"ies"` for anything else — "1 entry" / "2 entries".
 fn plural(n: usize) -> &'static str {
     if n == 1 { "y" } else { "ies" }
+}
+
+async fn build_status_report(ctx: &AppContext<'_>) -> String {
+    let db_ok = ctx.chat_store.db_healthy().await;
+    let queue_state = crate::queue_state_label();
+    let (pending, in_progress, done) = ctx.task_queue.counts().await;
+    let (workers_running, workers_queued) = super::url_worker_status();
+    let cache_entries = ctx.link_cache.count().await;
+    let (chat_cache, chat_locks) = ctx.chat_store.cache_stats();
+    let live_edits = ctx.chat_store.live_edit_count().await;
+    let (chat_buckets, user_buckets) = crate::rate_limit::bucket_counts();
+    let inline_states = super::inline_state_count();
+    let sites = x_media::site::site_statuses();
+    let twitter_auth = x_media::site::twitter_auth_enabled();
+    let bilibili_cookie = x_media::site::bilibili_cookie_configured();
+    let pixiv_configured = x_media::site::pixiv_configured();
+    let tel = crate::telemetry::snapshot();
+
+    let mut lines = vec![
+        format!("Uptime: {}s", tel.uptime_secs),
+        format!("DB: {}", if db_ok { "ok" } else { "error" }),
+        format!("Queue ({queue_state}): pending={pending}, in_progress={in_progress}, done={done}"),
+        format!(
+            "URL workers: {}, queued={workers_queued}",
+            if workers_running {
+                "running"
+            } else {
+                "stopped"
+            }
+        ),
+    ];
+
+    let site_summary: Vec<String> = sites
+        .into_iter()
+        .map(|(id, enabled)| match id {
+            "twitter" => format!(
+                "twitter({}{})",
+                if enabled { "on" } else { "off" },
+                if twitter_auth { "+auth" } else { "" }
+            ),
+            "pixiv" => format!(
+                "pixiv({})",
+                if !pixiv_configured {
+                    "unconfigured"
+                } else if enabled {
+                    "on"
+                } else {
+                    "disabled"
+                }
+            ),
+            "bilibili" => format!(
+                "bilibili({}{})",
+                if enabled { "on" } else { "off" },
+                if bilibili_cookie { "+cookie" } else { "" }
+            ),
+            other => format!("{other}({})", if enabled { "on" } else { "off" }),
+        })
+        .collect();
+    lines.push(format!("Sites: {}", site_summary.join(", ")));
+    lines.push(format!(
+        "Caches: links={cache_entries}, chats={chat_cache}, locks={chat_locks}, edits={live_edits}, inline={inline_states}"
+    ));
+    lines.push(format!(
+        "Rate limiters: chat={chat_buckets}, user_fetch={user_buckets}"
+    ));
+    lines.push(format!(
+        "Errors: fetch={}, send={}",
+        tel.fetch_errors, tel.send_errors
+    ));
+    if !tel.recent.is_empty() {
+        lines.push("Recent errors:".to_string());
+        for err in tel.recent.iter().rev().take(5) {
+            lines.push(format!(
+                "  [{}] {}: {}",
+                err.timestamp, err.component, err.detail
+            ));
+        }
+    }
+    cap_text(lines.join("\n"), MAX_SETTINGS_CHARS)
 }
 
 /// Bot profile texts (Bot API `setMyDescription` / `setMyShortDescription`):
@@ -1586,6 +1692,8 @@ mod tests {
                 matches!(c, Command::RemoveForwardChannel)
             }),
             ("/bot_dict", |c| matches!(c, Command::BotDict)),
+            ("/status", |c| matches!(c, Command::Status)),
+            ("/recheck_pixiv", |c| matches!(c, Command::RecheckPixiv)),
             (
                 "/set_forward_channel @a_channel",
                 |c| matches!(c, Command::SetForwardChannel(a) if a == "@a_channel"),
@@ -1631,6 +1739,14 @@ mod tests {
                 Err(e) => panic!("{text} did not parse: {e}"),
             }
         }
+        assert!(matches!(
+            Command::parse("/status@mybot", "mybot"),
+            Ok(Command::Status)
+        ));
+        assert!(matches!(
+            Command::parse("/recheck_pixiv@mybot", "mybot"),
+            Ok(Command::RecheckPixiv)
+        ));
     }
 
     #[test]
@@ -1984,5 +2100,37 @@ mod tests {
             let member: teloxide::types::ChatMember = serde_json::from_value(val).unwrap();
             assert_eq!(super::is_chat_admin_member(&member), expected, "{member:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_and_recheck_pixiv_are_admin_only_and_report_state() {
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![42];
+        let bot = teloxide::Bot::new("0:unused");
+
+        // Non-admin rejected for both /status and /recheck_pixiv.
+        let non_admin = message_from(1, "/status");
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let ctx = stores.ctx(&sender);
+        execute_command(&ctx, &bot, &non_admin, Command::Status)
+            .await
+            .unwrap();
+        execute_command(&ctx, &bot, &non_admin, Command::RecheckPixiv)
+            .await
+            .unwrap();
+        assert_eq!(sender.messages(), vec!["Admin only.", "Admin only."]);
+
+        // Admin receives structured runtime status.
+        let admin = message_from(42, "/status");
+        let admin_sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let admin_ctx = stores.ctx(&admin_sender);
+        execute_command(&admin_ctx, &bot, &admin, Command::Status)
+            .await
+            .unwrap();
+        let report = &admin_sender.messages()[0];
+        assert!(report.contains("DB: ok"), "{report}");
+        assert!(report.contains("Queue ("), "{report}");
+        assert!(report.contains("Sites:"), "{report}");
+        assert!(report.contains("Errors:"), "{report}");
     }
 }

@@ -406,6 +406,32 @@ impl PersistentTaskQueue {
             )
             .await
     }
+
+    /// `(pending, in_progress, done)` counts for admin `/status`.
+    pub async fn counts(&self) -> (i64, i64, i64) {
+        self.pool
+            .with_conn_or(log::Level::Warn, "queue counts query failed", (0, 0, 0), |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT status, COUNT(*) FROM tasks WHERE status IN ('pending', 'in_progress', 'done') GROUP BY status",
+                )?;
+                let mut pending = 0i64;
+                let mut in_progress = 0i64;
+                let mut done = 0i64;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let status: String = row.get(0)?;
+                    let count: i64 = row.get(1)?;
+                    match status.as_str() {
+                        "pending" => pending = count,
+                        "in_progress" => in_progress = count,
+                        "done" => done = count,
+                        _ => {}
+                    }
+                }
+                Ok((pending, in_progress, done))
+            })
+            .await
+    }
 }
 
 /// Last-resort terminal state for a row whose `DELETE` would not go through:

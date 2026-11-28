@@ -592,9 +592,25 @@ pub fn enabled() -> bool {
     !DISABLED.load(Ordering::Relaxed) && refresh_token_from_env().is_some()
 }
 
-/// Permanently disables pixiv until the next process start.
+pub fn is_configured() -> bool {
+    refresh_token_from_env().is_some()
+}
+
+/// Permanently disables pixiv until the next process start (or `/recheck_pixiv`).
 pub fn disable() {
     DISABLED.store(true, Ordering::Relaxed);
+}
+
+/// Clears any cached token, re-exchanges `PIXIV_REFRESH_TOKEN`, and re-enables
+/// Pixiv on success.
+pub async fn recheck() -> Result<(), PixivError> {
+    let Some(client) = PIXIV_CLIENT.as_ref() else {
+        return Err(PixivError::NoAuth);
+    };
+    *client.access_token.lock().await = None;
+    client.get_access_token().await?;
+    DISABLED.store(false, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Forces the refresh-token → access-token exchange now, surfacing invalid

@@ -120,6 +120,13 @@ impl DbPool {
         })
         .await
     }
+
+    /// Cheap connectivity check for `/status` and `/health`.
+    pub async fn health_check(&self) -> bool {
+        self.with_conn(|conn| conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)))
+            .await
+            .is_ok_and(|v| v == 1)
+    }
 }
 
 impl PoolInner {

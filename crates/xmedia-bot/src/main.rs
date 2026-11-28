@@ -19,9 +19,24 @@ mod queue;
 mod rate_limit;
 mod send;
 mod state;
+mod telemetry;
 
 use ctx::CONTEXT;
 use handlers::{CONFIG, TASK_QUEUE};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const QUEUE_STATE_REPAIRING: u8 = 0;
+const QUEUE_STATE_READY: u8 = 1;
+const QUEUE_STATE_STOPPED: u8 = 2;
+static QUEUE_STATE: AtomicU8 = AtomicU8::new(QUEUE_STATE_REPAIRING);
+
+pub(crate) fn queue_state_label() -> &'static str {
+    match QUEUE_STATE.load(Ordering::Relaxed) {
+        QUEUE_STATE_REPAIRING => "repairing",
+        QUEUE_STATE_READY => "ready",
+        _ => "stopped",
+    }
+}
 
 /// Docker `stop` / `compose down` delivers SIGTERM, which teloxide's ctrlc
 /// handler (SIGINT only) never sees — without this the process would die
@@ -224,6 +239,7 @@ async fn main() {
                 |payload, message| send::dead_letter_notify(&CONTEXT, payload, message),
             )
             .await;
+        QUEUE_STATE.store(QUEUE_STATE_READY, Ordering::Relaxed);
         log::info!("task queue worker started");
     });
 
@@ -290,6 +306,7 @@ async fn main() {
     log::info!("Stopping bot");
     const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let shutdown = async {
+        QUEUE_STATE.store(QUEUE_STATE_STOPPED, Ordering::Relaxed);
         let _ = stop_tx.send(true);
         let _ = queue_bootstrap.await;
         TASK_QUEUE.stop().await;

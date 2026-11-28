@@ -128,6 +128,10 @@ pub(crate) fn prune_idle_states() -> usize {
         .prune_idle_at(std::time::Instant::now(), INLINE_STATE_TTL)
 }
 
+pub(crate) fn state_count() -> usize {
+    INLINE_DEBOUNCE_STATE.lock().entries.len()
+}
+
 static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
     LazyLock::new(|| parking_lot::Mutex::new(DebounceStates::default()));
 

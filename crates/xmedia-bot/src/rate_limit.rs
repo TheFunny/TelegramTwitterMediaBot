@@ -194,6 +194,11 @@ pub fn prune_idle() -> usize {
     prune_map(&LIMITERS) + prune_map(&USER_FETCH_LIMITERS)
 }
 
+/// Active `(per_chat, per_user_fetch)` rate-limit bucket counts.
+pub fn bucket_counts() -> (usize, usize) {
+    (LIMITERS.lock().len(), USER_FETCH_LIMITERS.lock().len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
