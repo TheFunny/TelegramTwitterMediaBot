@@ -18,6 +18,54 @@ const FORWARD: &str = "forward";
 const SKIP: &str = "skip";
 /// Prefix of a template button's data: `"template|<name>"`.
 const TEMPLATE_PREFIX: &str = "template|";
+/// Max wait before sending an interim callback ack on a slow batch forward so
+/// Telegram's button spinner never hangs past its callback window.
+const CALLBACK_ACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
+enum ClaimResult {
+    Missing,
+    Expired,
+    NoChannel,
+    Claimed {
+        edit: crate::state::EditMessage,
+        channel_id: Option<i64>,
+    },
+}
+
+/// Atomically validates and claims an edit-before-forward prompt under the
+/// chat's lock so concurrent Confirm/Skip taps and the expiry sweep cannot race.
+async fn claim_prompt(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    prompt_message_id: i64,
+    ttl_secs: i64,
+    require_channel: bool,
+) -> Result<ClaimResult, ()> {
+    let (outcome, _) = ctx
+        .chat_store
+        .update(chat_id, |data| {
+            let Some(entry) = data.edit_message.get(&prompt_message_id) else {
+                return ClaimResult::Missing;
+            };
+            if entry.created_at + ttl_secs <= unix_now() {
+                data.edit_message.remove(&prompt_message_id);
+                return ClaimResult::Expired;
+            }
+            if require_channel && data.forward_channel_id.is_none() {
+                return ClaimResult::NoChannel;
+            }
+            let edit = data
+                .edit_message
+                .remove(&prompt_message_id)
+                .expect("checked present");
+            ClaimResult::Claimed {
+                edit,
+                channel_id: data.forward_channel_id,
+            }
+        })
+        .await?;
+    Ok(outcome)
+}
 
 pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<(), RequestError> {
     let Some(message) = &query.message else {
@@ -57,9 +105,168 @@ async fn handle_callback(
     data: &str,
 ) {
     let ttl_secs = ctx.config.edit_message_ttl.as_secs() as i64;
+    if data == SKIP || data == FORWARD {
+        let claimed = match claim_prompt(ctx, chat_id, prompt_message_id, ttl_secs, data == FORWARD)
+            .await
+        {
+            Ok(ClaimResult::Claimed { edit, channel_id }) => (edit, channel_id),
+            Ok(ClaimResult::Missing | ClaimResult::Expired) => {
+                log::debug!(
+                    "callback from {chat_id}: no live edit record for prompt {prompt_message_id}"
+                );
+                let _ = ctx
+                    .sender
+                    .answer_callback_query(callback_query_id, Some("Expired".to_string()))
+                    .await;
+                return;
+            }
+            Ok(ClaimResult::NoChannel) => {
+                log::debug!("forward callback without a forward channel set");
+                let _ = ctx
+                    .sender
+                    .answer_callback_query(
+                        callback_query_id,
+                        Some("No forward channel set.".to_string()),
+                    )
+                    .await;
+                return;
+            }
+            Err(()) => {
+                let _ = ctx
+                    .sender
+                    .answer_callback_query(
+                        callback_query_id,
+                        Some("Could not read chat settings. Try again.".to_string()),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let (edit, channel_id) = claimed;
+        log::debug!(
+            "callback from {chat_id} on prompt {prompt_message_id}: {}",
+            super::log_escape(data)
+        );
+        if data == SKIP {
+            // Skip works with or without a forward channel: it is the explicit
+            // "do not forward this" answer, and the record was already dropped.
+            log::info!("edit-before-forward prompt {prompt_message_id} skipped");
+            let _ = ctx
+                .sender
+                .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
+                .await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some("Skipped — nothing was forwarded.".to_string()),
+                )
+                .await;
+            return;
+        }
+
+        let Some(channel_id) = channel_id else {
+            unreachable!("require_channel ensures channel_id is Some");
+        };
+        let forward_task = Task::ForwardMessages {
+            from_chat_id: edit.chat_id,
+            to_chat_id: channel_id,
+            message_ids: edit.forward_message_ids.clone(),
+            forward_offset: 0,
+            notify_chat_id: Some(chat_id),
+            notify_message_id: Some(prompt_message_id),
+        };
+        let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, &forward_task));
+        let mut acked_early = false;
+        let result = tokio::select! {
+            res = &mut forward_fut => res,
+            () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
+                acked_early = true;
+                let _ = ctx
+                    .sender
+                    .answer_callback_query(
+                        callback_query_id.clone(),
+                        Some("Forwarding…".to_string()),
+                    )
+                    .await;
+                forward_fut.await
+            }
+        };
+        let (answer, settled, succeeded_cleanly) = match result {
+            Ok(()) => {
+                log::info!(
+                    "forwarded {} message(s) to channel {channel_id}",
+                    edit.forward_message_ids.len()
+                );
+                ("✅ Forwarded".to_string(), true, true)
+            }
+            Err(send::SendError::Retryable {
+                delay_seconds,
+                task,
+            }) => {
+                let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
+                if queued {
+                    log::info!("forward queued for retry in {delay_seconds:.1}s");
+                    ("Forward queued for retry.".to_string(), true, false)
+                } else {
+                    log::error!("forward retry could not be queued");
+                    (
+                        "Forward failed and the retry could not be queued.".to_string(),
+                        true,
+                        false,
+                    )
+                }
+            }
+            Err(send::SendError::Permanent { message, task }) => {
+                log::error!("forward failed permanently: {message}");
+                // `forward_offset` is where the failed batch began, so a
+                // non-zero offset means earlier messages already reached
+                // the channel.
+                let partial = matches!(
+                    *task,
+                    Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
+                );
+                let answer = if partial {
+                    format!("Forward failed partway: {message}")
+                } else {
+                    format!("Forward failed: {message}")
+                };
+                (answer, partial, false)
+            }
+        };
+        if settled {
+            let _ = ctx
+                .sender
+                .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
+                .await;
+        } else {
+            // Nothing was copied yet; restore the prompt so the user can retry.
+            let _ = ctx
+                .chat_store
+                .update(chat_id, |data| {
+                    data.edit_message.entry(prompt_message_id).or_insert(edit);
+                })
+                .await;
+        }
+        if !acked_early {
+            let _ = ctx
+                .sender
+                .answer_callback_query(callback_query_id, Some(answer))
+                .await;
+        } else if !succeeded_cleanly {
+            send::notify_failure(
+                ctx.sender,
+                Some(chat_id),
+                (!settled).then_some(prompt_message_id),
+                &answer,
+            )
+            .await;
+        }
+        return;
+    }
+
     let chat_data = ctx.chat_store.get(chat_id).await;
-    let edit = chat_data.edit_message.get(&prompt_message_id).cloned();
-    let Some(edit) = edit else {
+    let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
         log::debug!("callback from {chat_id}: no edit record for prompt {prompt_message_id}");
         let _ = ctx
             .sender
@@ -86,122 +293,6 @@ async fn handle_callback(
         "callback from {chat_id} on prompt {prompt_message_id}: {}",
         super::log_escape(data)
     );
-    if data == SKIP {
-        // Skip works with or without a forward channel: it is the explicit
-        // "do not forward this" answer, and it drops the record so the forward
-        // can never happen later.
-        log::info!("edit-before-forward prompt {prompt_message_id} skipped");
-        let _ = ctx
-            .chat_store
-            .update(chat_id, |data| {
-                data.edit_message.remove(&prompt_message_id);
-            })
-            .await;
-        let _ = ctx
-            .sender
-            .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-            .await;
-        let _ = ctx
-            .sender
-            .answer_callback_query(
-                callback_query_id,
-                Some("Skipped — nothing was forwarded.".to_string()),
-            )
-            .await;
-        return;
-    }
-    if data == FORWARD {
-        match chat_data.forward_channel_id {
-            Some(channel_id) => {
-                let forward_task = Task::ForwardMessages {
-                    from_chat_id: edit.chat_id,
-                    to_chat_id: channel_id,
-                    message_ids: edit.forward_message_ids.clone(),
-                    forward_offset: 0,
-                    notify_chat_id: Some(chat_id),
-                    notify_message_id: Some(prompt_message_id),
-                };
-                let (answer, settled) = match send::forward_messages(ctx, &forward_task).await {
-                    Ok(()) => {
-                        log::info!(
-                            "forwarded {} message(s) to channel {channel_id}",
-                            edit.forward_message_ids.len()
-                        );
-                        ("✅ Forwarded".to_string(), true)
-                    }
-                    Err(send::SendError::Retryable {
-                        delay_seconds,
-                        task,
-                    }) => {
-                        // The queued row owns the forward from here (it carries
-                        // the message ids itself), so the prompt is settled
-                        // either way: leaving it live let a second Confirm copy
-                        // the same messages to the channel twice, and let Skip
-                        // answer "nothing was forwarded" while the row still
-                        // delivered it.
-                        let queued =
-                            send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
-                        if queued {
-                            log::info!("forward queued for retry in {delay_seconds:.1}s");
-                            ("Forward queued for retry.".to_string(), true)
-                        } else {
-                            log::error!("forward retry could not be queued");
-                            (
-                                "Forward failed and the retry could not be queued.".to_string(),
-                                true,
-                            )
-                        }
-                    }
-                    Err(send::SendError::Permanent { message, task }) => {
-                        log::error!("forward failed permanently: {message}");
-                        // `forward_offset` is where the failed batch began, so a
-                        // non-zero offset means earlier messages already reached
-                        // the channel. Keeping the prompt live there let a second
-                        // Confirm rebuild the task from offset 0 and copy those
-                        // messages a second time.
-                        let partial = matches!(
-                            *task,
-                            Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
-                        );
-                        let answer = if partial {
-                            format!("Forward failed partway: {message}")
-                        } else {
-                            format!("Forward failed: {message}")
-                        };
-                        (answer, partial)
-                    }
-                };
-                if settled {
-                    // The prompt is done: drop it and its record.
-                    let _ = ctx
-                        .sender
-                        .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-                        .await;
-                    let _ = ctx
-                        .chat_store
-                        .update(chat_id, |data| {
-                            data.edit_message.remove(&prompt_message_id);
-                        })
-                        .await;
-                }
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(callback_query_id, Some(answer))
-                    .await;
-            }
-            None => {
-                log::debug!("forward callback without a forward channel set");
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(
-                        callback_query_id,
-                        Some("No forward channel set.".to_string()),
-                    )
-                    .await;
-            }
-        }
-        return;
-    }
 
     if let Some(name) = data.strip_prefix(TEMPLATE_PREFIX) {
         let mut answer = None;
@@ -559,5 +650,102 @@ mod tests {
             "the expired record must be dropped"
         );
         assert_eq!(sender.calls(), vec!["answer_callback_query"; 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_forward_acknowledges_callback_early_and_blocks_concurrent_confirm_and_sweep() {
+        let copy_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sender = MockSender::scripted(vec![Outcome::CopyOk], || api_error(API_ERROR))
+            .with_copy_delay(std::time::Duration::from_secs(5))
+            .with_copy_started_notify(std::sync::Arc::clone(&copy_started));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        let first = handle_callback(
+            &ctx,
+            CallbackQueryId("cb-1".into()),
+            1,
+            PROMPT_ID,
+            "forward",
+        );
+        let second_and_sweep = async {
+            copy_started.notified().await;
+            // Concurrent expiry sweep must not see an already-claimed prompt.
+            assert!(
+                ctx.chat_store
+                    .prune_expired(std::time::Duration::ZERO)
+                    .await
+                    .is_empty(),
+                "sweep must not expire a claimed in-flight forward"
+            );
+            // Concurrent second Confirm must not trigger a duplicate copy.
+            handle_callback(
+                &ctx,
+                CallbackQueryId("cb-2".into()),
+                1,
+                PROMPT_ID,
+                "forward",
+            )
+            .await;
+        };
+        tokio::join!(first, second_and_sweep);
+
+        assert_eq!(
+            sender
+                .calls()
+                .iter()
+                .filter(|c| **c == "copy_messages")
+                .count(),
+            1,
+            "concurrent Confirm must not duplicate copy_messages: {:?}",
+            sender.calls()
+        );
+        assert_eq!(
+            sender.answers(),
+            vec![Some("Expired".to_string()), Some("Forwarding…".to_string()),],
+            "second Confirm sees Expired; slow first Confirm acks early with Forwarding…"
+        );
+        // The early ack ran at 4s before copy_messages completed at 5s.
+        assert_eq!(
+            sender.calls(),
+            vec![
+                "answer_callback_query",
+                "answer_callback_query",
+                "copy_messages",
+                "delete_message",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_forward_failure_notifies_chat_after_early_ack() {
+        let sender =
+            MockSender::scripted(vec![Outcome::CopyErr, Outcome::MessageOk], permanent_error)
+                .with_copy_delay(std::time::Duration::from_secs(5));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+
+        assert_eq!(sender.answers(), vec![Some("Forwarding…".to_string())]);
+        assert_eq!(
+            sender.calls(),
+            vec!["answer_callback_query", "copy_messages", "send_message"]
+        );
+        assert!(
+            sender.messages()[0].starts_with("Forward failed: "),
+            "{:?}",
+            sender.messages()
+        );
+        assert!(
+            ctx.chat_store
+                .get(1)
+                .await
+                .edit_message
+                .contains_key(&PROMPT_ID),
+            "a permanent failure that copied nothing restores the prompt for retry"
+        );
     }
 }

@@ -242,6 +242,11 @@ pub(crate) struct MockSender {
     inline_answers: Mutex<Vec<Vec<String>>>,
     /// `cache_time` passed to every `answer_inline_query`, in order.
     inline_cache_times: Mutex<Vec<u32>>,
+    /// Artificial delay applied before `copy_messages` finishes, for testing
+    /// early callback acknowledgement and concurrency.
+    copy_delay: std::time::Duration,
+    /// Signaled as soon as `copy_messages` begins waiting on `copy_delay`.
+    copy_started: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Builds the error every `*Err` outcome returns (RequestError is not
     /// cloneable, so the factory recreates it per call).
     error: Box<dyn Fn() -> RequestError + Send + Sync>,
@@ -293,8 +298,23 @@ impl MockSender {
             animation_files: Mutex::new(Vec::new()),
             inline_answers: Mutex::new(Vec::new()),
             inline_cache_times: Mutex::new(Vec::new()),
+            copy_delay: std::time::Duration::ZERO,
+            copy_started: None,
             error: Box::new(error),
         }
+    }
+
+    pub(crate) fn with_copy_delay(mut self, delay: std::time::Duration) -> Self {
+        self.copy_delay = delay;
+        self
+    }
+
+    pub(crate) fn with_copy_started_notify(
+        mut self,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.copy_started = Some(notify);
+        self
     }
 
     /// Method names in call order (e.g. `["send_media_group",
@@ -421,6 +441,12 @@ impl MediaSender for MockSender {
         _ids: Vec<MessageId>,
     ) -> BoxFuture<'_, Result<Vec<MessageId>, RequestError>> {
         Box::pin(async move {
+            if let Some(notify) = &self.copy_started {
+                notify.notify_one();
+            }
+            if !self.copy_delay.is_zero() {
+                tokio::time::sleep(self.copy_delay).await;
+            }
             match self.next("copy_messages") {
                 Outcome::CopyOk => Ok(vec![MessageId(1)]),
                 Outcome::CopyErr => Err(self.error()),
