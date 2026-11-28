@@ -88,12 +88,16 @@ services:
       - nginx-proxy
     container_name: tgxmb
     logging: *default-logging
-    # Probes the listener only when WEBHOOK=true (compose interpolates the
-    # value from .env); a polling deployment has no listener and must not be
-    # reported unhealthy. nginx-proxy shows 502s while webhook mode is down,
-    # so surface that to the orchestrator.
+    # Probes `/health` only when WEBHOOK=true (compose interpolates the value
+    # from .env); a polling deployment has no HTTP listener and must not be
+    # reported unhealthy. Expects an HTTP 200 JSON health check reflecting DB,
+    # URL worker, and queue readiness.
     healthcheck:
-      test: ["CMD-SHELL", "test '${WEBHOOK:-false}' != true || bash -c 'exec 3<>/dev/tcp/127.0.0.1/${WEBHOOK_PORT:-8443}'"]
+      test:
+        [
+          "CMD-SHELL",
+          "test '${WEBHOOK:-false}' != true || bash -c 'exec 3<>/dev/tcp/127.0.0.1/${WEBHOOK_PORT:-8443} && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'",
+        ]
       interval: 30s
       timeout: 5s
       retries: 3

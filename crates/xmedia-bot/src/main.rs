@@ -265,15 +265,32 @@ async fn main() {
             .webhook_secret_token
             .clone()
             .expect("WEBHOOK_SECRET_TOKEN is not set (required in webhook mode)");
-        let mut options = webhooks::Options::new((listen, port).into(), url).secret_token(secret);
+        let addr: std::net::SocketAddr = (listen, port).into();
+        let mut options = webhooks::Options::new(addr, url).secret_token(secret);
         if let Some(cert) = &CONFIG.webhook_cert {
             options = options.certificate(InputFile::file(cert));
         }
 
-        let mut listener = webhooks::axum(bot.clone(), options)
+        // `webhooks::axum_to_router` calls set_webhook itself (with the full
+        // options, secret token included) and returns an axum Router we extend
+        // with `/health` before serving.
+        let (mut listener, stop_flag, router) = webhooks::axum_to_router(bot.clone(), options)
             .await
             .expect("Failed to create webhook listener");
+        let app = router.route("/health", axum::routing::get(health_handler));
         let stop_token = listener.stop_token();
+        let server_stop = stop_token.clone();
+        tokio::spawn(async move {
+            let tcp_listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .inspect_err(|_| server_stop.stop())
+                .expect("Failed to bind webhook listener");
+            axum::serve(tcp_listener, app)
+                .with_graceful_shutdown(stop_flag)
+                .await
+                .inspect_err(|_| server_stop.stop())
+                .expect("Webhook server error");
+        });
         spawn_sigterm_handler(stop_token);
 
         dispatcher
@@ -405,6 +422,42 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
             }
         }
     }
+}
+
+fn build_health_response(
+    db_ok: bool,
+    workers_running: bool,
+    queue_state: &'static str,
+) -> (axum::http::StatusCode, String) {
+    let healthy = db_ok && workers_running && queue_state != "stopped";
+    let status = if healthy {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = serde_json::json!({
+        "status": if healthy { "ok" } else { "unhealthy" },
+        "db": db_ok,
+        "url_workers": workers_running,
+        "queue": queue_state,
+    })
+    .to_string();
+    (status, body)
+}
+
+async fn health_handler() -> (
+    axum::http::StatusCode,
+    [(axum::http::header::HeaderName, &'static str); 1],
+    String,
+) {
+    let db_ok = handlers::CHAT_STORE.db_healthy().await;
+    let (workers_running, _) = handlers::url_worker_status();
+    let (status, body) = build_health_response(db_ok, workers_running, queue_state_label());
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
 }
 
 #[cfg(test)]
@@ -546,5 +599,35 @@ mod tests {
 
         stop_tx.send(true).unwrap();
         sweep.await;
+    }
+
+    #[test]
+    fn health_response_reflects_subsystem_states() {
+        let (ok_status, ok_body) = build_health_response(true, true, "ready");
+        assert_eq!(ok_status, axum::http::StatusCode::OK);
+        assert!(ok_body.contains(r#""status":"ok""#), "{ok_body}");
+        assert!(ok_body.contains(r#""queue":"ready""#), "{ok_body}");
+
+        // Startup repair must still report healthy so the orchestrator doesn't
+        // kill the container while queued local files are re-fetched.
+        let (repair_status, repair_body) = build_health_response(true, true, "repairing");
+        assert_eq!(repair_status, axum::http::StatusCode::OK);
+        assert!(
+            repair_body.contains(r#""queue":"repairing""#),
+            "{repair_body}"
+        );
+
+        let (db_fail, _) = build_health_response(false, true, "ready");
+        assert_eq!(db_fail, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let (worker_fail, _) = build_health_response(true, false, "ready");
+        assert_eq!(worker_fail, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let (stopped, stopped_body) = build_health_response(true, true, "stopped");
+        assert_eq!(stopped, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            stopped_body.contains(r#""status":"unhealthy""#),
+            "{stopped_body}"
+        );
     }
 }

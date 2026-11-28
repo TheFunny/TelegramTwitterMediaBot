@@ -154,6 +154,9 @@ jobs:
             type=semver,pattern={{major}}
             type=sha
       -
+        name: Set up QEMU
+        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4
+      -
         name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       # Pull requests build the image to prove the Dockerfile still works, but
@@ -173,24 +176,17 @@ jobs:
       # would give every new tag a cold cache on release builds. PR runs only
       # read it (cache-to is empty) so they cannot evict the release cache.
       #
-      # FFMPEG_URL/FFMPEG_SHA256 come from repository variables when set —
-      # both or neither: the Dockerfile checks the sha256 unconditionally, so
-      # a URL without its matching hash fails the build. The fallbacks pin the
-      # same 9.0.2 release the Dockerfile defaults to (keep the three in step
-      # when bumping).
-      #
-      # Single-arch (amd64) on purpose: adding arm64 means re-adding
-      # `docker/setup-qemu-action`, `platforms: linux/amd64,linux/arm64`, and
-      # parameterizing FFMPEG_URL by $TARGETARCH in the Dockerfile.
+      # Multi-arch releases (`linux/amd64,linux/arm64`) select each
+      # architecture's pinned ffmpeg URL/SHA256 via `TARGETARCH` inside the
+      # Dockerfile; PR builds run `linux/amd64` only to keep checks fast.
       -
         name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           push: ${{ github.event_name != 'pull_request' }}
+          platforms: ${{ github.event_name != 'pull_request' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           build-args: |
             APP_NAME=${{ env.APP_NAME }}
-            FFMPEG_URL=${{ vars.FFMPEG_URL || 'https://ffmpeg.martin-riedl.de/download/linux/amd64/1789931100_9.0.2/ffmpeg.zip' }}
-            FFMPEG_SHA256=${{ vars.FFMPEG_SHA256 || 'fa8ecf4abbd290d98f7d188b8649cc6b391ae209a98452be955a15aab1909d7f' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=tgxmb-build

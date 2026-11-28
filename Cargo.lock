@@ -2734,6 +2734,7 @@ dependencies = [
 name = "xmedia-bot"
 version = "1.9.6"
 dependencies = [
+ "axum",
  "bytes",
  "dotenv",
  "fast_image_resize",
