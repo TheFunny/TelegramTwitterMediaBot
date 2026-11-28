@@ -34,6 +34,18 @@ use teloxide::utils::command::BotCommands;
 use url_workers::URL_JOBS;
 use urls::extract_urls;
 
+static BOT_USERNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Caches the bot's Telegram username at startup so group `/cmd@BotName`
+/// invocations parse correctly.
+pub(crate) fn set_bot_username(username: String) {
+    let _ = BOT_USERNAME.set(username);
+}
+
+fn bot_username() -> &'static str {
+    BOT_USERNAME.get().map(String::as_str).unwrap_or("")
+}
+
 /// Reply to a message by id, keeping the reply decoration even if the
 /// original was already deleted.
 pub(crate) async fn reply(
@@ -170,6 +182,7 @@ async fn edit_message_handler(
             .map(|template| template.replace("[]", &link))
             .unwrap_or(link)
     };
+    let new_text = x_media::site::truncate_caption(&new_text);
     match apply_caption_edit(
         ctx.sender,
         ChatId(chat_id),
@@ -243,7 +256,7 @@ pub(crate) async fn handle_message(
         return respond(());
     }
     if let Some(text) = message.text()
-        && let Ok(command) = Command::parse(text, "")
+        && let Ok(command) = Command::parse(text, bot_username())
     {
         // The command name is what the operator needs at `debug`; its argument
         // may be a user-supplied URL, which stays at `trace`.
@@ -543,5 +556,39 @@ mod tests {
             vec!["EditMessageCaption", "SendMessage"],
             "an unsupported link must not get the hint"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_message_handler_caps_caption_to_telegram_limit() {
+        let sender = MockSender::scripted(vec![Outcome::EditOk], || api_error("boom"));
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.template.insert("t".into(), "<b>[]</b>".into());
+                data.edit_message.insert(
+                    PROMPT_ID,
+                    crate::state::EditMessage {
+                        url: "https://x.com/u/status/1".into(),
+                        chat_id: 1,
+                        forward_message_ids: vec![FORWARDED_ID],
+                        template: "t".into(),
+                        created_at: crate::db::unix_now(),
+                    },
+                );
+            })
+            .await
+            .unwrap();
+        let ctx = stores.ctx(&sender);
+
+        let long_reply = "字".repeat(1200);
+        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, &long_reply).await);
+        let caption = &sender.captions()[0];
+        assert!(
+            caption.encode_utf16().count() <= x_media::site::MAX_CAPTION_CHARS,
+            "caption exceeded 1024 UTF-16 units: {}",
+            caption.encode_utf16().count()
+        );
+        assert!(caption.ends_with("</b>"), "balanced closing tag: {caption}");
     }
 }

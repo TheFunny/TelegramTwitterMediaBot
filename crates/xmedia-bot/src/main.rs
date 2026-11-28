@@ -129,6 +129,10 @@ async fn main() {
     if let Err(e) = handlers::register_commands(&bot).await {
         log::warn!("failed to register commands: {e}");
     }
+    match bot.get_me().await {
+        Ok(me) => handlers::set_bot_username(me.username().to_string()),
+        Err(e) => log::warn!("failed to fetch bot username: {e}"),
+    }
 
     // The effective tunables, so an operator can see what the process actually
     // resolved (a mistyped DATA_DIR or a forgotten TTL override is otherwise

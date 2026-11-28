@@ -7,13 +7,13 @@ use crate::ctx::AppContext;
 use crate::state::ChatData;
 use teloxide::RequestError;
 use teloxide::prelude::*;
-use teloxide::types::{ChatId, Message, ParseMode, Recipient, ReplyParameters};
+use teloxide::types::{ChatId, Message, Recipient};
 use teloxide::utils::command::{BotCommands, ParseError};
 
 #[derive(BotCommands, Clone)]
 #[command(
     rename_rule = "snake_case",
-    description = "Turn X/Pixiv/Bluesky links into media messages"
+    description = "Turn X/Pixiv/Bluesky/Misskey/Bilibili links into media messages"
 )]
 pub(crate) enum Command {
     #[command(description = "Get started")]
@@ -493,7 +493,7 @@ pub(crate) async fn execute_command(
                 return Ok(());
             }
             let chat_data = ctx.chat_store.get(message.chat.id.0).await;
-            let debug = html_escape::encode_text(&format!("{chat_data:?}")).into_owned();
+            let debug = format!("{chat_data:?}");
             // A chat with many templates/edit records exceeds Telegram's 4096
             // char message limit; the dump is plain text (no parse mode), so a
             // plain byte-boundary cut is safe.
@@ -721,14 +721,8 @@ pub(crate) async fn execute_command(
                     );
                     // HTML report: the caption renders inside a <blockquote>
                     // exactly as it will appear in the sent media message.
-                    // `<Bot as Requester>::` disambiguates from the
-                    // MediaSender trait's same-named method (see
-                    // media_sender.rs).
-                    <Bot as Requester>::send_message(bot, ChatId(message.chat.id.0), report)
-                        .parse_mode(ParseMode::Html)
-                        .reply_parameters(
-                            ReplyParameters::new(message.id).allow_sending_without_reply(),
-                        )
+                    ctx.sender
+                        .send_html_message(ChatId(message.chat.id.0), report, Some(message.id))
                         .await?;
                 }
             }
@@ -1673,5 +1667,47 @@ mod tests {
         assert!(!data.edit_before_forward);
         assert!(data.edit_message.is_empty());
         assert_eq!(sender.messages(), vec!["Remove successfully."]);
+    }
+
+    #[tokio::test]
+    async fn bot_dict_sends_unescaped_plain_text_for_admin() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![5];
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.template.insert("t".into(), "pre & \"[]\"".into());
+            })
+            .await
+            .unwrap();
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+        let admin = message_from(5, "/bot_dict");
+
+        execute_command(&ctx, &bot, &admin, Command::BotDict)
+            .await
+            .unwrap();
+
+        let sent = &sender.messages()[0];
+        assert!(sent.contains("ChatData"), "{sent}");
+        assert!(
+            !sent.contains("&quot;") && !sent.contains("&amp;"),
+            "plain-text reply must not HTML-escape debug output: {sent}"
+        );
+    }
+
+    #[test]
+    fn command_description_and_bot_username_parsing() {
+        use teloxide::utils::command::BotCommands;
+
+        let desc = Command::descriptions().to_string();
+        assert!(desc.contains("Misskey"), "{desc}");
+        assert!(desc.contains("Bilibili"), "{desc}");
+        assert!(matches!(
+            Command::parse("/help@test_bot", "test_bot"),
+            Ok(Command::Help)
+        ));
+        assert!(Command::parse("/help@other_bot", "test_bot").is_err());
     }
 }
