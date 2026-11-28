@@ -39,13 +39,24 @@ pub(crate) struct PostRecord {
 
 #[derive(Deserialize, Debug)]
 #[serde(tag = "$type")]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Media {
     #[serde(rename = "app.bsky.embed.images#view")]
     Images { images: Vec<Image> },
     #[serde(rename = "app.bsky.embed.video#view")]
-    Video { playlist: String, thumbnail: String },
+    Video {
+        playlist: String,
+        #[serde(default)]
+        thumbnail: Option<String>,
+    },
     #[serde(rename = "app.bsky.embed.external#view")]
     External,
+    #[serde(rename = "app.bsky.embed.record#view")]
+    Record,
+    #[serde(rename = "app.bsky.embed.recordWithMedia#view")]
+    RecordWithMedia { media: Box<Media> },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize, Debug)]

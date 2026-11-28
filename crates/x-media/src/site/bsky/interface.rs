@@ -366,6 +366,10 @@ impl Post {
                 let author_id = post.author.handle;
                 let mut media = vec![];
                 if let Some(embed) = post.embed {
+                    let embed = match embed {
+                        model::Media::RecordWithMedia { media } => *media,
+                        other => other,
+                    };
                     match embed {
                         model::Media::Images { images } => {
                             media.extend(images.into_iter().map(|image| Media::Illustration {
@@ -380,10 +384,13 @@ impl Post {
                         } => {
                             media.push(Media::Video {
                                 url: playlist,
-                                thumbnail_url: thumbnail,
+                                thumbnail_url: thumbnail.unwrap_or_default(),
                             });
                         }
-                        model::Media::External => {}
+                        model::Media::External
+                        | model::Media::Record
+                        | model::Media::RecordWithMedia { .. }
+                        | model::Media::Other => {}
                     }
                 }
                 let sensitive = post
@@ -569,6 +576,102 @@ mod tests {
             Post::from_json(&not_found.to_string(), "3xxxx".into()),
             Err(FetchError::NotFound)
         ));
+    }
+
+    #[test]
+    fn from_json_handles_quote_embeds_and_optional_video_thumbnail() {
+        // 1. Quote-post only (app.bsky.embed.record#view) -> Ok, no media.
+        let quote_only = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "u.bsky.social", "displayName": "U" },
+                "record": { "$type": "app.bsky.feed.post", "text": "quoting" },
+                "embed": {
+                    "$type": "app.bsky.embed.record#view",
+                    "record": { "$type": "app.bsky.embed.record#viewRecord" }
+                }
+            }
+        }));
+        let post = Post::from_json(&quote_only.to_string(), "3q".into()).unwrap();
+        assert!(post.media.is_empty());
+
+        // 2a. Quote-post with images (app.bsky.embed.recordWithMedia#view).
+        let quote_with_images = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "u.bsky.social", "displayName": "U" },
+                "record": { "$type": "app.bsky.feed.post", "text": "quoting with pics" },
+                "embed": {
+                    "$type": "app.bsky.embed.recordWithMedia#view",
+                    "record": { "record": { "$type": "app.bsky.embed.record#viewRecord" } },
+                    "media": {
+                        "$type": "app.bsky.embed.images#view",
+                        "images": [
+                            { "thumb": "https://cdn.bsky.app/img/thumb", "fullsize": "https://cdn.bsky.app/img/full" }
+                        ]
+                    }
+                }
+            }
+        }));
+        let post = Post::from_json(&quote_with_images.to_string(), "3qi".into()).unwrap();
+        assert_eq!(post.media.len(), 1);
+        assert_eq!(post.media[0].url(), "https://cdn.bsky.app/img/full");
+
+        // 2b. Quote-post with video.
+        let quote_with_video = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "u.bsky.social", "displayName": "U" },
+                "record": { "$type": "app.bsky.feed.post", "text": "quoting with video" },
+                "embed": {
+                    "$type": "app.bsky.embed.recordWithMedia#view",
+                    "record": {},
+                    "media": {
+                        "$type": "app.bsky.embed.video#view",
+                        "playlist": "https://video.bsky.app/pl.m3u8",
+                        "thumbnail": "https://video.bsky.app/thumb.jpg"
+                    }
+                }
+            }
+        }));
+        let post = Post::from_json(&quote_with_video.to_string(), "3qv".into()).unwrap();
+        assert_eq!(post.media.len(), 1);
+        assert_eq!(post.media[0].url(), "https://video.bsky.app/pl.m3u8");
+        assert_eq!(
+            post.media[0].thumbnail_url(),
+            Some("https://video.bsky.app/thumb.jpg")
+        );
+
+        // 3. Video without thumbnail -> Ok, thumbnail_url == "".
+        let video_no_thumb = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "u.bsky.social", "displayName": "U" },
+                "record": { "$type": "app.bsky.feed.post", "text": "video" },
+                "embed": {
+                    "$type": "app.bsky.embed.video#view",
+                    "playlist": "https://video.bsky.app/pl.m3u8"
+                }
+            }
+        }));
+        let post = Post::from_json(&video_no_thumb.to_string(), "3v".into()).unwrap();
+        assert_eq!(post.media.len(), 1);
+        assert_eq!(post.media[0].thumbnail_url(), Some(""));
+
+        // 4. Unknown future embed $type -> Ok, no media.
+        let unknown_embed = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": { "handle": "u.bsky.social", "displayName": "U" },
+                "record": { "$type": "app.bsky.feed.post", "text": "future" },
+                "embed": {
+                    "$type": "app.bsky.embed.future#view",
+                    "anything": 123
+                }
+            }
+        }));
+        let post = Post::from_json(&unknown_embed.to_string(), "3f".into()).unwrap();
+        assert!(post.media.is_empty());
     }
 
     /// The one live bsky check: a labelled post with photos — source URL,
