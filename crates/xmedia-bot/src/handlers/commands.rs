@@ -365,6 +365,8 @@ pub(crate) async fn execute_command(
                 .update(chat_id, |data| {
                     if data.forward_channel_id.is_some() {
                         data.forward_channel_id = None;
+                        data.edit_before_forward = false;
+                        data.edit_message.clear();
                         "Remove successfully.".to_string()
                     } else {
                         "No channel to remove.".to_string()
@@ -1634,5 +1636,42 @@ mod tests {
         assert_eq!(unknown_placeholder("{title} {Content}"), Some("Content"));
         // A typo after a valid token is still found.
         assert_eq!(unknown_placeholder("{url} {tag}"), Some("tag"));
+    }
+
+    #[tokio::test]
+    async fn remove_forward_channel_disables_edit_before_forward_and_clears_prompts() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.forward_channel_id = Some(-1001);
+                data.edit_before_forward = true;
+                data.edit_message.insert(
+                    10,
+                    crate::state::EditMessage {
+                        url: "https://x.com/u/status/1".into(),
+                        chat_id: 1,
+                        forward_message_ids: vec![20],
+                        template: String::new(),
+                        created_at: crate::db::unix_now(),
+                    },
+                );
+            })
+            .await
+            .unwrap();
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+        let message = message_from(5, "/remove_forward_channel");
+
+        execute_command(&ctx, &bot, &message, Command::RemoveForwardChannel)
+            .await
+            .unwrap();
+
+        let data = stores.chat_store().get(1).await;
+        assert_eq!(data.forward_channel_id, None);
+        assert!(!data.edit_before_forward);
+        assert!(data.edit_message.is_empty());
+        assert_eq!(sender.messages(), vec!["Remove successfully."]);
     }
 }
