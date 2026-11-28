@@ -362,6 +362,21 @@ impl PersistentTaskQueue {
         Ok(result)
     }
 
+    /// Removes an unrepairable runnable row (startup repair only — runs before
+    /// any worker exists).
+    pub async fn delete_row(&self, id: &str) -> rusqlite::Result<bool> {
+        let id = id.to_string();
+        self.pool
+            .with_conn(move |conn| {
+                let affected = conn.execute(
+                    "DELETE FROM tasks WHERE id = ?1 AND status IN ('pending', 'in_progress')",
+                    params![id],
+                )?;
+                Ok(affected == 1)
+            })
+            .await
+    }
+
     pub async fn pending_backlog(&self) -> Option<(i64, f64)> {
         self.pool
             .with_conn_or(

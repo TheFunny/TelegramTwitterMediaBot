@@ -178,6 +178,10 @@ pub(crate) async fn repair_lost_local_media(
                     "startup repair: [key={}] for chat={chat_id} needed a re-fetch and none was possible",
                     log_key(&url)
                 );
+                if let Err(e) = ctx.task_queue.delete_row(&id).await {
+                    log::error!("startup repair: queue row {id} delete failed: {e}");
+                    return Err(e);
+                }
                 send::notify_failure(
                     ctx.sender,
                     notify_chat_id,
@@ -198,7 +202,7 @@ pub(crate) async fn repair_lost_local_media(
 mod tests {
     use super::*;
     use crate::ctx::test_support::{TestStores, permanent_error, photo_item};
-    use crate::media_sender::test_support::MockSender;
+    use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::send::MediaRef;
 
     fn queued_task(media: &str, batch_index: usize, sent: Vec<i64>) -> Task {
@@ -372,5 +376,33 @@ mod tests {
         }
         // The post was re-read, not re-delivered: nothing was sent.
         assert!(sender.calls().is_empty(), "{:?}", sender.calls());
+    }
+
+    #[tokio::test]
+    async fn unrepairable_task_is_deleted_and_notified_once() {
+        let stores = TestStores::new();
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let ctx = stores.ctx(&sender);
+        let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
+        if let Task::SendMediaSequence { source_url, .. } = &mut task {
+            *source_url = "https://example.invalid/post/1".into();
+        }
+        stores
+            .task_queue()
+            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
+            .await
+            .unwrap();
+
+        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+        assert_eq!(sender.messages().len(), 1);
+        assert!(
+            stores
+                .task_queue()
+                .runnable_rows()
+                .await
+                .unwrap()
+                .is_empty(),
+            "unrepairable row must be removed from queue after notifying user"
+        );
     }
 }
