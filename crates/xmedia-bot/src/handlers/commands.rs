@@ -885,12 +885,15 @@ fn debug_report(
     // — escaped text and links included. A long post's caption already
     // carries quote_long_caption's expandable blockquote and the API rejects
     // nested ones (the same rule quote_long_caption applies), so that caption
-    // is shown unwrapped instead of failing to send.
-    let caption = x_media::site::truncate_caption(caption);
+    // is shown unwrapped instead of failing to send; only guard extreme direct
+    // inputs so the closing </blockquote> is preserved.
     let caption = if caption.contains("<blockquote") {
-        caption
+        x_media::site::truncate_html(caption, x_media::site::MAX_CAPTION_CHARS + 128)
     } else {
-        format!("<blockquote>{caption}</blockquote>")
+        format!(
+            "<blockquote>{}</blockquote>",
+            x_media::site::truncate_caption(caption)
+        )
     };
     lines.push(format!("caption: {caption}"));
     lines.push(format!("media ({}):", media.len()));
@@ -910,7 +913,7 @@ fn debug_report(
         "
 ",
     );
-    cap_text(out, MAX_DEBUG_REPORT_CHARS)
+    x_media::site::truncate_html(&out, MAX_DEBUG_REPORT_CHARS)
 }
 
 #[cfg(test)]
@@ -1220,6 +1223,53 @@ mod tests {
         let report = debug_report("u", "twitter", "s", "t", "c", None, false, "p", &media);
         assert!(report.chars().count() <= MAX_DEBUG_REPORT_CHARS, "{report}");
         assert!(report.ends_with('…'), "{report}");
+    }
+
+    #[test]
+    fn debug_report_preserves_balanced_html_under_truncation() {
+        // 1. A quoted caption whose total HTML length exceeds 1024 chars
+        //    (e.g. 1020 visible chars + <blockquote expandable>...</blockquote>)
+        //    must keep </blockquote> intact.
+        let quoted = format!("<blockquote expandable>{}</blockquote>", "a".repeat(1020));
+        let report = debug_report("u", "twitter", "s", "t", "c", None, false, &quoted, &[]);
+        assert_eq!(
+            report.matches("<blockquote").count(),
+            report.matches("</blockquote>").count(),
+            "quoted caption lost its closing blockquote: {report}"
+        );
+
+        // 2. A 3500-char content pushes the caption near the 4000-char report
+        //    limit so truncation lands inside <blockquote>...</blockquote>.
+        let long_content = "界".repeat(3500);
+        let report = debug_report(
+            "https://x.com/u/status/1",
+            "twitter",
+            "https://x.com/u/status/1",
+            "",
+            &long_content,
+            None,
+            false,
+            &format!(
+                "<a href=\"https://x.com/u\">Author</a>: {}",
+                "a".repeat(600)
+            ),
+            &[],
+        );
+        assert!(
+            report.encode_utf16().count() <= MAX_DEBUG_REPORT_CHARS,
+            "utf16 len: {}",
+            report.encode_utf16().count()
+        );
+        assert_eq!(
+            report.matches("<blockquote").count(),
+            report.matches("</blockquote>").count(),
+            "report truncation left unclosed blockquote: {report}"
+        );
+        assert_eq!(
+            report.matches("<a ").count(),
+            report.matches("</a>").count(),
+            "report truncation left unclosed anchor: {report}"
+        );
     }
 
     #[test]
