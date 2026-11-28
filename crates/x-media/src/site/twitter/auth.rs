@@ -42,9 +42,8 @@ static AUTH_TOKEN: LazyLock<Option<String>> = LazyLock::new(|| {
 /// Public "logged in" client token used by the x.com web app.
 const LOGGED_IN_BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 
-/// `TweetDetail` query id (from nazurin; still valid as of 2026-08,
-/// corroborated by the current FxEmbed build — see module caveats).
-const TWEET_DETAIL_QUERY_ID: &str = "_8aYOgEDz35BrBcBal1-_w";
+/// `TweetDetail` query id (from nazurin; updated 2026-11).
+const TWEET_DETAIL_QUERY_ID: &str = "dQDdKtt882nl-Km98FJGSQ";
 
 fn variables(id: &str) -> Value {
     json!({
@@ -185,33 +184,43 @@ fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
 /// TweetWithVisibilityResults wrapper and retweets, returning the
 /// `{core, legacy, ...}` tweet object.
 fn normalize_tweet_result(result: &Value) -> Result<Value, FetchError> {
-    match result.get("__typename").and_then(|t| t.as_str()) {
-        Some("TweetTombstone") => {
-            let text = result
-                .pointer("/tombstone/text/text")
-                .and_then(|t| t.as_str())
-                .unwrap_or("tweet is unavailable");
-            log::warn!("twitter auth fetch: tombstone: {text}");
-            return Err(FetchError::NotFound);
-        }
-        Some("TweetUnavailable") => {
-            let reason = result
-                .get("reason")
-                .and_then(|r| r.as_str())
-                .unwrap_or("unknown");
-            log::warn!("twitter auth fetch: tweet unavailable: {reason}");
-            return Err(FetchError::NotFound);
-        }
-        _ => {}
-    }
-
-    // TweetWithVisibilityResults (e.g. limited replies) nests the real tweet.
-    let tweet = result.get("tweet").unwrap_or(result);
-    // A retweet's media lives on the original tweet.
+    let tweet = unwrap_tweet_result(result)?;
+    // A retweet's media lives on the original tweet, which may itself be
+    // wrapped (e.g. TweetWithVisibilityResults) or tombstoned.
     if let Some(original) = tweet.pointer("/legacy/retweeted_status_result/result") {
-        return Ok(original.clone());
+        return Ok(unwrap_tweet_result(original)?.clone());
     }
     Ok(tweet.clone())
+}
+
+fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
+    loop {
+        match result.get("__typename").and_then(|t| t.as_str()) {
+            Some("TweetTombstone") => {
+                let text = result
+                    .pointer("/tombstone/text/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("tweet is unavailable");
+                log::warn!("twitter auth fetch: tombstone: {text}");
+                return Err(FetchError::NotFound);
+            }
+            Some("TweetUnavailable") => {
+                let reason = result
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("unknown");
+                log::warn!("twitter auth fetch: tweet unavailable: {reason}");
+                return Err(FetchError::NotFound);
+            }
+            _ => {}
+        }
+
+        // TweetWithVisibilityResults (e.g. limited replies) nests the real tweet.
+        let Some(inner) = result.get("tweet") else {
+            return Ok(result);
+        };
+        result = inner;
+    }
 }
 
 /// Maps a GraphQL `{core, legacy, ...}` tweet onto the syndication JSON
@@ -219,13 +228,30 @@ fn normalize_tweet_result(result: &Value) -> Result<Value, FetchError> {
 /// media handling (t.co expansion, `name=orig`, mp4 variant) is reused.
 fn to_syndication_shape(tweet: &Value) -> Option<Value> {
     let legacy = tweet.get("legacy")?;
-    let user = tweet.pointer("/core/user_results/result/legacy")?;
+    let user = tweet.pointer("/core/user_results/result")?;
+    // Newer TweetDetail responses moved `name` and `screen_name` from
+    // `user_results.result.legacy` into `user_results.result.core`; check
+    // `core` first and fall back to `legacy` (matching nazurin's
+    // `normalize_user`) so both API shapes parse cleanly.
+    let user_field = |field: &str| {
+        user.get("core")
+            .and_then(|c| c.get(field))
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                user.get("legacy")
+                    .and_then(|l| l.get(field))
+                    .filter(|v| !v.is_null())
+            })
+            .or_else(|| user.get(field).filter(|v| !v.is_null()))
+    };
+    let name = user_field("name")?;
+    let screen_name = user_field("screen_name")?;
     Some(json!({
         "id_str": legacy.get("id_str"),
         "text": legacy.get("full_text"),
         "user": {
-            "name": user.get("name"),
-            "screen_name": user.get("screen_name"),
+            "name": name,
+            "screen_name": screen_name,
         },
         "possibly_sensitive": legacy.get("possibly_sensitive"),
         "entities": legacy.get("entities"),
@@ -378,5 +404,55 @@ mod tests {
         let json = conversation(wrapped);
         let result = parse_tweet_result(&json, "2083868672721039569").unwrap();
         assert_eq!(result.get("__typename").unwrap(), "Tweet");
+    }
+
+    #[test]
+    fn parses_graphql_tweet_with_user_core_fields() {
+        // Newer TweetDetail responses place `name` and `screen_name` in
+        // `core.user_results.result.core` rather than `legacy`.
+        for user_result in [
+            json!({
+                "__typename": "User",
+                "core": { "name": "Core Name", "screen_name": "core_author" },
+                "legacy": { "description": "no name/screen_name here" }
+            }),
+            json!({
+                "__typename": "User",
+                "core": { "name": "Core Name", "screen_name": "core_author" }
+            }),
+        ] {
+            let mut raw = tweet_result();
+            raw["core"]["user_results"]["result"] = user_result;
+            let shape = to_syndication_shape(&raw).unwrap();
+            let tweet = Tweet::from_syndication_value(shape).unwrap();
+            let fetched: crate::site::Fetched = tweet.into();
+            assert_eq!(
+                fetched.source_url,
+                "https://x.com/core_author/status/2083868672721039569"
+            );
+            assert!(fetched.caption.contains("Core Name"), "{}", fetched.caption);
+        }
+    }
+
+    #[test]
+    fn unwraps_retweet_with_visibility_wrapper_and_tombstone() {
+        let wrapped_original = json!({
+            "__typename": "TweetWithVisibilityResults",
+            "tweet": tweet_result()
+        });
+        let mut rt = tweet_result();
+        rt["legacy"]["retweeted_status_result"] = json!({ "result": wrapped_original });
+        let result = parse_tweet_result(&conversation(rt), "2083868672721039569").unwrap();
+        assert_eq!(result.get("__typename").unwrap(), "Tweet");
+        assert!(to_syndication_shape(&result).is_some());
+
+        let mut rt_tombstone = tweet_result();
+        rt_tombstone["legacy"]["retweeted_status_result"] = json!({
+            "result": { "__typename": "TweetTombstone", "tombstone": {} }
+        });
+        assert!(matches!(
+            parse_tweet_result(&conversation(rt_tombstone), "2083868672721039569"),
+            Err(FetchError::NotFound)
+        ));
     }
 }
