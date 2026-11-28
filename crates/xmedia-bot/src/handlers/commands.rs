@@ -325,6 +325,9 @@ pub(crate) async fn execute_command(
                 .await?;
         }
         Command::SetForwardChannel(channel) => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let result = match set_forward_channel_handler(bot, message, channel).await {
                 Ok(channel_id) => match ctx
                     .chat_store
@@ -359,6 +362,9 @@ pub(crate) async fn execute_command(
             reply(ctx.sender, message.chat.id.0, message.id, result).await?;
         }
         Command::RemoveForwardChannel => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let chat_id = message.chat.id.0;
             let text = match ctx
                 .chat_store
@@ -380,6 +386,9 @@ pub(crate) async fn execute_command(
             reply(ctx.sender, message.chat.id.0, message.id, text).await?;
         }
         Command::EditBeforeForward => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let chat_id = message.chat.id.0;
             let text = match ctx
                 .chat_store
@@ -403,6 +412,9 @@ pub(crate) async fn execute_command(
             reply(ctx.sender, message.chat.id.0, message.id, text).await?;
         }
         Command::SetTemplate(name) => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let chat_id = message.chat.id.0;
             let name = name.trim().to_string();
             let text = match message.reply_to_message() {
@@ -451,6 +463,9 @@ pub(crate) async fn execute_command(
             reply(ctx.sender, message.chat.id.0, message.id, text).await?;
         }
         Command::RemoveTemplate(name) => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let chat_id = message.chat.id.0;
             let name = name.trim().to_string();
             if name.is_empty() {
@@ -501,6 +516,9 @@ pub(crate) async fn execute_command(
             reply(ctx.sender, message.chat.id.0, message.id, text).await?;
         }
         Command::SetFormat(arg) => {
+            if !require_chat_admin(ctx, bot, message).await? {
+                return Ok(());
+            }
             let chat_id = message.chat.id.0;
             let (site, format) = match arg.split_once(char::is_whitespace) {
                 Some((site, format)) if !format.trim().is_empty() => {
@@ -625,6 +643,16 @@ pub(crate) async fn execute_command(
             }
         }
         Command::Test(arg) => {
+            if !message.chat.is_private() && !is_bot_admin(ctx, message) {
+                reply(
+                    ctx.sender,
+                    message.chat.id.0,
+                    message.id,
+                    "Use /test in a private chat.",
+                )
+                .await?;
+                return Ok(());
+            }
             let url = arg.trim();
             if url.is_empty() {
                 reply(
@@ -731,18 +759,89 @@ pub(crate) async fn execute_command(
     Ok(())
 }
 
+fn is_bot_admin(ctx: &AppContext<'_>, message: &Message) -> bool {
+    message
+        .from
+        .as_ref()
+        .is_some_and(|user| ctx.config.admin_ids.contains(&(user.id.0 as i64)))
+}
+
+fn is_chat_admin_member(member: &teloxide::types::ChatMember) -> bool {
+    matches!(
+        member.kind,
+        teloxide::types::ChatMemberKind::Owner(_)
+            | teloxide::types::ChatMemberKind::Administrator(_)
+    )
+}
+
+/// Gate for commands that mutate a chat's settings: always allowed in private
+/// chats or for bot admins; groups/supergroups require group admin status.
+async fn require_chat_admin(
+    ctx: &AppContext<'_>,
+    bot: &Bot,
+    message: &Message,
+) -> Result<bool, RequestError> {
+    if message.chat.is_private() || is_bot_admin(ctx, message) {
+        return Ok(true);
+    }
+    if message.chat.is_group() || message.chat.is_supergroup() {
+        let Some(sender) = message.from.as_ref() else {
+            reply(
+                ctx.sender,
+                message.chat.id.0,
+                message.id,
+                "Only group administrators can change chat settings.",
+            )
+            .await?;
+            return Ok(false);
+        };
+        match bot.get_chat_member(message.chat.id, sender.id).await {
+            Ok(member) if is_chat_admin_member(&member) => return Ok(true),
+            Ok(_) => {
+                reply(
+                    ctx.sender,
+                    message.chat.id.0,
+                    message.id,
+                    "Only group administrators can change chat settings.",
+                )
+                .await?;
+                return Ok(false);
+            }
+            Err(e) => {
+                log::warn!("failed to verify group admin in {}: {e}", message.chat.id);
+                reply(
+                    ctx.sender,
+                    message.chat.id.0,
+                    message.id,
+                    "Could not verify your group administrator status.",
+                )
+                .await?;
+                return Ok(false);
+            }
+        }
+    }
+    reply(
+        ctx.sender,
+        message.chat.id.0,
+        message.id,
+        "Only group administrators can change chat settings.",
+    )
+    .await?;
+    Ok(false)
+}
+
 /// The gate the admin-only commands share: `Some(sender_id)` for an admin,
 /// `None` after the refusal has been sent (the command then returns).
 async fn require_admin(
     ctx: &AppContext<'_>,
     message: &Message,
 ) -> Result<Option<i64>, RequestError> {
-    let sender_id = message
-        .from
-        .as_ref()
-        .map(|user| user.id.0 as i64)
-        .unwrap_or(-1);
-    if ctx.config.admin_ids.contains(&sender_id) {
+    if is_bot_admin(ctx, message) {
+        let sender_id = message
+            .from
+            .as_ref()
+            .map(|user| user.id.0 as i64)
+            .unwrap_or(-1);
         return Ok(Some(sender_id));
     }
     reply(ctx.sender, message.chat.id.0, message.id, "Admin only.").await?;
@@ -1709,5 +1808,160 @@ mod tests {
             Ok(Command::Help)
         ));
         assert!(Command::parse("/help@other_bot", "test_bot").is_err());
+    }
+
+    fn group_message(chat_id: i64, user_id: Option<i64>, text: &str) -> Message {
+        let mut val = serde_json::json!({
+            "message_id": 2,
+            "date": 0,
+            "chat": { "id": chat_id, "type": "supergroup", "title": "g" },
+            "text": text,
+        });
+        if let Some(uid) = user_id {
+            val["from"] = serde_json::json!({ "id": uid, "is_bot": false, "first_name": "u" });
+        }
+        serde_json::from_value(val).expect("group message deserializes")
+    }
+
+    #[tokio::test]
+    async fn test_command_refuses_non_admin_in_group() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk, Outcome::MessageOk], || {
+            api_error("boom")
+        });
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![5];
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+
+        // Non-admin in group must be rejected before any URL fetch.
+        let outsider = group_message(-100, Some(9), "/test https://x.com/u/status/1");
+        execute_command(
+            &ctx,
+            &bot,
+            &outsider,
+            Command::Test("https://x.com/u/status/1".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sender.messages(), vec!["Use /test in a private chat."]);
+
+        // Bot admin in group is still permitted.
+        let admin = group_message(-100, Some(5), "/test");
+        execute_command(&ctx, &bot, &admin, Command::Test(String::new()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.messages(),
+            vec![
+                "Use /test in a private chat.".to_string(),
+                "Usage: /test <post url>".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_config_commands_require_admin_and_classify_chat_members() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![5];
+        stores
+            .chat_store()
+            .update(-100, |data| {
+                data.forward_channel_id = Some(-100999);
+                data.template.insert("tpl".into(), "<b>[]</b>".into());
+            })
+            .await
+            .unwrap();
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+        let anon = group_message(-100, None, "/set_format");
+
+        for cmd in [
+            Command::SetFormat("twitter {url}".into()),
+            Command::EditBeforeForward,
+            Command::RemoveForwardChannel,
+            Command::SetTemplate("x".into()),
+            Command::RemoveTemplate("tpl".into()),
+        ] {
+            execute_command(&ctx, &bot, &anon, cmd).await.unwrap();
+        }
+        assert_eq!(
+            sender.messages(),
+            vec!["Only group administrators can change chat settings."; 5]
+        );
+        let stored = stores.chat_store().get(-100).await;
+        assert_eq!(stored.forward_channel_id, Some(-100999));
+        assert!(stored.format_for("twitter").is_empty());
+        assert!(stored.template.contains_key("tpl"));
+
+        // Bot admin in a group succeeds without needing a Telegram getChatMember lookup.
+        let admin = group_message(-100, Some(5), "/set_format twitter {url}");
+        execute_command(
+            &ctx,
+            &bot,
+            &admin,
+            Command::SetFormat("twitter {url}".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stores.chat_store().get(-100).await.format_for("twitter"),
+            "{url}"
+        );
+
+        for (status, expected) in [
+            (
+                serde_json::json!({ "status": "creator", "is_anonymous": false }),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "status": "administrator",
+                    "is_anonymous": false,
+                    "can_be_edited": false,
+                    "can_manage_chat": true,
+                    "can_change_info": false,
+                    "can_delete_messages": false,
+                    "can_manage_video_chats": false,
+                    "can_invite_users": false,
+                    "can_restrict_members": false,
+                    "can_promote_members": false
+                }),
+                true,
+            ),
+            (serde_json::json!({ "status": "member" }), false),
+            (
+                serde_json::json!({
+                    "status": "restricted",
+                    "is_member": true,
+                    "can_send_messages": true,
+                    "can_send_audios": true,
+                    "can_send_documents": true,
+                    "can_send_photos": true,
+                    "can_send_videos": true,
+                    "can_send_video_notes": true,
+                    "can_send_voice_notes": true,
+                    "can_send_polls": true,
+                    "can_send_other_messages": true,
+                    "can_add_web_page_previews": true,
+                    "can_change_info": false,
+                    "can_invite_users": false,
+                    "can_pin_messages": false,
+                    "can_manage_topics": false,
+                    "until_date": 0
+                }),
+                false,
+            ),
+            (serde_json::json!({ "status": "left" }), false),
+            (
+                serde_json::json!({ "status": "kicked", "until_date": 0 }),
+                false,
+            ),
+        ] {
+            let mut val = status;
+            val["user"] = serde_json::json!({ "id": 1, "is_bot": false, "first_name": "u" });
+            let member: teloxide::types::ChatMember = serde_json::from_value(val).unwrap();
+            assert_eq!(super::is_chat_admin_member(&member), expected, "{member:?}");
+        }
     }
 }
