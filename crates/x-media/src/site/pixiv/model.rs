@@ -72,5 +72,7 @@ pub struct UgoiraZipUrlsModel {
 
 #[derive(Deserialize, Debug)]
 pub struct UgoiraFrameModel {
+    #[serde(default)]
+    pub file: String,
     pub delay: u32,
 }

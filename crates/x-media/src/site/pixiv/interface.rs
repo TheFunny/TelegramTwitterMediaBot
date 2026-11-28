@@ -118,7 +118,12 @@ fn pixiv_error_is_retryable(err: &PixivError) -> bool {
 /// The match is on the media host, not the site PATTERN — pixiv's PATTERN
 /// only matches `pixiv.net/artworks/...`, never `i.pximg.net`.
 pub fn media_headers(url: &str) -> Option<Vec<(&'static str, String)>> {
-    if url.to_ascii_lowercase().contains("pximg.net") {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "pximg.net" || host.ends_with(".pximg.net") {
         Some(vec![("Referer", "https://www.pixiv.net/".to_string())])
     } else {
         None
@@ -504,8 +509,13 @@ mod tests {
             media_headers("https://i.pximg.net/img-original/img/1.png"),
             Some(vec![("Referer", "https://www.pixiv.net/".to_string())])
         );
+        assert_eq!(
+            media_headers("https://pximg.net/img-original/img/1.png"),
+            Some(vec![("Referer", "https://www.pixiv.net/".to_string())])
+        );
         assert_eq!(media_headers("https://www.pixiv.net/artworks/1"), None);
         assert_eq!(media_headers("https://x.com/u/status/1"), None);
+        assert_eq!(media_headers("https://evil.example/pximg.net/1.jpg"), None);
     }
 
     #[test]

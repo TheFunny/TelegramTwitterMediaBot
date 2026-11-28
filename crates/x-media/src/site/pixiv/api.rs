@@ -4,11 +4,13 @@
 //! `app-api.pixiv.net`, deserialized with the kept `model.rs` types.
 
 use super::interface::Illustration;
-use super::model::{IllustrationModel, UgoiraMetadataModel};
+use super::model::{IllustrationModel, UgoiraFrameModel, UgoiraMetadataModel};
 use crate::media::Media;
 use crate::site::FetchError;
+use std::collections::HashMap;
 use std::env;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -68,6 +70,73 @@ fn map_response_error(error: FetchError) -> PixivError {
     }
 }
 
+fn extract_api_error(json: &serde_json::Value, fallback: &str) -> String {
+    [
+        json.pointer("/error/user_message"),
+        json.pointer("/error/message"),
+        json.get("error"),
+        json.get("message"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|v| v.as_str())
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or(fallback)
+    .to_string()
+}
+
+fn map_detail_error(err: PixivError) -> FetchError {
+    match err {
+        PixivError::Status(404 | 410) => FetchError::NotFound,
+        other => FetchError::Pixiv(other),
+    }
+}
+
+fn escape_concat_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "'\\''")
+}
+
+/// Builds an ffmpeg concat demuxer playlist honoring each ugoira frame's
+/// filename (when present) and individual millisecond delay.
+fn build_ugoira_concat_list(
+    frames: &[UgoiraFrameModel],
+    extracted: &HashMap<String, PathBuf>,
+    fallback_order: &[PathBuf],
+) -> Result<String, String> {
+    if frames.is_empty() {
+        return Err("empty frame metadata".to_string());
+    }
+    let mut out = String::new();
+    let mut last_escaped = None;
+    for (idx, frame) in frames.iter().enumerate() {
+        let path = if !frame.file.is_empty() {
+            extracted
+                .get(&frame.file)
+                .or_else(|| {
+                    Path::new(&frame.file)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| extracted.get(n))
+                })
+                .or_else(|| fallback_order.get(idx))
+        } else {
+            fallback_order.get(idx)
+        }
+        .ok_or_else(|| format!("missing ugoira frame {idx} ({})", frame.file))?;
+        let escaped = escape_concat_path(path);
+        let duration_secs = frame.delay.max(1) as f64 / 1000.0;
+        out.push_str(&format!("file '{escaped}'\nduration {duration_secs:.6}\n"));
+        last_escaped = Some(escaped);
+    }
+    if let Some(last) = last_escaped {
+        // ffmpeg's concat demuxer uses the trailing line without a duration so
+        // the preceding frame keeps its full duration.
+        out.push_str(&format!("file '{last}'\n"));
+    }
+    Ok(out)
+}
+
 /// Native pixiv app-API client.
 pub struct PixivAPI {
     refresh_token: String,
@@ -79,6 +148,16 @@ impl PixivAPI {
         Self {
             refresh_token,
             access_token: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn invalidate_access_token(&self, failed_token: &str) {
+        let mut guard = self.access_token.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == failed_token)
+        {
+            *guard = None;
         }
     }
 
@@ -112,13 +191,7 @@ impl PixivAPI {
         let access_token = json
             .get("access_token")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                let message = json
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("invalid token response");
-                PixivError::Api(message.to_string())
-            })?
+            .ok_or_else(|| PixivError::Api(extract_api_error(&json, "invalid token response")))?
             .to_string();
         let expires_in = json
             .get("expires_in")
@@ -131,18 +204,32 @@ impl PixivAPI {
         Ok(access_token)
     }
 
+    async fn authed_get(&self, url: &str) -> Result<reqwest::Response, PixivError> {
+        let send_once = |token: &str| {
+            crate::site::CLIENT
+                .get(url)
+                .header("app-os", "ios")
+                .header("app-os-version", "14.6")
+                .header("User-Agent", APP_USER_AGENT)
+                .bearer_auth(token)
+                .send()
+        };
+        let token = self.get_access_token().await?;
+        let response = send_once(&token).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.invalidate_access_token(&token).await;
+            let refreshed = self.get_access_token().await?;
+            return Ok(send_once(&refreshed).await?);
+        }
+        Ok(response)
+    }
+
     /// Fetches illust detail from the app API.
     pub async fn illust_detail(&self, illust_id: u64) -> Result<IllustrationModel, PixivError> {
-        let access_token = self.get_access_token().await?;
-        let response = crate::site::CLIENT
-            .get(format!(
+        let response = self
+            .authed_get(&format!(
                 "{APP_API_URL}/v1/illust/detail?illust_id={illust_id}"
             ))
-            .header("app-os", "ios")
-            .header("app-os-version", "14.6")
-            .header("User-Agent", APP_USER_AGENT)
-            .bearer_auth(access_token)
-            .send()
             .await?;
         if !response.status().is_success() {
             return Err(PixivError::Status(response.status().as_u16()));
@@ -151,11 +238,10 @@ impl PixivAPI {
             .await
             .map_err(map_response_error)?;
         if json.get("error").is_some() {
-            let message = json
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("illust detail failed");
-            return Err(PixivError::Api(message.to_string()));
+            return Err(PixivError::Api(extract_api_error(
+                &json,
+                "illust detail failed",
+            )));
         }
         let illust = json
             .get("illust")
@@ -164,7 +250,10 @@ impl PixivAPI {
     }
 
     pub async fn fetch(&self, illust_id: u64) -> Result<Illustration, FetchError> {
-        let model = self.illust_detail(illust_id).await?;
+        let model = self
+            .illust_detail(illust_id)
+            .await
+            .map_err(map_detail_error)?;
         let mut illustration = Illustration::from_model(&model);
         if model.r#type == "ugoira" {
             // Real ugoira support: download the frame zip and encode an MP4.
@@ -193,16 +282,10 @@ impl PixivAPI {
 
     /// Fetches ugoira metadata (frame zip + frame delays) from the app API.
     pub async fn ugoira_metadata(&self, illust_id: u64) -> Result<UgoiraMetadataModel, PixivError> {
-        let access_token = self.get_access_token().await?;
-        let response = crate::site::CLIENT
-            .get(format!(
+        let response = self
+            .authed_get(&format!(
                 "{APP_API_URL}/v1/ugoira/metadata?illust_id={illust_id}"
             ))
-            .header("app-os", "ios")
-            .header("app-os-version", "14.6")
-            .header("User-Agent", APP_USER_AGENT)
-            .bearer_auth(access_token)
-            .send()
             .await?;
         if !response.status().is_success() {
             return Err(PixivError::Status(response.status().as_u16()));
@@ -211,11 +294,10 @@ impl PixivAPI {
             .await
             .map_err(map_response_error)?;
         if json.get("error").is_some() {
-            let message = json
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ugoira metadata failed");
-            return Err(PixivError::Api(message.to_string()));
+            return Err(PixivError::Api(extract_api_error(
+                &json,
+                "ugoira metadata failed",
+            )));
         }
         let metadata = json
             .get("ugoira_metadata")
@@ -282,7 +364,7 @@ impl PixivAPI {
                 other => PixivError::Api(format!("frame zip download failed: {other}")),
             })?;
         drop(zip_out);
-        let frame_delays = metadata.frames.iter().map(|f| f.delay).collect::<Vec<_>>();
+        let frames = metadata.frames;
         let result =
             tokio::task::spawn_blocking(move || -> Result<(String, tempfile::TempDir), String> {
                 let frames_dir = tempfile::Builder::new()
@@ -302,14 +384,24 @@ impl PixivAPI {
                 }
                 check_ugoira_archive_size(archive.len(), 0)?;
 
-                let mut count = 0usize;
                 let mut unpacked = 0u64;
-                let mut extension = "jpg";
+                let mut extracted: HashMap<String, PathBuf> = HashMap::new();
+                let mut fallback_order: Vec<PathBuf> = Vec::with_capacity(archive.len());
                 for i in 0..archive.len() {
                     let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                    if entry.is_dir() {
+                        continue;
+                    }
                     if entry.size() > 64 * 1024 * 1024 {
                         return Err(format!("frame {i} exceeds size cap"));
                     }
+                    let sanitized_name = entry.name().ok().and_then(|name| {
+                        Path::new(name.as_ref())
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                    });
                     let mut bytes = Vec::new();
                     entry
                         .take(64 * 1024 * 1024 + 1)
@@ -322,41 +414,39 @@ impl PixivAPI {
                         .checked_add(bytes.len() as u64)
                         .ok_or_else(|| "ugoira unpacked size overflow".to_string())?;
                     check_ugoira_archive_size(archive.len(), unpacked)?;
-                    if i == 0 {
-                        extension = if bytes.starts_with(&[0xFF, 0xD8]) {
-                            "jpg"
-                        } else if bytes.starts_with(b"\x89PNG") {
-                            "png"
-                        } else {
-                            "jpg"
-                        };
-                    }
+                    let extension = if bytes.starts_with(b"\x89PNG") {
+                        "png"
+                    } else if bytes.starts_with(b"GIF8") {
+                        "gif"
+                    } else {
+                        "jpg"
+                    };
                     let path = frames_dir
                         .path()
-                        .join(format!("img_{count:05}.{extension}"));
+                        .join(format!("img_{:05}.{extension}", fallback_order.len()));
                     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-                    count += 1;
+                    if let Some(file_name) = sanitized_name {
+                        extracted.insert(file_name, path.clone());
+                    }
+                    fallback_order.push(path);
                 }
-                if count == 0 {
+                if fallback_order.is_empty() {
                     return Err("empty frame zip".to_string());
                 }
-                // Constant rate from the median frame delay (ms).
-                let mut delays = frame_delays;
-                delays.sort_unstable();
-                let median = delays[delays.len() / 2].max(1);
-                let framerate = 1000.0 / median as f64;
+                let list = build_ugoira_concat_list(&frames, &extracted, &fallback_order)?;
+                let list_path = frames_dir.path().join("list.txt");
+                std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
 
                 let output = out_dir.path().join("ugoira.mp4");
                 let mut child = std::process::Command::new("ffmpeg")
                     .args([
                         "-y",
-                        "-framerate",
-                        &framerate.to_string(),
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
                         "-i",
-                        &frames_dir
-                            .path()
-                            .join(format!("img_%05d.{extension}"))
-                            .to_string_lossy(),
+                        &list_path.to_string_lossy(),
                         // libx264 needs even dimensions; pixiv ugoira frames can
                         // be odd-sized (e.g. 277x405).
                         "-vf",
@@ -402,31 +492,31 @@ impl PixivAPI {
             })?;
         match result {
             Ok(pair) => Ok(Some(pair)),
-            Err(message) => {
-                log::error!("ugoira encode failed for {illust_id}: {message}");
-                Ok(None)
-            }
+            Err(message) => Err(PixivError::Api(format!("ugoira encode failed: {message}"))),
         }
     }
+}
+
+fn trim_token(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn refresh_token_from_env() -> Option<String> {
+    trim_token(env::var("PIXIV_REFRESH_TOKEN").ok())
 }
 
 /// pixiv3-rs replacement: `None` when `PIXIV_REFRESH_TOKEN` is unset or empty
 /// (compose injects an empty string for a blank `.env` value; an empty token
 /// must mean "not configured" instead of being sent to OAuth).
-static PIXIV_CLIENT: LazyLock<Option<PixivAPI>> = LazyLock::new(|| {
-    env::var("PIXIV_REFRESH_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty())
-        .map(PixivAPI::new)
-});
+static PIXIV_CLIENT: LazyLock<Option<PixivAPI>> =
+    LazyLock::new(|| refresh_token_from_env().map(PixivAPI::new));
 
 /// Set at startup when the login validation fails; pixiv stays disabled until
 /// the next process start.
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn enabled() -> bool {
-    !DISABLED.load(Ordering::Relaxed)
-        && env::var("PIXIV_REFRESH_TOKEN").is_ok_and(|token| !token.is_empty())
+    !DISABLED.load(Ordering::Relaxed) && refresh_token_from_env().is_some()
 }
 
 /// Permanently disables pixiv until the next process start.
@@ -560,5 +650,88 @@ mod tests {
                 .expect("decode frame");
             assert_eq!(frame, expected, "frame {index}");
         }
+    }
+
+    #[test]
+    fn extract_api_error_reads_nested_user_message_and_message() {
+        let nested_user = serde_json::json!({
+            "error": { "user_message": "作品を閲覧できません", "message": "Rate limit" }
+        });
+        assert_eq!(
+            extract_api_error(&nested_user, "fallback"),
+            "作品を閲覧できません"
+        );
+
+        let nested_msg = serde_json::json!({
+            "error": { "user_message": "", "message": "Invalid Request" }
+        });
+        assert_eq!(
+            extract_api_error(&nested_msg, "fallback"),
+            "Invalid Request"
+        );
+
+        let flat_oauth = serde_json::json!({ "error": "invalid_grant" });
+        assert_eq!(extract_api_error(&flat_oauth, "fallback"), "invalid_grant");
+
+        let empty = serde_json::json!({});
+        assert_eq!(extract_api_error(&empty, "fallback"), "fallback");
+    }
+
+    #[test]
+    fn build_ugoira_concat_list_respects_frame_order_and_variable_delays() {
+        let frames = vec![
+            UgoiraFrameModel {
+                file: "000001.png".into(),
+                delay: 40,
+            },
+            UgoiraFrameModel {
+                file: "000000.jpg".into(),
+                delay: 250,
+            },
+        ];
+        let mut extracted = HashMap::new();
+        extracted.insert(
+            "000000.jpg".into(),
+            PathBuf::from("/tmp/dir'1/img_00000.jpg"),
+        );
+        extracted.insert(
+            "000001.png".into(),
+            PathBuf::from("/tmp/dir'1/img_00001.png"),
+        );
+        let fallback = vec![
+            PathBuf::from("/tmp/dir'1/img_00000.jpg"),
+            PathBuf::from("/tmp/dir'1/img_00001.png"),
+        ];
+
+        let list = build_ugoira_concat_list(&frames, &extracted, &fallback).unwrap();
+        assert_eq!(
+            list,
+            "file '/tmp/dir'\\''1/img_00001.png'\nduration 0.040000\n\
+             file '/tmp/dir'\\''1/img_00000.jpg'\nduration 0.250000\n\
+             file '/tmp/dir'\\''1/img_00000.jpg'\n"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_or_crlf_refresh_token_is_trimmed() {
+        assert_eq!(trim_token(Some("abc\r\n".into())).as_deref(), Some("abc"));
+        assert_eq!(trim_token(Some("  \r\n ".into())), None);
+        assert_eq!(trim_token(None), None);
+    }
+
+    #[test]
+    fn status_404_maps_to_not_found() {
+        assert!(matches!(
+            map_detail_error(PixivError::Status(404)),
+            FetchError::NotFound
+        ));
+        assert!(matches!(
+            map_detail_error(PixivError::Status(410)),
+            FetchError::NotFound
+        ));
+        assert!(matches!(
+            map_detail_error(PixivError::Status(403)),
+            FetchError::Pixiv(PixivError::Status(403))
+        ));
     }
 }
