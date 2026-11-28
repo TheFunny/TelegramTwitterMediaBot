@@ -56,27 +56,31 @@ RUN set -eu; \
     rm /tmp/ffmpeg.zip; \
     /usr/local/bin/ffmpeg -version >/dev/null
 
-# 2. Rust dependencies next: only the manifests plus stub sources, so the
-#    expensive dependency fetch + compile lives in a layer invalidated only by
-#    manifest/lock changes.
+# 2. Build the release binary with BuildKit cache mounts for Cargo's registry
+#    and incremental target/ artifacts. Because the mounts live outside the
+#    image layers, bumping crate versions or updating a single crate in
+#    Cargo.lock reuses the rest of the compiled dependencies instead of
+#    recompiling from scratch.
+#    - The rustc version marker wipes /build/target when rust:1-bookworm
+#      upgrades the compiler so stale artifacts never accumulate unboundedly.
+#    - `touch` ensures our own workspace .rs files are always newer than
+#      cached dep-info/artifacts in /build/target (Cargo's mtime check).
+#    - The finished binary is installed out of the ephemeral cache mount to
+#      /usr/local/bin/xmedia-bot so the runtime stage can COPY it.
 COPY Cargo.toml Cargo.lock ./
-COPY crates/x-media/Cargo.toml crates/x-media/Cargo.toml
-COPY crates/xmedia-bot/Cargo.toml crates/xmedia-bot/Cargo.toml
-RUN mkdir -p crates/x-media/src crates/xmedia-bot/src \
-    && printf 'fn main() {}\n' > crates/xmedia-bot/src/main.rs \
-    && : > crates/x-media/src/lib.rs \
-    && cargo build --release --locked -p xmedia-bot
-
-# 3. Real sources last: only our crates recompile on source changes. Cargo's
-#    freshness check is mtime-based; the COPY'd host files usually predate the
-#    stub build, so cargo would consider the stub up to date and never
-#    compile the real sources. `touch` makes every .rs newer than the stub
-#    artifacts, forcing a rebuild of just the two crates while the compiled
-#    dependency layer stays cached. (`cargo clean -p` does NOT work here — it
-#    removes 0 files and the stub binary silently ships.)
 COPY crates/ ./crates/
-RUN find crates -type f -name '*.rs' -exec touch {} + \
-    && cargo build --release --locked -p xmedia-bot
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/build/target \
+    set -eu; \
+    rustc --version > /tmp/rustc-version; \
+    if ! cmp -s /tmp/rustc-version /build/target/.rustc-version; then \
+        find /build/target -mindepth 1 -delete; \
+        cp /tmp/rustc-version /build/target/.rustc-version; \
+    fi; \
+    rm -f /tmp/rustc-version; \
+    find crates -type f -name '*.rs' -exec touch {} +; \
+    cargo build --release --locked -p xmedia-bot; \
+    install -m 0755 /build/target/release/xmedia-bot /usr/local/bin/xmedia-bot
 
 # ---------- runtime stage ----------
 FROM debian:bookworm-slim
@@ -96,7 +100,7 @@ LABEL org.opencontainers.image.title="${APP_NAME}"
 COPY --from=builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
 
 WORKDIR /app
-COPY --from=builder /build/target/release/xmedia-bot /usr/local/bin/xmedia-bot
+COPY --from=builder /usr/local/bin/xmedia-bot /usr/local/bin/xmedia-bot
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod a+x /app/docker-entrypoint.sh
 
