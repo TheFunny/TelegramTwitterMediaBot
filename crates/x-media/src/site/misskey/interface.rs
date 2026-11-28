@@ -29,16 +29,194 @@ impl Site for MisskeySite {
     fn fetch_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
         Box::pin(async move { fetch_from_url(url).await })
     }
+
+    fn fetch_inline_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
+        Box::pin(async move { fetch_inline_from_url(url).await })
+    }
 }
 
 pub static PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:https?://)?misskey\.io/notes/([\w.\-~]+)").unwrap());
 
+fn is_webm_mime(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .is_some_and(|base| base.trim().eq_ignore_ascii_case("video/webm"))
+}
+
+/// Alignment flags (one per `Fetched::media` element) indicating which items
+/// originate from `video/webm` DriveFiles.
+fn webm_item_flags(note: &model::Note) -> Vec<bool> {
+    effective(note)
+        .files
+        .iter()
+        .filter_map(|file| {
+            media_from_file(file)
+                .map(|_| file.mime_type.starts_with("video/") && is_webm_mime(&file.mime_type))
+        })
+        .collect()
+}
+
+fn strip_webm_for_inline(note: model::Note) -> Fetched {
+    let flags = webm_item_flags(&note);
+    let mut fetched: Fetched = note.into();
+    let mut iter = flags.into_iter();
+    fetched.media.retain(|_| !iter.next().unwrap_or(false));
+    fetched
+}
+
+pub async fn fetch_inline_from_url(url: &str) -> Result<Fetched, FetchError> {
+    let caps = PATTERN.captures(url).ok_or(FetchError::NotFound)?;
+    let note_id = caps.get(1).ok_or(FetchError::NotFound)?.as_str();
+    let note = fetch(note_id).await?;
+    Ok(strip_webm_for_inline(note))
+}
+
+fn transcode_webm_ffmpeg(
+    in_path: &std::path::Path,
+    out_path: &std::path::Path,
+    extra_video_args: &[&str],
+    audio_bitrate: &str,
+) -> Result<u64, String> {
+    let in_str = in_path.to_string_lossy().into_owned();
+    let out_str = out_path.to_string_lossy().into_owned();
+    let mut args = vec![
+        "-y",
+        "-i",
+        &in_str,
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "veryfast",
+    ];
+    args.extend_from_slice(extra_video_args);
+    args.extend_from_slice(&[
+        "-c:a",
+        "aac",
+        "-b:a",
+        audio_bitrate,
+        "-movflags",
+        "+faststart",
+        &out_str,
+    ]);
+    crate::site::run_ffmpeg(&args, std::time::Duration::from_secs(300))?;
+    std::fs::metadata(out_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("misskey mp4 metadata: {e}"))
+}
+
+async fn transcode_webm_to_mp4(
+    url: &str,
+    out_dir: &std::path::Path,
+    idx: usize,
+) -> Result<std::path::PathBuf, String> {
+    let in_file = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .suffix(".webm")
+        .tempfile()
+        .map_err(|e| format!("temp webm failed: {e}"))?;
+    let mut in_out = tokio::fs::File::from_std(
+        in_file
+            .as_file()
+            .try_clone()
+            .map_err(|e| format!("temp webm clone failed: {e}"))?,
+    );
+    crate::site::download_media_to_file(url, 100 * 1024 * 1024, &mut in_out)
+        .await
+        .map_err(|e| format!("misskey webm download: {e}"))?;
+    drop(in_out);
+
+    let output = out_dir.join(format!("webm_{idx}.mp4"));
+    let out_clone = output.clone();
+    tokio::task::spawn_blocking(move || {
+        let size = transcode_webm_ffmpeg(in_file.path(), &out_clone, &["-crf", "23"], "128k")?;
+        if size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+            return Ok(out_clone);
+        }
+        let fit_size = match crate::site::probe_duration_secs_ffmpeg(in_file.path()) {
+            Some(duration) if duration > 0.0 => {
+                let video_kbps = ((((44 * 1024 * 1024) as f64 * 8.0 / duration) / 1000.0) - 96.0)
+                    .clamp(150.0, 15_000.0) as u64;
+                let bv = format!("{video_kbps}k");
+                let maxrate = format!("{}k", video_kbps * 5 / 4);
+                let bufsize = format!("{}k", video_kbps * 2);
+                transcode_webm_ffmpeg(
+                    in_file.path(),
+                    &out_clone,
+                    &["-b:v", &bv, "-maxrate", &maxrate, "-bufsize", &bufsize],
+                    "96k",
+                )?
+            }
+            _ => transcode_webm_ffmpeg(in_file.path(), &out_clone, &["-crf", "30"], "96k")?,
+        };
+        if fit_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+            return Err("misskey webm mp4 exceeds Telegram 50 MiB upload limit".to_string());
+        }
+        Ok(out_clone)
+    })
+    .await
+    .map_err(|e| format!("misskey transcode worker panicked: {e}"))?
+}
+
 pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     let caps = PATTERN.captures(url).ok_or(FetchError::NotFound)?;
     let note_id = caps.get(1).ok_or(FetchError::NotFound)?.as_str();
     let note = fetch(note_id).await?;
-    Ok(note.into())
+    let flags = webm_item_flags(&note);
+    let mut fetched: Fetched = note.into();
+    if !flags.iter().any(|&b| b) || crate::site::ffmpeg_missing() {
+        return Ok(fetched);
+    }
+
+    let key = cache_key(url).unwrap_or_else(|| "?".into());
+    let out_dir = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .tempdir()
+        .map_err(|e| FetchError::MediaPrep(format!("misskey webm tempdir: {e}")))?;
+    let mut media = Vec::with_capacity(fetched.media.len());
+    let mut any_transcoded = false;
+    let mut failure: Option<String> = None;
+
+    for (idx, (item, is_webm)) in fetched.media.into_iter().zip(flags).enumerate() {
+        if !is_webm {
+            media.push(item);
+            continue;
+        }
+        let thumbnail_url = match &item {
+            Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
+            _ => String::new(),
+        };
+        match transcode_webm_to_mp4(item.url(), out_dir.path(), idx).await {
+            Ok(mp4_path) => {
+                any_transcoded = true;
+                media.push(Media::Video {
+                    url: mp4_path.to_string_lossy().into_owned(),
+                    thumbnail_url,
+                    fallback_url: None,
+                });
+            }
+            Err(e) => {
+                log::warn!("misskey webm transcode failed for [key={key}]: {e}");
+                failure = Some(e);
+            }
+        }
+    }
+    if media.is_empty()
+        && let Some(reason) = failure
+    {
+        return Err(FetchError::MediaPrep(format!(
+            "misskey webm transcode failed: {reason}"
+        )));
+    }
+    if any_transcoded {
+        fetched._keep_alive = Some(std::sync::Arc::new(out_dir));
+    }
+    fetched.media = media;
+    Ok(fetched)
 }
 
 /// Cache key for a misskey URL: `"misskey:<note id>"`. The prefix is the
@@ -383,6 +561,28 @@ mod tests {
                 .contains("https://misskey.io/@donyan47897\""),
             "{}",
             local_fetched.caption
+        );
+    }
+
+    #[test]
+    fn webm_mime_detection_and_inline_stripping() {
+        assert!(is_webm_mime("video/webm"));
+        assert!(is_webm_mime("video/webm; codecs=vp9,opus"));
+        assert!(is_webm_mime(" VIDEO/WEBM "));
+        assert!(!is_webm_mime("video/mp4"));
+
+        let mut note = base_note();
+        note["files"] = serde_json::json!([
+            { "type": "image/png", "url": "https://m/p.png", "isSensitive": false },
+            { "type": "video/webm; codecs=vp9", "url": "https://m/w.webm", "isSensitive": false },
+            { "type": "video/mp4", "url": "https://m/v.mp4", "isSensitive": false },
+            { "type": "image/gif", "url": "https://m/g.gif", "isSensitive": false }
+        ]);
+        let inline = strip_webm_for_inline(note_json(note));
+        let urls: Vec<&str> = inline.media.iter().map(|m| m.url()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://m/p.png", "https://m/v.mp4", "https://m/g.gif"]
         );
     }
 }
