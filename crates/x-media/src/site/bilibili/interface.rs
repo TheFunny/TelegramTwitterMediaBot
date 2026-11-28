@@ -1,33 +1,37 @@
-//! Site adapter for Bilibili dynamics (图片 / 动图): URL pattern, API fetch and
-//! normalization into [`Fetched`] (see [`crate::site::Site`]).
+//! Site adapter for Bilibili dynamics (图片 / 动图 / 实况图 / 卡片封面): URL pattern,
+//! API fetch and normalization into [`Fetched`] (see [`crate::site::Site`]).
 //!
-//! Scope: the *media images* of a dynamic — the `major.draw` image grid and
-//! the cover of an attached video. Animated (`.gif`) pictures become
-//! [`Media::Animated`], everything else a photo. The video stream itself is
-//! deliberately **not** resolved: `dyn_archive` carries no `cid`, so playing
+//! Scope: the *media* of a dynamic — `major.opus.pics` / `major.draw` image
+//! grids (including Live Photo motion streams via `live_url`), and the covers
+//! of attached video/article/PGC/live cards. Animated (`.gif`) pictures become
+//! [`Media::Animated`], Live Photo motion streams become [`Media::Video`],
+//! and everything else a photo. The full video stream itself (`dyn_archive`)
+//! is deliberately **not** resolved: `dyn_archive` carries no `cid`, so playing
 //! it would mean a second `x/web-interface/view` round trip plus
 //! `x/player/playurl` and its size/quality chasing — the cover plus the post
 //! link is what the operator asked for.
 //!
 //! Text: an image/text post is read from its opus serialization
 //! (`features=itemOpusStyle` — the legacy serialization carries no text at
-//! all), a forward from its own body plus the quote's, and a 视频投稿动态
-//! from the archive card's title, which it has instead of a body.
+//! all), a forward from its own body plus the quote's, and card-only posts
+//! (视频投稿/专栏/番剧/直播动态) from the card's title/summary when `desc` is
+//! empty.
 //!
 //! `b23.tv` short links are not matched: most of them point at videos, which
 //! this adapter does not handle, and matching them would turn a silently
 //! ignored link into the bot's "Failed to fetch media" reply.
 //!
 //! Verified live (2026-09-17): the detail endpoint answers **anonymously**
-//! (no cookie, no WBI signature) to a browser-ish `User-Agent` + `Referer`;
+//! (no login cookie, no WBI signature) to a browser-ish `User-Agent` + `Referer`;
 //! `build`-taking variants and bilibili's own `bilibili_pc/…` UA got `-352`.
 //! Risk control escalates with request volume from one IP — first a plain
-//! request starts answering `-352`, then adding the anonymous device cookies
-//! (`buvid3` + `buvid4`, fetched from [`SPI_URL`] and sent by [`cookie`])
-//! restores `code: 0`, and a heavily flagged IP stays blocked until
-//! `BILIBILI_COOKIE` supplies a logged-in session.
+//! request starts answering `-352`, then sending anonymous device cookies
+//! (`buvid3` + `buvid4` from [`SPI_URL`]) paired with an auto-renewing
+//! `bili_ticket` from `GenWebTicket` ([`super::ticket`]) and a full Chrome
+//! `User-Agent` + `Origin` lowers `-352` risk, while a heavily flagged IP stays
+//! blocked until `BILIBILI_COOKIE` supplies a logged-in session.
 
-use super::model;
+use super::{model, ticket};
 use crate::media::Media;
 use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture, compose_text};
 use html_escape::encode_text;
@@ -40,9 +44,16 @@ const API_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
 /// Anonymous device-fingerprint endpoint handing out `buvid3`/`buvid4`.
 const SPI_URL: &str = "https://api.bilibili.com/x/frontend/finger/spi";
 
+/// Desktop Chrome User-Agent sent with bilibili API requests so they do not
+/// go out with the shared client's minimal `"Mozilla/5.0"` string.
+pub(super) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 /// Sent with every API request: requests without it are the ones bilibili
 /// risk-controls (`code -352`, HTTP 412).
-const REFERER: &str = "https://www.bilibili.com/";
+pub(super) const REFERER: &str = "https://www.bilibili.com/";
+
+/// Sent alongside `Referer` on bilibili web API requests.
+pub(super) const ORIGIN: &str = "https://www.bilibili.com";
 
 /// Web feature flag that makes the detail endpoint serialize an image/text
 /// post as `major.opus` instead of the legacy `major.draw` + `desc` pair.
@@ -134,7 +145,8 @@ pub fn cache_key(url: &str) -> Option<String> {
 // adapter does not override `Site::media_headers`.
 
 /// `Cookie` header for bilibili requests: the operator's `BILIBILI_COOKIE`
-/// when set, otherwise the anonymous device cookies.
+/// when set, otherwise the anonymous device cookies (`buvid3`/`buvid4`) paired
+/// with an auto-renewing `bili_ticket`.
 ///
 /// Device cookies are the adapter's own fix for risk control, not merely
 /// insurance — verified 2026-09-17 on an IP bilibili had flagged: every
@@ -145,6 +157,14 @@ async fn cookie() -> Option<String> {
     if let Some(cookie) = COOKIE.as_deref() {
         return Some(cookie.to_string());
     }
+    let (buvid, web_ticket) = tokio::join!(
+        cached_buvid(),
+        ticket::cached_web_ticket(USER_AGENT, REFERER, ORIGIN)
+    );
+    assemble_cookie(buvid.as_deref(), web_ticket.as_deref())
+}
+
+async fn cached_buvid() -> Option<String> {
     // ponytail: cached for the process lifetime, a failed attempt included.
     // Refetching after a `-352` would mint a new device id for the same
     // flagged IP — the escalation path is BILIBILI_COOKIE.
@@ -170,11 +190,32 @@ async fn cookie() -> Option<String> {
     Some(BUVID.lock().await.get_or_insert(fetched).clone())
 }
 
+fn assemble_cookie(buvid: Option<&str>, web_ticket: Option<&str>) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(buvid) = buvid.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(buvid.to_string());
+    }
+    if let Some(ticket) = web_ticket.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("bili_ticket={ticket}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 /// Fetches the device cookies bilibili hands to any visitor. The result is
 /// deliberately not an error: an unavailable fingerprint endpoint just means
 /// requests go out without a cookie.
 async fn fetch_buvid() -> Result<Option<String>, FetchError> {
-    let response = crate::site::CLIENT.get(SPI_URL).send().await?;
+    let response = crate::site::CLIENT
+        .get(SPI_URL)
+        .header("User-Agent", USER_AGENT)
+        .header("Referer", REFERER)
+        .header("Origin", ORIGIN)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(crate::site::status_error("bilibili", &response));
     }
@@ -193,7 +234,11 @@ fn buvid_cookie(fingerprint: &model::Fingerprint) -> Option<String> {
 }
 
 async fn request(url: &str) -> reqwest::RequestBuilder {
-    let request = crate::site::CLIENT.get(url).header("Referer", REFERER);
+    let request = crate::site::CLIENT
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Referer", REFERER)
+        .header("Origin", ORIGIN);
     match cookie().await {
         Some(cookie) => request.header("Cookie", cookie),
         None => request,
@@ -331,17 +376,63 @@ fn opus(item: &model::Item) -> Option<&model::Opus> {
     major(item).and_then(|major| major.opus.as_ref())
 }
 
-fn archive_title(item: &model::Item) -> Option<&str> {
-    major(item)
-        .and_then(|major| major.archive.as_ref())
-        .and_then(|archive| archive.title.as_deref())
-        .filter(|title| !title.trim().is_empty())
+fn card_parts(item: &model::Item) -> (String, String) {
+    let Some(major) = major(item) else {
+        return (String::new(), String::new());
+    };
+    if let Some(archive) = major.archive.as_ref() {
+        let title = archive
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            return (title, String::new());
+        }
+    }
+    if let Some(article) = major.article.as_ref() {
+        let title = article
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let body = article
+            .desc
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !title.is_empty() || !body.is_empty() {
+            return (title, body);
+        }
+    }
+    if let Some(pgc) = major.pgc.as_ref() {
+        let title = pgc.title.as_deref().unwrap_or_default().trim().to_string();
+        if !title.is_empty() {
+            return (title, String::new());
+        }
+    }
+    if let Some(live_rcmd) = major.live_rcmd.as_ref()
+        && let Some(content) = live_rcmd.parse()
+        && let Some(title) = content.title().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return (title.to_string(), String::new());
+    }
+    if let Some(live) = major.live.as_ref() {
+        let title = live.title.as_deref().unwrap_or_default().trim().to_string();
+        if !title.is_empty() {
+            return (title, String::new());
+        }
+    }
+    (String::new(), String::new())
 }
 
 /// The dynamic's own words, richest source first: the opus document's
 /// headline and body → the legacy body (`module_dynamic.desc.text`) → the
-/// attached video's card title, which is the text of a 视频投稿动态 because
-/// such a post has no body anywhere.
+/// attached card's title/summary (for 视频投稿/专栏/番剧/直播动态 when `desc`
+/// is empty).
 ///
 /// The opus shape is what makes ordinary 图文 posts readable at all — their
 /// legacy serialization has no text.
@@ -361,10 +452,7 @@ fn own_parts(item: &model::Item) -> (String, String) {
     if !body.is_empty() {
         return (String::new(), body.to_string());
     }
-    (
-        archive_title(item).unwrap_or_default().to_string(),
-        String::new(),
-    )
+    card_parts(item)
 }
 
 fn topic_name(item: &model::Item) -> &str {
@@ -416,11 +504,7 @@ fn own_media(item: &model::Item) -> Vec<Media> {
     // Flagged serialization first: image posts put their pictures in
     // `major.opus.pics` (and carry no `major.draw` at all).
     if let Some(opus) = opus(item) {
-        let pics: Vec<Media> = opus
-            .pics
-            .iter()
-            .filter_map(|pic| pic.url().and_then(image))
-            .collect();
+        let pics: Vec<Media> = opus.pics.iter().filter_map(pic_media).collect();
         if !pics.is_empty() {
             return pics;
         }
@@ -429,25 +513,111 @@ fn own_media(item: &model::Item) -> Vec<Media> {
         return Vec::new();
     };
     if let Some(draw) = major.draw.as_ref() {
-        return draw
-            .items
-            .iter()
-            .filter_map(|pic| pic.url().and_then(image))
-            .collect();
+        let pics: Vec<Media> = draw.items.iter().filter_map(pic_media).collect();
+        if !pics.is_empty() {
+            return pics;
+        }
     }
-    major
+    if let Some(cover) = major
         .archive
         .as_ref()
         .and_then(|archive| archive.cover.as_deref())
+        .and_then(image)
+    {
+        return vec![cover];
+    }
+    if let Some(article) = major.article.as_ref() {
+        let covers: Vec<Media> = article.covers.iter().filter_map(|url| image(url)).collect();
+        if !covers.is_empty() {
+            return covers;
+        }
+    }
+    if let Some(cover) = major
+        .pgc
+        .as_ref()
+        .and_then(|pgc| pgc.cover.as_deref())
+        .and_then(image)
+    {
+        return vec![cover];
+    }
+    if let Some(cover) = major
+        .live_rcmd
+        .as_ref()
+        .and_then(model::LiveRcmd::parse)
+        .and_then(|content| content.cover().and_then(image))
+    {
+        return vec![cover];
+    }
+    major
+        .live
+        .as_ref()
+        .and_then(|live| live.cover.as_deref())
         .and_then(image)
         .into_iter()
         .collect()
 }
 
+fn thumb_url_for(parsed: &url::Url, url: &str) -> String {
+    if parsed.path().contains('@') {
+        url.to_string()
+    } else {
+        let mut thumb = parsed.clone();
+        thumb.set_path(&format!("{}{THUMB_SUFFIX}", parsed.path()));
+        thumb.to_string()
+    }
+}
+
+/// Maps a Live Photo motion URL: `.gif` stays [`Media::Animated`], while
+/// video streams become [`Media::Video`] with a downscaled thumbnail derived
+/// from the static frame when available (never a static image as `fallback_url`).
+fn live_photo(live_url: &str, static_url: Option<&str>) -> Option<Media> {
+    let url = to_https(live_url.trim());
+    let parsed = url::Url::parse(&url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.path().to_ascii_lowercase().ends_with(".gif") {
+        return Some(Media::Animated {
+            url,
+            thumbnail_url: String::new(),
+        });
+    }
+    let thumbnail_url = static_url
+        .and_then(|src| {
+            let static_https = to_https(src.trim());
+            let static_parsed = url::Url::parse(&static_https).ok()?;
+            if static_parsed.scheme() != "https"
+                || static_parsed.path().to_ascii_lowercase().ends_with(".gif")
+            {
+                return None;
+            }
+            Some(thumb_url_for(&static_parsed, &static_https))
+        })
+        .unwrap_or_default();
+    Some(Media::Video {
+        url,
+        thumbnail_url,
+        fallback_url: None,
+    })
+}
+
+fn pic_media(pic: &model::Pic) -> Option<Media> {
+    if let Some(live) = pic
+        .live_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(media) = live_photo(live, pic.url())
+    {
+        return Some(media);
+    }
+    pic.url().and_then(image)
+}
+
 /// Maps one image URL: bilibili serves it as `http://`, and a `.gif` source
 /// is an animation rather than a photo.
 fn image(url: &str) -> Option<Media> {
-    let url = to_https(url);
+    let url = to_https(url.trim());
     let parsed = url::Url::parse(&url).ok()?;
     if parsed.scheme() != "https" {
         return None;
@@ -461,15 +631,8 @@ fn image(url: &str) -> Option<Media> {
             thumbnail_url: String::new(),
         }
     } else {
-        let thumbnail_url = if path.contains('@') {
-            url.clone()
-        } else {
-            let mut thumb = parsed.clone();
-            thumb.set_path(&format!("{path}{THUMB_SUFFIX}"));
-            thumb.to_string()
-        };
         Media::Illustration {
-            thumbnail_url: Some(thumbnail_url),
+            thumbnail_url: Some(thumb_url_for(&parsed, &url)),
             url,
             fallback_url: None,
         }
@@ -1039,5 +1202,269 @@ mod tests {
             Some(Media::Illustration { thumbnail_url: Some(t), .. })
                 if t == "https://i0.hdslb.com/bfs/new_dyn/c.jpg@100w.jpg"
         ));
+    }
+
+    #[test]
+    fn assemble_cookie_handles_all_combinations() {
+        assert_eq!(assemble_cookie(None, None), None);
+        assert_eq!(assemble_cookie(Some("   "), Some("")), None);
+        assert_eq!(
+            assemble_cookie(Some("buvid3=A; buvid4=B"), None).as_deref(),
+            Some("buvid3=A; buvid4=B")
+        );
+        assert_eq!(
+            assemble_cookie(None, Some("ticket-jwt")).as_deref(),
+            Some("bili_ticket=ticket-jwt")
+        );
+        assert_eq!(
+            assemble_cookie(Some("buvid3=A; buvid4=B"), Some("ticket-jwt")).as_deref(),
+            Some("buvid3=A; buvid4=B; bili_ticket=ticket-jwt")
+        );
+    }
+
+    #[test]
+    fn live_photo_parses_mp4_gif_and_falls_back_on_invalid_url() {
+        let opus_major = serde_json::json!({
+            "type": "MAJOR_TYPE_OPUS",
+            "opus": {
+                "summary": { "text": "实况图混排" },
+                "pics": [
+                    {
+                        "url": "http://i0.hdslb.com/bfs/new_dyn/still1.jpg",
+                        "live_url": "http://upos-sz-mirrorcos.bilivideo.com/live1.mp4?e=1"
+                    },
+                    {
+                        "url": "http://i0.hdslb.com/bfs/new_dyn/still2.jpg",
+                        "live_url": null
+                    },
+                    {
+                        "url": "http://i0.hdslb.com/bfs/new_dyn/still3.jpg",
+                        "live_url": "//i0.hdslb.com/bfs/new_dyn/anim3.gif"
+                    },
+                    {
+                        "url": "http://i0.hdslb.com/bfs/new_dyn/still4.jpg",
+                        "live_url": "not-a-valid-url"
+                    }
+                ]
+            }
+        });
+        let mut opus_item = item_json(opus_major, "");
+        opus_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let fetched = parse(opus_item);
+        assert_eq!(fetched.media.len(), 4);
+        assert!(matches!(
+            &fetched.media[0],
+            Media::Video {
+                url,
+                thumbnail_url,
+                fallback_url: None,
+            } if url == "https://upos-sz-mirrorcos.bilivideo.com/live1.mp4?e=1"
+                && thumbnail_url == "https://i0.hdslb.com/bfs/new_dyn/still1.jpg@518w.jpg"
+        ));
+        assert!(matches!(
+            &fetched.media[1],
+            Media::Illustration { url, .. }
+                if url == "https://i0.hdslb.com/bfs/new_dyn/still2.jpg"
+        ));
+        assert!(matches!(
+            &fetched.media[2],
+            Media::Animated { url, thumbnail_url }
+                if url == "https://i0.hdslb.com/bfs/new_dyn/anim3.gif" && thumbnail_url.is_empty()
+        ));
+        assert!(matches!(
+            &fetched.media[3],
+            Media::Illustration { url, .. }
+                if url == "https://i0.hdslb.com/bfs/new_dyn/still4.jpg"
+        ));
+
+        // Legacy `major.draw.items` also supports `live_url`.
+        let draw_major = serde_json::json!({
+            "type": "MAJOR_TYPE_DRAW",
+            "draw": {
+                "items": [{
+                    "src": "http://i0.hdslb.com/bfs/new_dyn/draw_still.png",
+                    "live_url": "https://upos-sz-mirrorali.bilivideo.cn/draw_live.mp4"
+                }]
+            }
+        });
+        let draw_fetched = parse(item_json(draw_major, "legacy live photo"));
+        assert!(matches!(
+            draw_fetched.media.as_slice(),
+            [Media::Video {
+                url,
+                thumbnail_url,
+                fallback_url: None,
+            }] if url == "https://upos-sz-mirrorali.bilivideo.cn/draw_live.mp4"
+                && thumbnail_url == "https://i0.hdslb.com/bfs/new_dyn/draw_still.png@518w.jpg"
+        ));
+    }
+
+    #[test]
+    fn from_item_maps_article_pgc_live_rcmd_and_live_cards() {
+        // MAJOR_TYPE_ARTICLE: title + desc + multiple covers when dynamic desc is null.
+        let article_major = serde_json::json!({
+            "type": "MAJOR_TYPE_ARTICLE",
+            "article": {
+                "title": "专栏标题",
+                "desc": "专栏摘要正文",
+                "covers": [
+                    "http://i0.hdslb.com/bfs/article/1.jpg",
+                    "//i0.hdslb.com/bfs/article/2.png"
+                ]
+            }
+        });
+        let mut article_item = item_json(article_major, "");
+        article_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let article = parse(article_item.clone());
+        assert_eq!(article.title, "专栏标题");
+        assert_eq!(article.content, "专栏摘要正文");
+        assert_eq!(article.media.len(), 2);
+        assert_eq!(
+            article.media[0].url(),
+            "https://i0.hdslb.com/bfs/article/1.jpg"
+        );
+        assert_eq!(
+            article.media[1].url(),
+            "https://i0.hdslb.com/bfs/article/2.png"
+        );
+
+        // User's own dynamic desc takes precedence over article card title/desc.
+        let shared_article = parse(item_json(
+            article_item["modules"]["module_dynamic"]["major"].clone(),
+            "推荐一篇好文章",
+        ));
+        assert_eq!(shared_article.title, "");
+        assert_eq!(shared_article.content, "推荐一篇好文章");
+        assert_eq!(shared_article.media.len(), 2);
+
+        // MAJOR_TYPE_PGC
+        let pgc_major = serde_json::json!({
+            "type": "MAJOR_TYPE_PGC",
+            "pgc": {
+                "title": "某科学番剧 第1集",
+                "cover": "http://i0.hdslb.com/bfs/bangumi/ep1.jpg"
+            }
+        });
+        let mut pgc_item = item_json(pgc_major, "");
+        pgc_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let pgc = parse(pgc_item);
+        assert_eq!(pgc.title, "某科学番剧 第1集");
+        assert_eq!(pgc.content, "");
+        assert_eq!(pgc.media.len(), 1);
+        assert_eq!(
+            pgc.media[0].url(),
+            "https://i0.hdslb.com/bfs/bangumi/ep1.jpg"
+        );
+
+        // MAJOR_TYPE_LIVE_RCMD (double-serialized live_play_info)
+        let rcmd_inner = serde_json::json!({
+            "title": "outer title",
+            "cover": "http://i0.hdslb.com/bfs/live/outer.jpg",
+            "live_play_info": {
+                "title": "今晚歌回直播",
+                "cover": "http://i0.hdslb.com/bfs/live/inner.jpg"
+            }
+        })
+        .to_string();
+        let mut rcmd_item = item_json(
+            serde_json::json!({
+                "type": "MAJOR_TYPE_LIVE_RCMD",
+                "live_rcmd": { "content": rcmd_inner }
+            }),
+            "",
+        );
+        rcmd_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let rcmd = parse(rcmd_item);
+        assert_eq!(rcmd.title, "今晚歌回直播");
+        assert_eq!(
+            rcmd.media[0].url(),
+            "https://i0.hdslb.com/bfs/live/inner.jpg"
+        );
+
+        // MAJOR_TYPE_LIVE_RCMD top-level fallback when live_play_info is absent
+        let rcmd_fallback_inner = serde_json::json!({
+            "title": "备用直播标题",
+            "cover": "//i0.hdslb.com/bfs/live/fallback.jpg"
+        })
+        .to_string();
+        let mut rcmd_fallback_item = item_json(
+            serde_json::json!({
+                "type": "MAJOR_TYPE_LIVE_RCMD",
+                "live_rcmd": { "content": rcmd_fallback_inner }
+            }),
+            "",
+        );
+        rcmd_fallback_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let rcmd_fallback = parse(rcmd_fallback_item);
+        assert_eq!(rcmd_fallback.title, "备用直播标题");
+        assert_eq!(
+            rcmd_fallback.media[0].url(),
+            "https://i0.hdslb.com/bfs/live/fallback.jpg"
+        );
+
+        // Malformed live_rcmd JSON degrades cleanly to no media and empty text.
+        let mut bad_rcmd = item_json(
+            serde_json::json!({
+                "type": "MAJOR_TYPE_LIVE_RCMD",
+                "live_rcmd": { "content": "{not-json" }
+            }),
+            "",
+        );
+        bad_rcmd["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let bad_parsed = parse(bad_rcmd);
+        assert!(bad_parsed.media.is_empty());
+        assert!(bad_parsed.title.is_empty());
+        assert!(bad_parsed.content.is_empty());
+
+        // MAJOR_TYPE_LIVE
+        let mut live_item = item_json(
+            serde_json::json!({
+                "type": "MAJOR_TYPE_LIVE",
+                "live": {
+                    "title": "日常闲聊直播间",
+                    "cover": "http://i0.hdslb.com/bfs/live/room.jpg"
+                }
+            }),
+            "",
+        );
+        live_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let live = parse(live_item);
+        assert_eq!(live.title, "日常闲聊直播间");
+        assert_eq!(
+            live.media[0].url(),
+            "https://i0.hdslb.com/bfs/live/room.jpg"
+        );
+    }
+
+    #[test]
+    fn from_item_forward_inherits_article_live_rcmd_and_live_photo_orig() {
+        let mut forward = item_json(serde_json::Value::Null, "转发看看");
+        forward["orig"] = serde_json::json!({
+            "id_str": "1246767523595026450",
+            "modules": {
+                "module_author": { "name": "A-SOUL_Official", "mid": 703007996 },
+                "module_dynamic": {
+                    "desc": null,
+                    "major": {
+                        "type": "MAJOR_TYPE_ARTICLE",
+                        "article": {
+                            "title": "原专栏",
+                            "desc": "原专栏正文",
+                            "covers": ["http://i0.hdslb.com/bfs/article/orig.jpg"]
+                        }
+                    }
+                }
+            }
+        });
+        let fetched = parse(forward);
+        assert_eq!(fetched.media.len(), 1);
+        assert_eq!(
+            fetched.media[0].url(),
+            "https://i0.hdslb.com/bfs/article/orig.jpg"
+        );
+        assert_eq!(
+            fetched.content,
+            "转发看看\n//@A-SOUL_Official:\n原专栏\n原专栏正文"
+        );
     }
 }

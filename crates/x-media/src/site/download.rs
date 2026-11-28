@@ -194,6 +194,10 @@ fn media_host_allowed(name: &str) -> bool {
         || name.ends_with(".pximg.net")
         || name == "hdslb.com"
         || name.ends_with(".hdslb.com")
+        || name == "bilivideo.com"
+        || name.ends_with(".bilivideo.com")
+        || name == "bilivideo.cn"
+        || name.ends_with(".bilivideo.cn")
 }
 
 fn media_url_allowed(url: &url::Url) -> bool {
@@ -323,6 +327,7 @@ mod tests {
             "https://printer.local/x",
             "https://example.com/a",
             "https://evil.pximg.net.attacker.example/a",
+            "https://evil.bilivideo.com.attacker.example/a",
             "file:///etc/passwd",
             "gopher://example.com/1",
         ] {
@@ -335,6 +340,8 @@ mod tests {
             "https://pbs.twimg.com/media/1.jpg",
             "https://media.misskeyusercontent.jp/io/1.jpg",
             "https://i0.hdslb.com/bfs/1.jpg",
+            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1.mp4",
+            "https://upos-sz-mirrorali.bilivideo.cn/upgcxcode/1.mp4",
         ] {
             let parsed = url::Url::parse(url).unwrap();
             assert!(media_url_allowed(&parsed), "{url}");

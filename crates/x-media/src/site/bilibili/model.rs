@@ -1,7 +1,7 @@
-//! Serde DTOs for the Bilibili dynamic detail endpoint
-//! (`/x/polymer/web-dynamic/v1/detail`), mirroring live responses
-//! (field paths verified 2026-09-17). Every field is optional so an API
-//! shape change degrades to "no media" instead of a parse failure.
+//! Serde DTOs for the Bilibili dynamic detail (`/x/polymer/web-dynamic/v1/detail`)
+//! and web ticket (`/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket`) endpoints,
+//! mirroring live responses. Every field is optional so an API shape change degrades
+//! to "no media" instead of a parse failure.
 
 use serde::Deserialize;
 
@@ -69,8 +69,9 @@ pub(crate) struct Desc {
 }
 
 /// `major` is a tagged union: `type` (`MAJOR_TYPE_DRAW` / `_OPUS` /
-/// `_ARCHIVE` / …) plus one payload object per type. Only the three payloads
-/// this adapter reads are modeled; an unknown major simply yields no media.
+/// `_ARCHIVE` / `_ARTICLE` / `_PGC` / `_LIVE_RCMD` / `_LIVE` / …) plus one
+/// payload object per type. Only the payloads this adapter reads are modeled;
+/// an unknown major simply yields no media.
 #[derive(Deserialize, Debug)]
 pub(crate) struct Major {
     #[serde(default)]
@@ -79,6 +80,14 @@ pub(crate) struct Major {
     pub(crate) opus: Option<Opus>,
     #[serde(default)]
     pub(crate) archive: Option<Archive>,
+    #[serde(default)]
+    pub(crate) article: Option<Article>,
+    #[serde(default)]
+    pub(crate) pgc: Option<Pgc>,
+    #[serde(default)]
+    pub(crate) live_rcmd: Option<LiveRcmd>,
+    #[serde(default)]
+    pub(crate) live: Option<Live>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -96,6 +105,9 @@ pub(crate) struct Pic {
     /// differently while carrying the same image.
     #[serde(default)]
     pub(crate) url: Option<String>,
+    /// Live Photo motion stream (MP4 / animated resource), when present.
+    #[serde(default)]
+    pub(crate) live_url: Option<String>,
 }
 
 impl Pic {
@@ -134,6 +146,86 @@ pub(crate) struct Archive {
 }
 
 #[derive(Deserialize, Debug)]
+pub(crate) struct Article {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) desc: Option<String>,
+    #[serde(default)]
+    pub(crate) covers: Vec<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct Pgc {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cover: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct Live {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cover: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct LiveRcmd {
+    /// Double-serialized JSON payload containing `live_play_info` / `title` / `cover`.
+    #[serde(default)]
+    pub(crate) content: Option<String>,
+}
+
+impl LiveRcmd {
+    /// Parses the inner JSON string; malformed or empty payloads degrade to `None`.
+    pub(crate) fn parse(&self) -> Option<LiveRcmdContent> {
+        let raw = self.content.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        serde_json::from_str(raw).ok()
+    }
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct LiveRcmdContent {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cover: Option<String>,
+    #[serde(default)]
+    pub(crate) live_play_info: Option<LivePlayInfo>,
+}
+
+impl LiveRcmdContent {
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.live_play_info
+            .as_ref()
+            .and_then(|info| info.title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or(self.title.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    pub(crate) fn cover(&self) -> Option<&str> {
+        self.live_play_info
+            .as_ref()
+            .and_then(|info| info.cover.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or(self.cover.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct LivePlayInfo {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cover: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
 pub(crate) struct Topic {
     #[serde(default)]
     pub(crate) name: String,
@@ -155,4 +247,23 @@ pub(crate) struct FingerprintData {
     /// Sent as the `buvid4` cookie.
     #[serde(default, rename = "b_4")]
     pub(crate) buvid4: String,
+}
+
+/// Response of `/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket`.
+#[derive(Deserialize, Debug)]
+pub(crate) struct WebTicket {
+    #[serde(default)]
+    pub(crate) code: i64,
+    #[serde(default)]
+    pub(crate) data: Option<WebTicketData>,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct WebTicketData {
+    #[serde(default)]
+    pub(crate) ticket: String,
+    #[serde(default)]
+    pub(crate) created_at: u64,
+    #[serde(default)]
+    pub(crate) ttl: u64,
 }
