@@ -240,6 +240,8 @@ pub(crate) struct MockSender {
     /// `cached_photo:<file id>`, `photo:<url>`, and so on. An answer with no
     /// results is recorded as an empty inner vec.
     inline_answers: Mutex<Vec<Vec<String>>>,
+    /// `cache_time` passed to every `answer_inline_query`, in order.
+    inline_cache_times: Mutex<Vec<u32>>,
     /// Builds the error every `*Err` outcome returns (RequestError is not
     /// cloneable, so the factory recreates it per call).
     error: Box<dyn Fn() -> RequestError + Send + Sync>,
@@ -290,6 +292,7 @@ impl MockSender {
             edited_texts: Mutex::new(Vec::new()),
             animation_files: Mutex::new(Vec::new()),
             inline_answers: Mutex::new(Vec::new()),
+            inline_cache_times: Mutex::new(Vec::new()),
             error: Box::new(error),
         }
     }
@@ -334,6 +337,11 @@ impl MockSender {
     /// What every `answer_inline_query` answered with, in call order.
     pub(crate) fn inline_answers(&self) -> Vec<Vec<String>> {
         self.inline_answers.lock().clone()
+    }
+
+    /// `cache_time` passed to every `answer_inline_query`, in call order.
+    pub(crate) fn inline_cache_times(&self) -> Vec<u32> {
+        self.inline_cache_times.lock().clone()
     }
 
     fn next(&self, kind: &'static str) -> Outcome {
@@ -463,17 +471,20 @@ impl MediaSender for MockSender {
         results: Vec<InlineQueryResult>,
         cache_time: u32,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
-        // Records what the answer was made of, so a test can tell a cached
-        // (file-id) result from a URL one. Always succeeds: the debounce's
+        // Records what the answer was made of and its cache_time, so a test can
+        // tell a cached (file-id) result from a URL one and verify empty
+        // answers are never cached for 300s. Always succeeds: the debounce's
         // release path is covered by `DebounceStates` directly.
+        let expected_cache_time = if results.is_empty() { 0 } else { 300 };
         assert_eq!(
-            cache_time, 300,
-            "the inline cache window is what the tests pin"
+            cache_time, expected_cache_time,
+            "empty inline answers must use cache_time=0; non-empty must use 300"
         );
         self.calls.lock().push("answer_inline_query");
         self.inline_answers
             .lock()
             .push(results.iter().map(inline_result_tag).collect());
+        self.inline_cache_times.lock().push(cache_time);
         Box::pin(async move { Ok(()) })
     }
 

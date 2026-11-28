@@ -23,11 +23,16 @@ use x_media::media::Media;
 /// post id. Only answer once the query has been stable for this long.
 const INLINE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// How long a debounce entry is worth keeping: the window Telegram caches an
-/// inline answer for (`answer_inline_query` asks for `cache_time(300)`). Past
-/// it a repeat is sent to the bot again and has to be answered fresh, so the
-/// entry would only suppress a fetch the user is waiting for.
-const INLINE_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Cache window Telegram holds non-empty inline results for.
+const INLINE_CACHE_SECS: u32 = 300;
+
+/// How long a debounce entry is worth keeping: the window Telegram caches a
+/// non-empty inline answer for (`answer_inline_query` asks for
+/// [`INLINE_CACHE_SECS`]). Past it a repeat is sent to the bot again and has to
+/// be answered fresh, so the entry would only suppress a fetch the user is
+/// waiting for.
+const INLINE_STATE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(INLINE_CACHE_SECS as u64);
 
 /// Last seen inline query per user and whether it was already answered.
 /// Guards the debounce timer: a repeat of an answered query is served by
@@ -49,12 +54,17 @@ struct DebounceStates {
 
 impl DebounceStates {
     /// Records `query` as the user's newest query. Returns false when it is a
-    /// repeat whose answer already went out (Telegram's inline cache serves
-    /// it; re-fetching would only hit the source site again).
+    /// live repeat whose non-empty answer already went out (Telegram's inline
+    /// cache serves it; re-fetching would only hit the source site again).
     fn note(&mut self, user_id: u64, query: &str) -> (bool, u64) {
+        self.note_at(user_id, query, std::time::Instant::now())
+    }
+
+    fn note_at(&mut self, user_id: u64, query: &str, now: std::time::Instant) -> (bool, u64) {
         if let Some(prev) = self.entries.get(&user_id)
             && prev.query == query
             && prev.answered
+            && now.saturating_duration_since(prev.last_seen) < INLINE_STATE_TTL
         {
             return (false, prev.generation);
         }
@@ -66,10 +76,17 @@ impl DebounceStates {
                 query: query.to_string(),
                 generation,
                 answered: false,
-                last_seen: std::time::Instant::now(),
+                last_seen: now,
             },
         );
         (true, generation)
+    }
+
+    /// Cancels any pending or remembered debounce state for `user_id` so an
+    /// earlier prefix's sleep task cannot claim and overwrite a direct hit.
+    fn cancel(&mut self, user_id: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.remove(&user_id);
     }
 
     /// Drops entries no query has touched for `idle_for`. Split from the clock
@@ -117,12 +134,31 @@ static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
 pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
     let ctx = AppContext::from_statics(&bot);
     let trimmed = query.query.trim();
-    if trimmed.is_empty() || x_media::site::cache_key(trimmed).is_none() {
+    if trimmed.is_empty() {
         return answer_inline_query(&ctx, query).await.map(|_| ());
     }
+    let Some(key) = x_media::site::cache_key(trimmed) else {
+        return answer_inline_query(&ctx, query).await.map(|_| ());
+    };
     let user_id = query.from.id.0;
-    let query_text = trimmed.to_string();
-    let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &query_text);
+    // Link-cache hits require no remote fetch: answer immediately without
+    // debounce suppression and cancel any older typing-prefix sleep task.
+    if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
+        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
+        if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
+            log::error!(
+                "inline cached answer failed for [key={}]: {e}",
+                log_key(trimmed)
+            );
+            return Err(e);
+        }
+        return respond(());
+    }
+    // Key debounce by the raw query so whitespace variants (which Telegram
+    // treats as distinct uncached queries) are not suppressed prematurely.
+    let debounce_key = query.query.clone();
+    let key_label = log_key(trimmed);
+    let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &debounce_key);
     if !should_answer {
         return respond(());
     }
@@ -130,25 +166,45 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         tokio::time::sleep(INLINE_DEBOUNCE).await;
         if !INLINE_DEBOUNCE_STATE
             .lock()
-            .claim(user_id, &query_text, generation)
+            .claim(user_id, &debounce_key, generation)
         {
             return;
         }
         let ctx = AppContext::from_statics(&bot);
         match answer_inline_query(&ctx, query).await {
             Ok(true) => {}
-            Ok(false) | Err(_) => {
+            Ok(false) => {
                 INLINE_DEBOUNCE_STATE
                     .lock()
-                    .release(user_id, &query_text, generation);
+                    .release(user_id, &debounce_key, generation);
+            }
+            Err(e) => {
+                log::error!("inline answer failed for [key={key_label}]: {e}");
+                INLINE_DEBOUNCE_STATE
+                    .lock()
+                    .release(user_id, &debounce_key, generation);
             }
         }
     });
     respond(())
 }
 
-/// Answers the inline query behind a post URL. The caller has already applied
-/// the debounce. Returns `true` when an answer was sent.
+async fn answer_cached(
+    ctx: &AppContext<'_>,
+    query_id: teloxide::types::InlineQueryId,
+    cached: &CachedPost,
+) -> Result<bool, RequestError> {
+    let caption = inline_caption(cached, ctx.config.caption_quote_text_chars);
+    let results = cached_inline_results(cached, &caption);
+    let non_empty = !results.is_empty();
+    answer(ctx.sender, query_id, results).await?;
+    Ok(non_empty)
+}
+
+/// Answers the inline query behind a post URL. Returns `Ok(true)` when a
+/// non-empty answer was sent (cached by Telegram for [`INLINE_CACHE_SECS`]), or
+/// `Ok(false)` when an empty answer was sent (`cache_time = 0`, must not
+/// suppress future repeats).
 async fn answer_inline_query(
     ctx: &AppContext<'_>,
     query: InlineQuery,
@@ -160,7 +216,7 @@ async fn answer_inline_query(
     log::trace!("inline query: {}", super::log_escape(query_text));
     let Some(key) = x_media::site::cache_key(query_text) else {
         answer(ctx.sender, query.id, Vec::new()).await?;
-        return Ok(true);
+        return Ok(false);
     };
     // A post that was already sent to some chat is answered from the link
     // cache: its Telegram file ids make the answer instant, and — unlike a URL
@@ -169,10 +225,7 @@ async fn answer_inline_query(
     // (ugoira MP4, bsky remux) can never serve inline. That media used to be
     // skipped outright, so a pixiv link answered empty.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
-        let caption = inline_caption(&cached, ctx.config.caption_quote_text_chars);
-        let results = cached_inline_results(&cached, &caption);
-        answer(ctx.sender, query.id, results).await?;
-        return Ok(true);
+        return answer_cached(ctx, query.id, &cached).await;
     }
     // No retries: the debounce plus a 1s/2s backoff would outlast the inline
     // query the answer belongs to. Skip sites/embeds that only yield local or
@@ -197,8 +250,9 @@ async fn answer_inline_query(
             let video_title =
                 inline_video_title(&fetched.title, &fetched.content, &fetched.source_url);
             let results = fetched_inline_results(&fetched.media, &video_title, &caption);
+            let non_empty = !results.is_empty();
             answer(ctx.sender, query.id, results).await?;
-            Ok(true)
+            Ok(non_empty)
         }
         Ok(None) | Err(_) => {
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
@@ -208,7 +262,7 @@ async fn answer_inline_query(
                 );
                 return Err(e);
             }
-            Ok(true)
+            Ok(false)
         }
     }
 }
@@ -439,19 +493,22 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
         .collect()
 }
 
-/// Answers with `results` (an empty vec is a real answer: it stops the client
-/// spinning and lets Telegram serve repeats itself) under the cache window
-/// [`INLINE_STATE_TTL`] mirrors.
+/// Answers with `results` (an empty vec uses `cache_time = 0` so caching the
+/// post shortly afterward works immediately; non-empty answers use
+/// [`INLINE_CACHE_SECS`]).
 async fn answer(
     sender: &dyn crate::media_sender::MediaSender,
     id: teloxide::types::InlineQueryId,
     mut results: Vec<InlineQueryResult>,
 ) -> Result<(), RequestError> {
     results.truncate(50);
-    if results.is_empty() {
+    let cache_time = if results.is_empty() {
         log::debug!("inline: nothing Telegram can serve for the query; answering empty");
-    }
-    sender.answer_inline_query(id, results, 300).await
+        0
+    } else {
+        INLINE_CACHE_SECS
+    };
+    sender.answer_inline_query(id, results, cache_time).await
 }
 
 #[cfg(test)]
@@ -572,8 +629,9 @@ mod tests {
         let answered = answer_inline_query(&ctx, inline_query("not a supported post"))
             .await
             .unwrap();
-        assert!(answered);
+        assert!(!answered);
         assert_eq!(sender.inline_answers(), vec![Vec::<String>::new()]);
+        assert_eq!(sender.inline_cache_times(), vec![0]);
     }
 
     #[tokio::test]
@@ -762,5 +820,74 @@ mod tests {
         ));
         assert!(matches!(&built[1], InlineQueryResult::Gif(_)));
         assert!(matches!(&built[2], InlineQueryResult::Mpeg4Gif(_)));
+    }
+
+    #[tokio::test]
+    async fn uncached_pixiv_empty_answer_does_not_cache_or_block_later_cached_hit() {
+        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        // 1. Uncached Pixiv link: returns Ok(false) and answers empty with cache_time = 0.
+        let answered = answer_inline_query(
+            &ctx,
+            inline_query("https://www.pixiv.net/artworks/152282656"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !answered,
+            "empty answer must return Ok(false) so debounce does not suppress future repeats"
+        );
+        assert_eq!(sender.inline_answers(), vec![Vec::<String>::new()]);
+        assert_eq!(sender.inline_cache_times(), vec![0]);
+
+        // 2. Link gets cached (e.g. sent in private chat).
+        let mut entry = cached_photo();
+        entry.url = "https://www.pixiv.net/artworks/152282656".into();
+        entry.media = vec![CachedMedia {
+            kind: CachedMediaKind::Photo,
+            file_id: "AgAC-pixiv".into(),
+            url: "https://i.pximg.net/img-original/img/2026/11/20/20/00/23/152282656_p0.png".into(),
+        }];
+        stores.link_cache().put("pixiv:152282656", &entry).await;
+
+        // 3. Same Pixiv link queried again now serves the cached file_id with cache_time = 300.
+        let answered = answer_inline_query(
+            &ctx,
+            inline_query("https://www.pixiv.net/artworks/152282656"),
+        )
+        .await
+        .unwrap();
+        assert!(answered);
+        assert_eq!(
+            sender.inline_answers(),
+            vec![Vec::new(), vec!["cached_photo:AgAC-pixiv".to_string()]]
+        );
+        assert_eq!(sender.inline_cache_times(), vec![0, 300]);
+    }
+
+    #[test]
+    fn debounce_expires_in_note_and_cancel_invalidates_pending_generation() {
+        let mut states = DebounceStates::default();
+        let (should_answer, generation) = states.note(1, URL_A);
+        assert!(should_answer);
+        assert!(states.claim(1, URL_A, generation));
+        let claimed_at = states.entries[&1].last_seen;
+
+        // Still inside TTL -> suppressed.
+        assert!(
+            !states
+                .note_at(1, URL_A, claimed_at + std::time::Duration::from_secs(10))
+                .0
+        );
+        // Past TTL without running prune_idle_at -> allowed again.
+        assert!(states.note_at(1, URL_A, claimed_at + INLINE_STATE_TTL).0);
+
+        // cancel invalidates a pending un-claimed generation.
+        let (should_answer, pending_gen) = states.note(1, URL_B);
+        assert!(should_answer);
+        states.cancel(1);
+        assert!(!states.claim(1, URL_B, pending_gen));
     }
 }
