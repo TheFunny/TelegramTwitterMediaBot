@@ -324,6 +324,7 @@ impl PixivAPI {
                     illustration.media.push(Media::Video {
                         url: mp4_path,
                         thumbnail_url: model.image_urls.medium.clone(),
+                        fallback_url: None,
                     });
                     illustration._keep_alive = Some(std::sync::Arc::new(_keep_alive));
                 }

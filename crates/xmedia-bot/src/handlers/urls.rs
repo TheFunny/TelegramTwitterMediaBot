@@ -882,6 +882,7 @@ mod tests {
         let media = Media::Video {
             url: path.to_string_lossy().into_owned(),
             thumbnail_url: String::new(),
+            fallback_url: None,
         };
         assert!(matches!(
             media_to_payload(&media, false),
@@ -905,6 +906,7 @@ mod tests {
         let media = Media::Video {
             url: path.to_string_lossy().into_owned(),
             thumbnail_url: String::new(),
+            fallback_url: None,
         };
         assert!(media_to_payload(&media, false).is_none());
     }

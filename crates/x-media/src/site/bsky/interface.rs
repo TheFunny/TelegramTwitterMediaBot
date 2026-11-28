@@ -93,6 +93,7 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
                 media.push(Media::Video {
                     url: mp4_path.to_string_lossy().into_owned(),
                     thumbnail_url,
+                    fallback_url: None,
                 });
                 fetched._keep_alive = Some(std::sync::Arc::new(keep_alive));
             }
@@ -487,6 +488,7 @@ impl Post {
                             media.push(Media::Video {
                                 url: playlist,
                                 thumbnail_url: thumbnail.unwrap_or_default(),
+                                fallback_url: None,
                             });
                         }
                         model::Media::External

@@ -1203,6 +1203,7 @@ mod tests {
             Media::Video {
                 url: "https://cdn.example/2.mp4".into(),
                 thumbnail_url: "https://cdn.example/2.jpg".into(),
+                fallback_url: None,
             },
         ];
         let report = debug_report(

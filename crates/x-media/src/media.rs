@@ -17,7 +17,8 @@ impl Media {
 
     /// A smaller variant of this media's file (used as the fallback when the
     /// primary URL or upload exceeds Telegram's size limits). None when no
-    /// smaller variant exists (videos, animated gifs).
+    /// smaller variant exists (videos without a lower-bitrate variant, animated
+    /// gifs).
     pub fn smaller_url(&self) -> Option<&str> {
         match self {
             Media::Illustration {
@@ -29,7 +30,10 @@ impl Media {
                 .as_deref()
                 .or(thumbnail_url.as_deref())
                 .filter(|smaller| *smaller != url),
-            Media::Video { .. } | Media::Animated { .. } => None,
+            Media::Video {
+                url, fallback_url, ..
+            } => fallback_url.as_deref().filter(|smaller| *smaller != url),
+            Media::Animated { .. } => None,
         }
     }
 }
@@ -44,6 +48,7 @@ pub enum Media {
     Video {
         url: String,
         thumbnail_url: String,
+        fallback_url: Option<String>,
     },
     Animated {
         url: String,

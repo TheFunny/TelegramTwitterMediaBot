@@ -230,15 +230,16 @@ impl Tweet {
         for item in json.media_details {
             match item.media_type.as_str() {
                 "photo" => media.push(photo_fallback(item.media_url_https)),
-                "video" => media.push(match mp4_variant(&item) {
-                    Some(url) => Media::Video {
+                "video" => media.push(match mp4_variants(&item) {
+                    Some((url, fallback_url)) => Media::Video {
                         url,
                         thumbnail_url: item.media_url_https,
+                        fallback_url,
                     },
                     None => photo_fallback(item.media_url_https),
                 }),
-                "animated_gif" => media.push(match mp4_variant(&item) {
-                    Some(url) => Media::Animated {
+                "animated_gif" => media.push(match mp4_variants(&item) {
+                    Some((url, _)) => Media::Animated {
                         url,
                         thumbnail_url: item.media_url_https,
                     },
@@ -318,14 +319,31 @@ fn photo_fallback(media_url_https: String) -> Media {
     }
 }
 
-fn mp4_variant(item: &model::SyndicationMedia) -> Option<String> {
-    item.video_info.as_ref().and_then(|info| {
-        info.variants
-            .iter()
-            .filter(|variant| variant.content_type == "video/mp4")
-            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
-            .map(|variant| variant.url.clone())
-    })
+fn mp4_variants(item: &model::SyndicationMedia) -> Option<(String, Option<String>)> {
+    let info = item.video_info.as_ref()?;
+    let mut mp4s: Vec<(u64, &str)> = info
+        .variants
+        .iter()
+        .filter(|variant| variant.content_type == "video/mp4")
+        .map(|variant| (variant.bitrate.unwrap_or(0), variant.url.as_str()))
+        .collect();
+    if mp4s.is_empty() {
+        return None;
+    }
+    mp4s.sort_by_key(|(bitrate, _)| std::cmp::Reverse(*bitrate));
+    let mut deduped: Vec<(u64, &str)> = Vec::with_capacity(mp4s.len());
+    for (bitrate, url) in mp4s {
+        if !deduped.iter().any(|(_, existing)| *existing == url) {
+            deduped.push((bitrate, url));
+        }
+    }
+    let (primary_bitrate, primary_url) = deduped[0];
+    let fallback_url = deduped[1..]
+        .iter()
+        .find(|(bitrate, _)| *bitrate <= primary_bitrate / 2)
+        .or_else(|| deduped[1..].last())
+        .map(|(_, url)| (*url).to_string());
+    Some((primary_url.to_string(), fallback_url))
 }
 
 impl From<Tweet> for Fetched {
@@ -538,10 +556,25 @@ mod tests {
         assert_eq!(tweet.media.len(), 2);
         assert!(matches!(
             &tweet.media[0],
-            Media::Video { url, thumbnail_url }
+            Media::Video { url, thumbnail_url, fallback_url }
                 if url == "https://video.twimg.com/high.mp4"
                     && thumbnail_url == "https://pbs.twimg.com/thumb.jpg"
+                    && fallback_url.as_deref() == Some("https://video.twimg.com/mid.mp4")
         ));
+        assert_eq!(
+            tweet.media[0].smaller_url(),
+            Some("https://video.twimg.com/mid.mp4")
+        );
+        // Single MP4 variant has no fallback_url.
+        let single = fixture(serde_json::json!([{
+            "type": "video",
+            "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+            "video_info": {
+                "variants": [{ "bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/only.mp4" }]
+            }
+        }]));
+        let single_tweet = Tweet::from_syndication_value(single).unwrap();
+        assert_eq!(single_tweet.media[0].smaller_url(), None);
         assert!(matches!(
             &tweet.media[1],
             Media::Illustration { url, fallback_url, .. }

@@ -808,10 +808,12 @@ mod tests {
                 Media::Video {
                     url: "https://video.twimg.com/no-thumb.mp4".into(),
                     thumbnail_url: String::new(),
+                    fallback_url: None,
                 },
                 Media::Video {
                     url: "https://video.twimg.com/ok.mp4".into(),
                     thumbnail_url: "https://pbs.twimg.com/thumb.jpg".into(),
+                    fallback_url: None,
                 },
                 Media::Animated {
                     url: "https://i0.hdslb.com/bfs/a.gif".into(),

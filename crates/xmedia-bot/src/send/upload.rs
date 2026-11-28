@@ -288,7 +288,9 @@ where
     F: FnOnce(MediaItemPayload, String) -> Fut,
     Fut: std::future::Future<Output = Result<(NamedTempFile, bytes::Bytes), FallbackError>>,
 {
-    if !x_media::site::needs_media_headers(fallback_url) {
+    if !x_media::site::needs_media_headers(fallback_url)
+        && !matches!(item, MediaItemPayload::Video { .. })
+    {
         let media = media_from_url(&item, fallback_url, caption)
             .map_err(|message| FallbackError::Permanent { message })?;
         return Ok(PreparedItem {
@@ -770,6 +772,39 @@ mod download_class_tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn video_fallback_url_downloads_and_uploads_locally() {
+        let video_item = MediaItemPayload::Video {
+            media: MediaRef::Source("https://video.twimg.com/high.mp4".into()),
+            has_spoiler: false,
+            thumbnail: None,
+            fallback_url: Some("https://video.twimg.com/mid.mp4".into()),
+        };
+        let prepared = prepare_fallback_item_with(
+            video_item,
+            "https://video.twimg.com/mid.mp4",
+            0,
+            Some("cap"),
+            |_item, url| async move {
+                assert_eq!(url, "https://video.twimg.com/mid.mp4");
+                let bytes = b"\x00\x00\x00\x18ftypisom".to_vec();
+                let mut file = tempfile::Builder::new()
+                    .prefix(x_media::TEMP_FILE_PREFIX)
+                    .suffix(".mp4")
+                    .tempfile()
+                    .unwrap();
+                std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+                Ok((file, bytes::Bytes::from(bytes)))
+            },
+        )
+        .await
+        .expect("video fallback must download and upload locally");
+        assert!(
+            prepared.keep_alive.is_some(),
+            "video fallback must keep local temp file instead of delegating remote URL"
         );
     }
 }

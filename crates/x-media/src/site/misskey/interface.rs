@@ -167,6 +167,7 @@ fn media_from_file(file: &model::DriveFile) -> Option<Media> {
         mime if mime.starts_with("video/") => Some(Media::Video {
             url: file.url.clone(),
             thumbnail_url: file.thumbnail_url.clone().unwrap_or_default(),
+            fallback_url: None,
         }),
         _ => None,
     }
