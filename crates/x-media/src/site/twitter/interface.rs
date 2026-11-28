@@ -229,20 +229,20 @@ impl Tweet {
         let mut media = vec![];
         for item in json.media_details {
             match item.media_type.as_str() {
-                "photo" => media.push(Media::Illustration {
-                    url: original_twimg_url(&item.media_url_https),
-                    thumbnail_url: None,
-                    // The param-less base URL is a reduced-size variant;
-                    // used as the fallback when the original is too large.
-                    fallback_url: Some(item.media_url_https.clone()),
+                "photo" => media.push(photo_fallback(item.media_url_https)),
+                "video" => media.push(match mp4_variant(&item) {
+                    Some(url) => Media::Video {
+                        url,
+                        thumbnail_url: item.media_url_https,
+                    },
+                    None => photo_fallback(item.media_url_https),
                 }),
-                "video" => media.push(Media::Video {
-                    url: mp4_variant(&item),
-                    thumbnail_url: item.media_url_https,
-                }),
-                "animated_gif" => media.push(Media::Animated {
-                    url: mp4_variant(&item),
-                    thumbnail_url: item.media_url_https,
+                "animated_gif" => media.push(match mp4_variant(&item) {
+                    Some(url) => Media::Animated {
+                        url,
+                        thumbnail_url: item.media_url_https,
+                    },
+                    None => photo_fallback(item.media_url_https),
                 }),
                 _ => {}
             }
@@ -308,16 +308,24 @@ fn original_twimg_url(url: &str) -> String {
     }
 }
 
-fn mp4_variant(item: &model::SyndicationMedia) -> String {
-    item.video_info
-        .as_ref()
-        .and_then(|info| {
-            info.variants
-                .iter()
-                .find(|variant| variant.content_type == "video/mp4")
-        })
-        .map(|variant| variant.url.clone())
-        .unwrap_or_else(|| item.media_url_https.clone())
+fn photo_fallback(media_url_https: String) -> Media {
+    Media::Illustration {
+        url: original_twimg_url(&media_url_https),
+        thumbnail_url: None,
+        // The param-less base URL is a reduced-size variant;
+        // used as the fallback when the original is too large.
+        fallback_url: Some(media_url_https),
+    }
+}
+
+fn mp4_variant(item: &model::SyndicationMedia) -> Option<String> {
+    item.video_info.as_ref().and_then(|info| {
+        info.variants
+            .iter()
+            .filter(|variant| variant.content_type == "video/mp4")
+            .max_by_key(|variant| variant.bitrate.unwrap_or(0))
+            .map(|variant| variant.url.clone())
+    })
 }
 
 impl From<Tweet> for Fetched {
@@ -499,6 +507,47 @@ mod tests {
         ]));
         let tweet = Tweet::from_syndication_value(raw).unwrap();
         assert!(matches!(&tweet.media[0], Media::Animated { .. }));
+    }
+
+    #[test]
+    fn mp4_variant_picks_highest_bitrate_and_missing_mp4_falls_back_to_image() {
+        let raw = fixture(serde_json::json!([
+            {
+                "type": "video",
+                "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                "video_info": {
+                    "variants": [
+                        { "content_type": "application/x-mpegURL", "url": "https://video.twimg.com/pl.m3u8" },
+                        { "bitrate": 256000, "content_type": "video/mp4", "url": "https://video.twimg.com/low.mp4" },
+                        { "bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/high.mp4" },
+                        { "bitrate": 832000, "content_type": "video/mp4", "url": "https://video.twimg.com/mid.mp4" }
+                    ]
+                }
+            },
+            {
+                "type": "video",
+                "media_url_https": "https://pbs.twimg.com/only_thumb.jpg",
+                "video_info": {
+                    "variants": [
+                        { "content_type": "application/x-mpegURL", "url": "https://video.twimg.com/pl.m3u8" }
+                    ]
+                }
+            }
+        ]));
+        let tweet = Tweet::from_syndication_value(raw).unwrap();
+        assert_eq!(tweet.media.len(), 2);
+        assert!(matches!(
+            &tweet.media[0],
+            Media::Video { url, thumbnail_url }
+                if url == "https://video.twimg.com/high.mp4"
+                    && thumbnail_url == "https://pbs.twimg.com/thumb.jpg"
+        ));
+        assert!(matches!(
+            &tweet.media[1],
+            Media::Illustration { url, fallback_url, .. }
+                if url == "https://pbs.twimg.com/only_thumb.jpg?name=orig"
+                    && fallback_url.as_deref() == Some("https://pbs.twimg.com/only_thumb.jpg")
+        ));
     }
 
     #[test]

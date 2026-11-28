@@ -53,6 +53,8 @@ pub struct SyndicationVideoInfo {
 
 #[derive(Deserialize, Debug)]
 pub struct SyndicationVariant {
+    #[serde(default)]
+    pub bitrate: Option<u64>,
     pub content_type: String,
     pub url: String,
 }

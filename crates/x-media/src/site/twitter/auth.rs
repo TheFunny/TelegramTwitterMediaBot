@@ -143,16 +143,61 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     Tweet::from_syndication_value(syndication_shape).map_err(FetchError::Json)
 }
 
+fn classify_graphql_errors(errors: &[Value]) -> FetchError {
+    let messages: Vec<&str> = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .filter(|m| !m.trim().is_empty())
+        .collect();
+    let joined = if messages.is_empty() {
+        "unknown GraphQL error".to_string()
+    } else {
+        messages.join("; ")
+    };
+    let lower = joined.to_ascii_lowercase();
+    let codes: Vec<i64> = errors
+        .iter()
+        .filter_map(|e| e.get("code").and_then(Value::as_i64))
+        .collect();
+
+    if codes.iter().any(|c| matches!(c, 88 | 130 | 131))
+        || lower.contains("rate limit")
+        || lower.contains("over capacity")
+        || lower.contains("internal error")
+    {
+        FetchError::Transient(joined)
+    } else if codes.iter().any(|c| matches!(c, 32 | 64 | 215 | 326 | 353))
+        || lower.contains("authenticate")
+        || lower.contains("authorization")
+        || lower.contains("nsfwloggedout")
+        || lower.contains("denied")
+        || lower.contains("forbidden")
+        || lower.contains("suspended")
+    {
+        FetchError::Blocked
+    } else if codes.iter().any(|c| matches!(c, 34 | 144))
+        || lower.contains("no status found")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        FetchError::NotFound
+    } else {
+        FetchError::Site {
+            site: "twitter",
+            error: joined.into(),
+        }
+    }
+}
+
 /// Locates the tweet for `id` in a `TweetDetail` response and unwraps
 /// visibility wrappers / retweets, mirroring nazurin's `_process_response`.
 fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
-    if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
-        let messages: Vec<&str> = errors
-            .iter()
-            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-            .collect();
-        log::warn!("twitter auth fetch {id} failed: {}", messages.join("; "));
-        return Err(FetchError::NotFound);
+    if let Some(errors) = json.get("errors").and_then(|e| e.as_array())
+        && !errors.is_empty()
+    {
+        let err = classify_graphql_errors(errors);
+        log::warn!("twitter auth fetch {id} failed: {err}");
+        return Err(err);
     }
 
     let instructions = json
@@ -246,15 +291,29 @@ fn to_syndication_shape(tweet: &Value) -> Option<Value> {
     };
     let name = user_field("name")?;
     let screen_name = user_field("screen_name")?;
+    let note = tweet.pointer("/note_tweet/note_tweet_results/result");
+    let note_text = note
+        .and_then(|n| n.get("text"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(Value::from);
+    let entities = if note_text.is_some() {
+        note.and_then(|n| n.get("entity_set"))
+            .filter(|v| !v.is_null())
+            .or_else(|| legacy.get("entities"))
+    } else {
+        legacy.get("entities")
+    };
+    let text = note_text.or_else(|| legacy.get("full_text").cloned());
     Some(json!({
         "id_str": legacy.get("id_str"),
-        "text": legacy.get("full_text"),
+        "text": text,
         "user": {
             "name": name,
             "screen_name": screen_name,
         },
         "possibly_sensitive": legacy.get("possibly_sensitive"),
-        "entities": legacy.get("entities"),
+        "entities": entities,
         "mediaDetails": legacy.pointer("/extended_entities/media"),
     }))
 }
@@ -367,15 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn error_response_maps_to_not_found() {
-        let json = json!({ "errors": [{ "message": "NsfwLoggedOut" }] });
-        assert!(matches!(
-            parse_tweet_result(&json, "1"),
-            Err(FetchError::NotFound)
-        ));
-    }
-
-    #[test]
     fn missing_entry_maps_to_not_found() {
         let json = conversation(json!({ "__typename": "Tweet" }));
         assert!(matches!(
@@ -454,5 +504,74 @@ mod tests {
             parse_tweet_result(&conversation(rt_tombstone), "2083868672721039569"),
             Err(FetchError::NotFound)
         ));
+    }
+
+    #[test]
+    fn graphql_errors_are_classified_by_meaning() {
+        assert!(matches!(
+            parse_tweet_result(&json!({ "errors": [{ "message": "NsfwLoggedOut" }] }), "1"),
+            Err(FetchError::Blocked)
+        ));
+        assert!(matches!(
+            parse_tweet_result(
+                &json!({ "errors": [{ "code": 88, "message": "Rate limit exceeded" }] }),
+                "1"
+            ),
+            Err(FetchError::Transient(_))
+        ));
+        assert!(matches!(
+            parse_tweet_result(
+                &json!({ "errors": [{ "code": 32, "message": "Could not authenticate you" }] }),
+                "1"
+            ),
+            Err(FetchError::Blocked)
+        ));
+        assert!(matches!(
+            parse_tweet_result(
+                &json!({ "errors": [{ "code": 144, "message": "No status found with that ID." }] }),
+                "1"
+            ),
+            Err(FetchError::NotFound)
+        ));
+        assert!(matches!(
+            parse_tweet_result(
+                &json!({ "errors": [{ "code": 999, "message": "Query: Unspecified" }] }),
+                "1"
+            ),
+            Err(FetchError::Site {
+                site: "twitter",
+                ..
+            })
+        ));
+
+        let mut ok_with_empty_errors = conversation(tweet_result());
+        ok_with_empty_errors["errors"] = json!([]);
+        assert!(parse_tweet_result(&ok_with_empty_errors, "2083868672721039569").is_ok());
+    }
+
+    #[test]
+    fn uses_note_tweet_full_text_and_entities() {
+        let mut tweet = tweet_result();
+        tweet["legacy"]["full_text"] = json!("truncated preview…");
+        tweet["note_tweet"] = json!({
+            "note_tweet_results": {
+                "result": {
+                    "text": "full longform post with link https://t.co/long123",
+                    "entity_set": {
+                        "urls": [{
+                            "url": "https://t.co/long123",
+                            "expanded_url": "https://example.com/full"
+                        }]
+                    }
+                }
+            }
+        });
+        let shape = to_syndication_shape(&tweet).unwrap();
+        let parsed = Tweet::from_syndication_value(shape).unwrap();
+        let fetched: crate::site::Fetched = parsed.into();
+        assert_eq!(
+            fetched.content,
+            "full longform post with link https://example.com/full"
+        );
     }
 }
