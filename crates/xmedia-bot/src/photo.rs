@@ -137,7 +137,7 @@ fn plan_photo(w: u32, h: u32, len: usize, channels: usize) -> PhotoPlan {
 /// transform, resize, and encoding peak; the caller holds that reservation
 /// through the whole preparation.
 pub(crate) fn prepare_budget_bytes(bytes: &[u8]) -> u64 {
-    let plan = if let Some((w, h, _depth, color)) = parse_png_header(bytes) {
+    let plan = if let Some((w, h, color)) = parse_png_output_info(bytes) {
         plan_photo(w, h, bytes.len(), output_channels(color))
     } else if let Some((w, h)) = jpeg_dims(bytes) {
         plan_photo(w, h, bytes.len(), 3)
@@ -208,15 +208,31 @@ pub fn prepare_photo(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, Str
     }
 }
 
+fn png_transforms() -> png::Transformations {
+    png::Transformations::EXPAND | png::Transformations::STRIP_16
+}
+
 /// The PNG's IHDR as the crate reads it (signature through the first IDAT):
-/// width/height/depth/color decide the plan and the decode channels, without
-/// decoding any pixels.
+/// width/height/depth/color without decoding any pixels.
+#[cfg(test)]
 fn parse_png_header(bytes: &[u8]) -> Option<(u32, u32, png::BitDepth, png::ColorType)> {
     let reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
         .ok()?;
     let info = reader.info();
     Some((info.width, info.height, info.bit_depth, info.color_type))
+}
+
+/// Post-transform dimensions and color type (`EXPAND | STRIP_16`) so the
+/// budget matches what decoding actually allocates (e.g. `Indexed + tRNS` →
+/// 4-channel RGBA).
+fn parse_png_output_info(bytes: &[u8]) -> Option<(u32, u32, png::ColorType)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png_transforms());
+    let reader = decoder.read_info().ok()?;
+    let (out_color, _) = reader.output_color_type();
+    let info = reader.info();
+    Some((info.width, info.height, out_color))
 }
 
 /// Output channels of a decoded frame for the given color type (post
@@ -329,18 +345,24 @@ fn target_dims(w: u32, h: u32) -> (u32, u32) {
     )
 }
 
-/// PNG branch: decode (16→8, palette→RGB; gray/GA stay), flatten RGBA to
-/// RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG still
-/// over the upload cap afterwards becomes JPEG.
+/// PNG branch: decode (16→8, palette/sub-8-bit expanded; gray/GA stay), flatten
+/// RGBA to RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG
+/// still over the upload cap afterwards becomes JPEG.
 fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
-    let (w, h, _bit_depth, color_type) = parse_png_header(bytes).ok_or("invalid PNG header")?;
-    let channels = output_channels(color_type);
-    let plan = plan_photo(w, h, bytes.len(), channels);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png_transforms());
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("png decode: {e}"))?;
+    let (out_color, out_depth) = reader.output_color_type();
+    let (out_w, out_h) = (reader.info().width, reader.info().height);
+    let channels = output_channels(out_color);
+    let plan = plan_photo(out_w, out_h, bytes.len(), channels);
     if let PhotoPlan::AsIs = plan {
         return Ok(PhotoPrep::Upload(file));
     }
     log::debug!(
-        "photo {w}x{h} ({_bit_depth:?} {color_type:?}, {} bytes) needs processing",
+        "photo {out_w}x{out_h} ({out_depth:?} {out_color:?}, {} bytes) needs processing",
         bytes.len()
     );
     if let PhotoPlan::TooLarge = plan {
@@ -348,34 +370,25 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
         return Ok(PhotoPrep::UseFallback);
     }
 
-    // STRIP_16 drops 16-bit to 8-bit (the depth-reduction step); palette
-    // expands to RGB (resampling requires it). Gray and gray-alpha are kept.
-    let transforms = match color_type {
-        png::ColorType::Indexed => png::Transformations::EXPAND,
-        _ => png::Transformations::STRIP_16,
-    };
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(transforms);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("png decode: {e}"))?;
-    let out_w = reader.info().width;
-    let out_h = reader.info().height;
     let mut buf = vec![
         0u8;
         reader
             .output_buffer_size()
             .ok_or("png output buffer size")?
     ];
-    reader
+    let frame = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("png frame: {e}"))?;
+    buf.truncate(frame.buffer_size());
 
-    let mut pix = match color_type {
+    let mut pix = match out_color {
         png::ColorType::Rgba => PixBuf::Rgb(flatten_rgba_to_rgb(&buf)),
         png::ColorType::Grayscale => PixBuf::Gray(buf),
         png::ColorType::GrayscaleAlpha => PixBuf::GrayAlpha(buf),
-        png::ColorType::Rgb | png::ColorType::Indexed => PixBuf::Rgb(buf),
+        png::ColorType::Rgb => PixBuf::Rgb(buf),
+        png::ColorType::Indexed => {
+            return Err("unexpected indexed PNG output after EXPAND".to_string());
+        }
     };
 
     let (mut w, mut h) = (out_w, out_h);
@@ -786,6 +799,69 @@ mod tests {
                 assert!(out.len() as u64 <= MAX_UPLOAD_BYTES);
             }
             PhotoPrep::UseFallback => panic!("PNG over the byte cap must transcode to JPEG"),
+        }
+    }
+
+    #[test]
+    fn pipeline_handles_indexed_png_with_trns_transparency() {
+        let (w, h) = (9999u32, 2u32);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            // Palette: entry 0 = red, entry 1 = green.
+            encoder.set_palette(vec![255, 0, 0, 0, 255, 0]);
+            // tRNS: entry 0 = fully transparent (alpha 0), entry 1 = opaque (alpha 255).
+            encoder.set_trns(vec![0, 255]);
+            let mut writer = encoder.write_header().unwrap();
+            let indices: Vec<u8> = (0..(w * h) as usize).map(|i| (i % 2) as u8).collect();
+            writer.write_image_data(&indices).unwrap();
+        }
+        assert_eq!(
+            prepare_budget_bytes(&bytes),
+            processing_peak_bytes(bytes.len() as u64, (w as u64) * (h as u64) * 4),
+            "Indexed+tRNS expands to 4-channel RGBA and must reserve 4 channels"
+        );
+
+        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+        match prepare_photo(file, &bytes).unwrap() {
+            PhotoPrep::Upload(out_file) => {
+                let out = std::fs::read(out_file.path()).unwrap();
+                let (nw, nh, depth, color) = parse_png_header(&out).unwrap();
+                assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM, "{nw}x{nh}");
+                assert_eq!(depth, png::BitDepth::Eight);
+                assert_eq!(color, png::ColorType::Rgb);
+            }
+            PhotoPrep::UseFallback => panic!("Indexed+tRNS PNG should have been processed"),
+        }
+    }
+
+    #[test]
+    fn pipeline_handles_sub_8bit_grayscale_png() {
+        let (w, h) = (9999u32, 2u32);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            let mut writer = encoder.write_header().unwrap();
+            let row_bytes = (w as usize).div_ceil(8);
+            let data = vec![0xAAu8; row_bytes * h as usize];
+            writer.write_image_data(&data).unwrap();
+        }
+        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+        match prepare_photo(file, &bytes).unwrap() {
+            PhotoPrep::Upload(out_file) => {
+                let out = std::fs::read(out_file.path()).unwrap();
+                let (nw, nh, depth, color) = parse_png_header(&out).unwrap();
+                assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM, "{nw}x{nh}");
+                assert_eq!(depth, png::BitDepth::Eight);
+                assert_eq!(color, png::ColorType::Grayscale);
+            }
+            PhotoPrep::UseFallback => panic!("1-bit grayscale PNG should have been processed"),
         }
     }
 }
