@@ -179,38 +179,12 @@ async fn main() {
         }
     }
 
-    // Startup repair, before any worker runs: a queued retry whose media was a
-    // local file (ugoira MP4, bsky remux, a downloaded temp file) can never
-    // succeed after a restart — the registry that kept those files alive is in
-    // memory — so those rows are re-fetched from their post instead of
-    // dead-lettering the user's link.
-    let repaired = match handlers::repair_lost_local_media(&CONTEXT).await {
-        Ok(repaired) => repaired,
-        Err(e) => {
-            log::error!("startup repair failed: {e}; refusing to start queue workers");
-            return;
-        }
-    };
-    if repaired > 0 {
-        log::info!("startup repair: re-fetched {repaired} queued task(s)");
-    }
-
-    // Queue worker: handles typed tasks, dead-letters failed sends to the
-    // task's chat. Both closures use the shared context (the queue requires
-    // 'static handlers, and the statics are process-wide anyway).
-    TASK_QUEUE
-        .start(
-            |payload| send::handle_task(&CONTEXT, payload),
-            |payload, message| send::dead_letter_notify(&CONTEXT, payload, message),
-        )
-        .await;
-    log::info!("task queue worker started");
-
-    // URL job workers: bounded channel + fixed pool for per-URL work.
+    // Background tasks: URL workers + periodic sweep + non-blocking queue
+    // bootstrap (repairs lost local media concurrently with bounded timeouts
+    // before starting queue workers, so webhook port binding is never delayed).
     handlers::start_url_workers().await;
     log::info!("url workers started");
 
-    // Background sweep: expires the edit prompts and prunes what has aged out.
     log::info!(
         "edit-expiry sweep: every {}s, ttl {}",
         SWEEP_INTERVAL.as_secs(),
@@ -219,10 +193,39 @@ async fn main() {
     let (stop_tx, stop_rx) = watch::channel(false);
     {
         let bot = bot.clone();
+        let sweep_stop = stop_rx.clone();
         tokio::spawn(async move {
-            periodic_sweep(crate::ctx::AppContext::from_statics(&bot), stop_rx).await;
+            periodic_sweep(crate::ctx::AppContext::from_statics(&bot), sweep_stop).await;
         });
     }
+    let mut bootstrap_stop = stop_rx.clone();
+    let queue_bootstrap = tokio::spawn(async move {
+        let repair_result = tokio::select! {
+            biased;
+            _ = bootstrap_stop.changed() => return,
+            res = handlers::repair_lost_local_media(&CONTEXT) => res,
+        };
+        match repair_result {
+            Ok(repaired) if repaired > 0 => {
+                log::info!("startup repair: re-fetched {repaired} queued task(s)");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("startup repair failed: {e}; refusing to start queue workers");
+                return;
+            }
+        }
+        if *bootstrap_stop.borrow() {
+            return;
+        }
+        TASK_QUEUE
+            .start(
+                |payload| send::handle_task(&CONTEXT, payload),
+                |payload, message| send::dead_letter_notify(&CONTEXT, payload, message),
+            )
+            .await;
+        log::info!("task queue worker started");
+    });
 
     let handler = dptree::entry()
         .branch(Update::filter_message().branch(endpoint(handlers::message_handler)))
@@ -288,6 +291,7 @@ async fn main() {
     const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let shutdown = async {
         let _ = stop_tx.send(true);
+        let _ = queue_bootstrap.await;
         TASK_QUEUE.stop().await;
         handlers::stop_url_workers().await;
         for &admin in &CONFIG.admin_ids {

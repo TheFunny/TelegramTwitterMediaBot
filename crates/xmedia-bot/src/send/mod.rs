@@ -1265,6 +1265,7 @@ mod tests {
                 tags: String::new(),
                 sensitive: false,
                 media: vec![],
+                alias_keys: vec![],
             }),
         }
     }
@@ -1896,6 +1897,74 @@ mod tests {
         assert_eq!(
             entry.media[0].file_id, "fresh-id",
             "a healthy entry is left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_writes_and_invalidates_alias_keys() {
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let mut post = cached_photo();
+        post.url = "https://bsky.app/profile/alice.bsky.social/post/3abc".into();
+        post.media[0].file_id.clear();
+        post.alias_keys = vec!["bsky:did:plc:abc123/3abc".into()];
+        let task = Task::SendMediaSequence {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            caption: "cap".into(),
+            media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            source_url: post.url.clone(),
+            edit_before_forward: false,
+            forward_channel_id: None,
+            notify_chat_id: None,
+            notify_message_id: None,
+            cache_data: Some(post),
+        };
+        let sent_media = vec![CachedMedia {
+            kind: CachedMediaKind::Photo,
+            file_id: "bsky-file-id".into(),
+            url: "https://cdn/1.jpg".into(),
+        }];
+        cache_sent_task(&ctx, &task, sent_media).await;
+
+        let alias_hit = stores
+            .link_cache()
+            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+            .await
+            .expect("alias key must resolve cached entry");
+        assert_eq!(alias_hit.media[0].file_id, "bsky-file-id");
+
+        let mut cached_task = task.clone();
+        if let Task::SendMediaSequence { cache_data, .. } = &mut cached_task {
+            *cache_data = Some(alias_hit);
+        }
+        // First permanent failure degrades both canonical and alias keys; second removes both.
+        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        let degraded = stores
+            .link_cache()
+            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert!(degraded.media[0].file_id.is_empty());
+
+        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        assert!(
+            stores
+                .link_cache()
+                .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+        assert!(
+            stores
+                .link_cache()
+                .get("bsky:alice.bsky.social/3abc", Duration::from_secs(3600))
+                .await
+                .is_none()
         );
     }
 

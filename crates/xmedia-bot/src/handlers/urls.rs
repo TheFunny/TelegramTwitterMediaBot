@@ -169,6 +169,7 @@ pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> Option<Cached
             tags: tags.to_string(),
             sensitive: fetched.sensitive,
             media: vec![],
+            alias_keys: fetched.alias_cache_keys().to_vec(),
         })
 }
 

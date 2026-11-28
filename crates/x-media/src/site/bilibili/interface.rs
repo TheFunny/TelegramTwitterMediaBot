@@ -286,6 +286,7 @@ impl From<model::Item> for Fetched {
                 tags: encode_text(&tags).into_owned(),
             }),
             _keep_alive: None,
+            alias_cache_keys: Vec::new(),
         }
     }
 }

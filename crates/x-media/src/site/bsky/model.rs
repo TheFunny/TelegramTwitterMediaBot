@@ -28,6 +28,8 @@ pub(crate) struct Post {
 #[derive(Deserialize, Debug)]
 pub(crate) struct Author {
     pub(crate) handle: String,
+    #[serde(default)]
+    pub(crate) did: Option<String>,
     #[serde(rename = "displayName", default)]
     pub(crate) display_name: Option<String>,
 }

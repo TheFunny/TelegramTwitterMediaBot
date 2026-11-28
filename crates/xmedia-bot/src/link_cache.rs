@@ -54,6 +54,10 @@ pub struct CachedPost {
     pub tags: String,
     pub sensitive: bool,
     pub media: Vec<CachedMedia>,
+    /// Additional normalized cache keys (for example `bsky:<did>/<rkey>`)
+    /// pointing at the same cached entry.
+    #[serde(default)]
+    pub alias_keys: Vec<String>,
 }
 
 /// SQLite-backed cache sharing `data/task_queue.db` with the queue and chat

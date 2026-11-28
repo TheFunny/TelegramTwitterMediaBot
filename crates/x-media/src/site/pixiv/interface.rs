@@ -314,6 +314,7 @@ impl From<Illustration> for Fetched {
             site_id: "pixiv",
             render_data,
             _keep_alive: illustration._keep_alive,
+            alias_cache_keys: Vec::new(),
         }
     }
 }

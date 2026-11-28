@@ -61,6 +61,9 @@ pub struct Fetched {
     /// one in-flight fetch between concurrent duplicates of the same link — and
     /// the files have to outlive every one of them.
     pub(crate) _keep_alive: Option<std::sync::Arc<tempfile::TempDir>>,
+    /// Additional normalized cache keys (for example, a Bluesky post's
+    /// `bsky:<did>/<rkey>` alongside its canonical `bsky:<handle>/<rkey>`).
+    pub(crate) alias_cache_keys: Vec<String>,
 }
 
 /// Values for the `{url} {author} {author_url} {title} {content} {tags}`
@@ -160,6 +163,12 @@ impl Fetched {
     /// sends of one post can each hold the same files.
     pub fn keep_alive(&self) -> Option<std::sync::Arc<tempfile::TempDir>> {
         self._keep_alive.clone()
+    }
+
+    /// Additional normalized cache keys pointing to the same post (e.g.
+    /// `bsky:did:plc:…/<rkey>` alongside the canonical handle key).
+    pub fn alias_cache_keys(&self) -> &[String] {
+        &self.alias_cache_keys
     }
 }
 
@@ -922,6 +931,7 @@ mod tests {
             site_id: "twitter",
             render_data: None,
             _keep_alive: Some(std::sync::Arc::new(dir)),
+            alias_cache_keys: Vec::new(),
         };
 
         let shared = fetched.keep_alive().expect("a temp dir to share");

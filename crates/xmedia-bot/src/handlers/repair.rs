@@ -126,15 +126,123 @@ async fn refetch(
     }))
 }
 
-/// Re-fetches every queued task whose local media did not survive the restart.
-/// This runs at startup before queue workers exist, so any SQLite error is
-/// returned to the caller and prevents workers from starting on unrepaired
-/// state.
+const REPAIR_CONCURRENCY: usize = 4;
+const PER_TASK_REPAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const REPAIR_OVERALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Polls up to `concurrency` futures concurrently while preserving `&AppContext<'_>`
+/// borrowing without requiring `'static`.
+async fn run_bounded<T, F>(concurrency: usize, futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut results = Vec::with_capacity(futs.len());
+    let mut iter = futs.into_iter().map(Box::pin);
+    let mut active: Vec<std::pin::Pin<Box<F>>> = iter.by_ref().take(concurrency.max(1)).collect();
+    std::future::poll_fn(|cx| {
+        let mut idx = 0;
+        while idx < active.len() {
+            match active[idx].as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => {
+                    results.push(res);
+                    if let Some(next) = iter.next() {
+                        active[idx] = next;
+                        continue;
+                    }
+                    active.swap_remove(idx);
+                }
+                std::task::Poll::Pending => idx += 1,
+            }
+        }
+        if active.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+}
+
+async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool, rusqlite::Error> {
+    let (Some(url), Some(chat_id)) = (task.source_url().map(str::to_string), task.chat_id()) else {
+        return Ok(false);
+    };
+    let refetched =
+        match tokio::time::timeout(PER_TASK_REPAIR_TIMEOUT, refetch(ctx, chat_id, &url)).await {
+            Ok(res) => res,
+            Err(_) => {
+                log::warn!(
+                    "startup repair: refetch timed out after {}s for [key={}] chat={chat_id}",
+                    PER_TASK_REPAIR_TIMEOUT.as_secs(),
+                    log_key(&url)
+                );
+                Err(x_media::site::FetchError::Transient(
+                    "startup repair timed out".into(),
+                ))
+            }
+        };
+    match refetched {
+        Ok(Some(fresh)) => {
+            let Some(updated) = apply_refresh(&task, &fresh) else {
+                return Ok(false);
+            };
+            let updated = serde_json::to_value(&updated).expect("task serializes");
+            match ctx.task_queue.replace_payload(&id, &updated).await {
+                Ok(true) => {
+                    if let Some(dir) = fresh.keep_alive {
+                        send::KEEP_ALIVE.lock().push(dir);
+                    }
+                    log::info!(
+                        "startup repair: re-fetched [key={}] for chat={chat_id}",
+                        log_key(&url)
+                    );
+                    Ok(true)
+                }
+                Ok(false) => {
+                    log::warn!("startup repair: queue row {id} disappeared before rewrite");
+                    Ok(false)
+                }
+                Err(e) => {
+                    log::error!("startup repair: queue row {id} rewrite failed: {e}");
+                    Err(e)
+                }
+            }
+        }
+        Ok(None) | Err(_) => {
+            let (notify_chat_id, notify_message_id) = task.notify_target();
+            log::warn!(
+                "startup repair: [key={}] for chat={chat_id} needed a re-fetch and none was possible",
+                log_key(&url)
+            );
+            if let Err(e) = ctx.task_queue.delete_row(&id).await {
+                log::error!("startup repair: queue row {id} delete failed: {e}");
+                return Err(e);
+            }
+            send::notify_failure(
+                ctx.sender,
+                notify_chat_id,
+                notify_message_id,
+                &format!(
+                    "{} — the media held for retry was lost when the bot restarted and the post could not be fetched again. Please send the link again.",
+                    log_key(&url)
+                ),
+            )
+            .await;
+            Ok(false)
+        }
+    }
+}
+
+/// Re-fetches every queued task whose local media did not survive the restart,
+/// up to [`REPAIR_CONCURRENCY`] in parallel under [`REPAIR_OVERALL_TIMEOUT`].
+/// This runs before queue workers start so repaired payloads are ready before
+/// any task is leased.
 pub(crate) async fn repair_lost_local_media(
     ctx: &AppContext<'_>,
 ) -> Result<usize, rusqlite::Error> {
     let rows = ctx.task_queue.runnable_rows().await?;
-    let mut repaired = 0;
+    let mut jobs = Vec::new();
     for (id, payload) in rows {
         let Ok(task) = serde_json::from_str::<Task>(&payload) else {
             continue;
@@ -142,57 +250,28 @@ pub(crate) async fn repair_lost_local_media(
         if !needs_refetch(&task) {
             continue;
         }
-        let (Some(url), Some(chat_id)) = (task.source_url().map(str::to_string), task.chat_id())
-        else {
-            continue;
-        };
-        match refetch(ctx, chat_id, &url).await {
-            Ok(Some(fresh)) => {
-                let Some(updated) = apply_refresh(&task, &fresh) else {
-                    continue;
-                };
-                let updated = serde_json::to_value(&updated).expect("task serializes");
-                match ctx.task_queue.replace_payload(&id, &updated).await {
-                    Ok(true) => {
-                        if let Some(dir) = fresh.keep_alive {
-                            send::KEEP_ALIVE.lock().push(dir);
-                        }
-                        repaired += 1;
-                        log::info!(
-                            "startup repair: re-fetched [key={}] for chat={chat_id}",
-                            log_key(&url)
-                        );
-                    }
-                    Ok(false) => {
-                        log::warn!("startup repair: queue row {id} disappeared before rewrite")
-                    }
-                    Err(e) => {
-                        log::error!("startup repair: queue row {id} rewrite failed: {e}");
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(None) | Err(_) => {
-                let (notify_chat_id, notify_message_id) = task.notify_target();
-                log::warn!(
-                    "startup repair: [key={}] for chat={chat_id} needed a re-fetch and none was possible",
-                    log_key(&url)
-                );
-                if let Err(e) = ctx.task_queue.delete_row(&id).await {
-                    log::error!("startup repair: queue row {id} delete failed: {e}");
-                    return Err(e);
-                }
-                send::notify_failure(
-                    ctx.sender,
-                    notify_chat_id,
-                    notify_message_id,
-                    &format!(
-                        "{} — the media held for retry was lost when the bot restarted and the post could not be fetched again. Please send the link again.",
-                        log_key(&url)
-                    ),
-                )
-                .await;
-            }
+        jobs.push(repair_one(ctx, id, task));
+    }
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let total_jobs = jobs.len();
+    let Ok(outcomes) = tokio::time::timeout(
+        REPAIR_OVERALL_TIMEOUT,
+        run_bounded(REPAIR_CONCURRENCY, jobs),
+    )
+    .await
+    else {
+        log::warn!(
+            "startup repair exceeded overall {}s timeout across {total_jobs} task(s); starting queue workers",
+            REPAIR_OVERALL_TIMEOUT.as_secs()
+        );
+        return Ok(0);
+    };
+    let mut repaired = 0;
+    for outcome in outcomes {
+        if outcome? {
+            repaired += 1;
         }
     }
     Ok(repaired)
@@ -403,6 +482,35 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "unrepairable row must be removed from queue after notifying user"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_repair_processes_multiple_unrepairable_tasks_concurrently() {
+        let stores = TestStores::new();
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let ctx = stores.ctx(&sender);
+        for i in 1..=6 {
+            let mut task = queued_task(&format!("/nonexistent-{i}.mp4"), 0, vec![]);
+            if let Task::SendMediaSequence { source_url, .. } = &mut task {
+                *source_url = format!("https://example.invalid/post/{i}");
+            }
+            stores
+                .task_queue()
+                .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+        assert_eq!(sender.messages().len(), 6);
+        assert!(
+            stores
+                .task_queue()
+                .runnable_rows()
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

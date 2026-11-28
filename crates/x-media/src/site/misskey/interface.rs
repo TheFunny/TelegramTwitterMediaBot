@@ -324,6 +324,7 @@ impl From<model::Note> for Fetched {
                 tags: String::new(),
             }),
             _keep_alive: None,
+            alias_cache_keys: Vec::new(),
         }
     }
 }

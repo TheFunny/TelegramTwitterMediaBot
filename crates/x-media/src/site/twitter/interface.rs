@@ -368,6 +368,7 @@ impl From<Tweet> for Fetched {
             site_id: "twitter",
             render_data,
             _keep_alive: None,
+            alias_cache_keys: Vec::new(),
         }
     }
 }

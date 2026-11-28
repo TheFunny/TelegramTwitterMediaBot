@@ -35,6 +35,11 @@ pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Ve
     post.media = media;
     if let Some(key) = x_media::site::cache_key(&post.url) {
         ctx.link_cache.put(&key, &post).await;
+        for alias in &post.alias_keys {
+            if alias != &key {
+                ctx.link_cache.put(alias, &post).await;
+            }
+        }
         log::debug!("cached send for [key={}]", log_key(&post.url));
     }
 }
@@ -103,9 +108,17 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
     };
     let degradable = entry.media.iter().all(|m| !m.url.is_empty())
         && entry.media.iter().any(|m| !m.file_id.is_empty());
+    let mut keys = vec![key.clone()];
+    for alias in &entry.alias_keys {
+        if alias != &key && !keys.contains(alias) {
+            keys.push(alias.clone());
+        }
+    }
     if !degradable {
         log::debug!("removing stale link cache entry for [key={}]", log_key(url));
-        ctx.link_cache.remove(&key).await;
+        for k in &keys {
+            ctx.link_cache.remove(k).await;
+        }
         return;
     }
     log::debug!(
@@ -115,7 +128,9 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
     for media in &mut entry.media {
         media.file_id.clear();
     }
-    ctx.link_cache.put(&key, &entry).await;
+    for k in &keys {
+        ctx.link_cache.put(k, &entry).await;
+    }
 }
 
 /// Locally produced media files (ugoira MP4, bsky remux MP4) whose temp dirs

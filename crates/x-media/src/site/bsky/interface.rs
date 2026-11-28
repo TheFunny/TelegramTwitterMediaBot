@@ -434,6 +434,7 @@ pub struct Post {
     id: String,
     author: String,
     author_id: String,
+    author_did: Option<String>,
     text: String,
     media: Vec<Media>,
     sensitive: bool,
@@ -459,6 +460,13 @@ impl Post {
             model::Thread::Post { post } => {
                 let text = post.record.text;
                 let author_id = post.author.handle;
+                let author_did = post
+                    .author
+                    .did
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let author = post
                     .author
                     .display_name
@@ -505,6 +513,7 @@ impl Post {
                     id,
                     author,
                     author_id,
+                    author_did,
                     text,
                     media,
                     sensitive,
@@ -528,6 +537,13 @@ impl From<Post> for Fetched {
             content: encode_text(&post.text).into_owned(),
             tags: String::new(),
         });
+        let alias_cache_keys = post
+            .author_did
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .filter(|did| *did != post.author_id.to_ascii_lowercase())
+            .map(|did| vec![format!("bsky:{}/{}", did, post.id)])
+            .unwrap_or_default();
         Fetched {
             source_url: url,
             caption: post.caption(),
@@ -538,6 +554,7 @@ impl From<Post> for Fetched {
             site_id: "bsky",
             render_data,
             _keep_alive: None,
+            alias_cache_keys,
         }
     }
 }
@@ -816,6 +833,26 @@ mod tests {
             fetched.caption.contains(">alice.bsky.social</a>"),
             "missing/blank displayName should fall back to handle: {}",
             fetched.caption
+        );
+        assert!(fetched.alias_cache_keys().is_empty());
+
+        let with_did = thread_json(serde_json::json!({
+            "$type": "app.bsky.feed.defs#threadViewPost",
+            "post": {
+                "author": {
+                    "handle": "Alice.Bsky.Social",
+                    "did": "did:plc:AbCdEf123",
+                    "displayName": "Alice"
+                },
+                "record": { "$type": "app.bsky.feed.post", "text": "hi" }
+            }
+        }));
+        let fetched: Fetched = Post::from_json(&with_did.to_string(), "3abc".into())
+            .unwrap()
+            .into();
+        assert_eq!(
+            fetched.alias_cache_keys(),
+            &["bsky:did:plc:abcdef123/3abc".to_string()]
         );
     }
 

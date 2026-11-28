@@ -105,6 +105,7 @@ pub(crate) mod test_support {
                 file_id: "AgAC-file-id".into(),
                 url: "https://pbs.twimg.com/media/photo.jpg".into(),
             }],
+            alias_keys: Vec::new(),
         }
     }
 
