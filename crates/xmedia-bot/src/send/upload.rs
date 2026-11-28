@@ -63,6 +63,7 @@ pub(super) fn sniff_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum FallbackError {
     Retryable {
         delay_seconds: f64,
@@ -212,6 +213,113 @@ pub(super) struct PreparedItem {
     pub(super) keep_alive: Option<NamedTempFile>,
 }
 
+/// Runs the memory-budgeted photo downscale/transcode pipeline on a downloaded
+/// temp file. Returns `Ok(None)` when the photo must degrade to its smaller
+/// fallback URL.
+async fn prepare_photo_temp(
+    item: &MediaItemPayload,
+    file: NamedTempFile,
+    bytes: bytes::Bytes,
+    index: usize,
+    caption: Option<&str>,
+) -> Result<Option<PreparedItem>, FallbackError> {
+    // Keep the permit inside the blocking closure. If the async future is
+    // cancelled while `spawn_blocking` is still decoding, dropping the permit
+    // here would undercount the process memory bound until that closure finishes.
+    let (bytes, budget_bytes) = tokio::task::spawn_blocking(move || {
+        let budget_bytes = photo::prepare_budget_bytes(&bytes);
+        (bytes, budget_bytes)
+    })
+    .await
+    .map_err(|e| FallbackError::Permanent {
+        message: format!("photo worker panicked: {e}"),
+    })?;
+    let budget = photo::reserve_memory(budget_bytes).await;
+    let prep = tokio::task::spawn_blocking(move || {
+        let _budget = budget;
+        photo::prepare_photo(file, &bytes)
+    })
+    .await
+    .map_err(|e| FallbackError::Permanent {
+        message: format!("photo worker panicked: {e}"),
+    })?
+    .map_err(|message| FallbackError::Permanent { message })?;
+    match prep {
+        PhotoPrep::Upload(upload) => {
+            let path = upload.path().to_path_buf();
+            let media = media_from_file(item, path, caption)
+                .map_err(|message| FallbackError::Permanent { message })?;
+            Ok(Some(PreparedItem {
+                index,
+                media,
+                keep_alive: Some(upload),
+            }))
+        }
+        PhotoPrep::UseFallback => Ok(None),
+    }
+}
+
+/// Prepares a fallback URL item using `download_fn` when the host requires
+/// site-specific headers that Telegram cannot send itself.
+async fn prepare_fallback_item_with<F, Fut>(
+    item: MediaItemPayload,
+    fallback_url: &str,
+    index: usize,
+    caption: Option<&str>,
+    download_fn: F,
+) -> Result<PreparedItem, FallbackError>
+where
+    F: FnOnce(MediaItemPayload, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(NamedTempFile, bytes::Bytes), FallbackError>>,
+{
+    if !x_media::site::needs_media_headers(fallback_url) {
+        let media = media_from_url(&item, fallback_url, caption)
+            .map_err(|message| FallbackError::Permanent { message })?;
+        return Ok(PreparedItem {
+            index,
+            media,
+            keep_alive: None,
+        });
+    }
+    let (file, bytes) = match download_fn(item.clone(), fallback_url.to_string()).await {
+        Ok(pair) => pair,
+        Err(FallbackError::MediaTooLarge) => {
+            return Err(FallbackError::Permanent {
+                message: "fallback media exceeds Telegram upload limit".into(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    if matches!(item, MediaItemPayload::Photo { .. }) {
+        return match prepare_photo_temp(&item, file, bytes, index, caption).await? {
+            Some(prepared) => Ok(prepared),
+            None => Err(FallbackError::Permanent {
+                message: "fallback photo exceeds Telegram limits".into(),
+            }),
+        };
+    }
+    let path = file.path().to_path_buf();
+    let media = media_from_file(&item, path, caption)
+        .map_err(|message| FallbackError::Permanent { message })?;
+    Ok(PreparedItem {
+        index,
+        media,
+        keep_alive: Some(file),
+    })
+}
+
+async fn prepare_fallback_item(
+    item: MediaItemPayload,
+    fallback_url: &str,
+    index: usize,
+    caption: Option<&str>,
+) -> Result<PreparedItem, FallbackError> {
+    prepare_fallback_item_with(item, fallback_url, index, caption, |item, url| async move {
+        download_to_temp(&item, &url).await
+    })
+    .await
+}
+
 /// Downloads / processes one media item for the upload fallback (see
 /// [`send_batch_via_upload`]). Local files are uploaded directly; oversized
 /// items fall back to their smaller URL; photos are downscaled/transcoded.
@@ -270,52 +378,15 @@ pub(super) async fn prepare_upload_item(
                 // before uploading; photos that cannot be brought within the
                 // limits degrade to the smaller URL. CPU-heavy work runs off
                 // the async executor thread.
-                //
-                // Keep the permit inside the blocking closure. If the async
-                // future is cancelled while `spawn_blocking` is still
-                // decoding, dropping the permit here would undercount the
-                // process memory bound until that closure finishes.
-                let (bytes, budget_bytes) = tokio::task::spawn_blocking(move || {
-                    let budget_bytes = photo::prepare_budget_bytes(&bytes);
-                    (bytes, budget_bytes)
-                })
-                .await
-                .map_err(|e| FallbackError::Permanent {
-                    message: format!("photo worker panicked: {e}"),
-                })?;
-                let budget = photo::reserve_memory(budget_bytes).await;
-                let prep = tokio::task::spawn_blocking(move || {
-                    let _budget = budget;
-                    photo::prepare_photo(file, &bytes)
-                })
-                .await
-                .map_err(|e| FallbackError::Permanent {
-                    message: format!("photo worker panicked: {e}"),
-                })?
-                .map_err(|message| FallbackError::Permanent { message })?;
-                match prep {
-                    PhotoPrep::Upload(upload) => {
-                        let path = upload.path().to_path_buf();
-                        let media = media_from_file(&item, path, caption)
-                            .map_err(|message| FallbackError::Permanent { message })?;
-                        Ok(PreparedItem {
-                            index,
-                            media,
-                            keep_alive: Some(upload),
-                        })
-                    }
-                    PhotoPrep::UseFallback => {
+                match prepare_photo_temp(&item, file, bytes, index, caption).await? {
+                    Some(prepared) => Ok(prepared),
+                    None => {
                         let url = item.fallback_url().ok_or_else(|| FallbackError::Permanent {
                             message: "photo dimensions exceed Telegram limits and no smaller variant is available"
                                 .into(),
-                        })?;
-                        let media = media_from_url(&item, url, caption)
-                            .map_err(|message| FallbackError::Permanent { message })?;
-                        Ok(PreparedItem {
-                            index,
-                            media,
-                            keep_alive: None,
-                        })
+                        })?
+                        .to_string();
+                        prepare_fallback_item(item, &url, index, caption).await
                     }
                 }
             } else {
@@ -334,14 +405,9 @@ pub(super) async fn prepare_upload_item(
                 .fallback_url()
                 .ok_or_else(|| FallbackError::Permanent {
                     message: "media too large".into(),
-                })?;
-            let media = media_from_url(&item, url, caption)
-                .map_err(|message| FallbackError::Permanent { message })?;
-            Ok(PreparedItem {
-                index,
-                media,
-                keep_alive: None,
-            })
+                })?
+                .to_string();
+            prepare_fallback_item(item, &url, index, caption).await
         }
         Err(e) => Err(e),
     }
@@ -485,5 +551,88 @@ mod download_class_tests {
             prepare_upload_item(item, 0, None).await,
             Err(FallbackError::Permanent { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn hotlink_protected_fallback_url_is_uploaded_instead_of_url_sent() {
+        fn tiny_jpeg() -> Vec<u8> {
+            let rgb = vec![120u8; 4 * 4 * 3];
+            let mut out = Vec::new();
+            jpeg_encoder::Encoder::new(&mut out, 90)
+                .encode(&rgb, 4, 4, jpeg_encoder::ColorType::Rgb)
+                .unwrap();
+            out
+        }
+
+        let item = MediaItemPayload::Photo {
+            media: MediaRef::Source("https://i.pximg.net/img-original/img/1.jpg".into()),
+            has_spoiler: false,
+            fallback_url: Some("https://i.pximg.net/img-master/img/1_master1200.jpg".into()),
+        };
+
+        // 1. Hotlink-protected fallback URL (pximg.net) must be downloaded and
+        //    uploaded (keep_alive.is_some() + attach/file InputFile, not URL).
+        let prepared = prepare_fallback_item_with(
+            item.clone(),
+            "https://i.pximg.net/img-master/img/1_master1200.jpg",
+            0,
+            Some("cap"),
+            |_item, _url| async move {
+                let bytes = tiny_jpeg();
+                let mut file = tempfile::Builder::new()
+                    .prefix(x_media::TEMP_FILE_PREFIX)
+                    .suffix(".jpg")
+                    .tempfile()
+                    .unwrap();
+                std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+                Ok((file, bytes::Bytes::from(bytes)))
+            },
+        )
+        .await
+        .expect("hotlink fallback must succeed via local upload");
+        assert!(
+            prepared.keep_alive.is_some(),
+            "pximg.net fallback must upload a local temp file, not hand URL to Telegram"
+        );
+        let json = serde_json::to_value(&prepared.media).unwrap();
+        assert!(
+            !json["media"].as_str().unwrap_or("").starts_with("http"),
+            "uploaded fallback must not serialize as remote URL: {json}"
+        );
+
+        // 2. Non-hotlink fallback URL (pbs.twimg.com) keeps URL path without downloading.
+        let tw_item = MediaItemPayload::Photo {
+            media: MediaRef::Source("https://pbs.twimg.com/media/1.jpg?name=orig".into()),
+            has_spoiler: false,
+            fallback_url: Some("https://pbs.twimg.com/media/1.jpg".into()),
+        };
+        let tw_prepared = prepare_fallback_item_with(
+            tw_item,
+            "https://pbs.twimg.com/media/1.jpg",
+            0,
+            None,
+            |_item, _url| async move { panic!("non-hotlink fallback must not download") },
+        )
+        .await
+        .unwrap();
+        assert!(tw_prepared.keep_alive.is_none());
+        let tw_json = serde_json::to_value(&tw_prepared.media).unwrap();
+        assert_eq!(tw_json["media"], "https://pbs.twimg.com/media/1.jpg");
+
+        // 3. Fallback download returning MediaTooLarge must map to Permanent,
+        //    never escaping as FallbackError::MediaTooLarge.
+        let err = match prepare_fallback_item_with(
+            item,
+            "https://i.pximg.net/img-master/img/1_master1200.jpg",
+            0,
+            None,
+            |_item, _url| async move { Err(FallbackError::MediaTooLarge) },
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected Permanent error"),
+        };
+        assert!(matches!(err, FallbackError::Permanent { .. }));
     }
 }
