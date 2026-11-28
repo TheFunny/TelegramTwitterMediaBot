@@ -36,19 +36,32 @@ fn download_too_slow(total: Duration) -> FetchError {
     FetchError::Transient(format!("download exceeded {}s", total.as_secs()))
 }
 
+fn redirect_url_allowed(url: &url::Url, restrict_to_media_cdns: bool) -> bool {
+    if restrict_to_media_cdns {
+        media_url_allowed(url)
+    } else {
+        matches!(url.scheme(), "http" | "https")
+            && !matches!(url.host(), Some(url::Host::Domain(name)) if is_local_name(name))
+    }
+}
+
 /// Builds a client with the shared configuration (browser User-Agent, the
-/// Bot API's proxy, per-runtime pools under test). `total_timeout` is what
-/// differs between the two clients below.
-fn build_client(total_timeout: Option<Duration>) -> reqwest::Client {
+/// Bot API's proxy, per-runtime pools under test). `total_timeout` and
+/// `restrict_to_media_cdns` differ between the metadata and media clients below.
+fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
         .connect_timeout(Duration::from_secs(10));
-    // Redirects stay allowed for allowlisted CDN hops, but every hop goes
-    // through the same policy as the initial URL; a third-party response must
-    // not be able to introduce a new host.
-    builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-        if !media_url_allowed(attempt.url()) {
-            log::warn!("refusing a media redirect outside the CDN allowlist");
+    // Redirects stay allowed for expected targets, while media downloads are
+    // further locked to allowlisted CDN hosts so a third-party response cannot
+    // introduce an arbitrary host.
+    builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        if !redirect_url_allowed(attempt.url(), restrict_to_media_cdns) {
+            if restrict_to_media_cdns {
+                log::warn!("refusing a media redirect outside the CDN allowlist");
+            } else {
+                log::warn!("refusing an unsafe site redirect");
+            }
             return attempt.error(FetchError::Blocked);
         }
         if attempt.previous().len() >= 10 {
@@ -83,7 +96,7 @@ fn build_client(total_timeout: Option<Duration>) -> reqwest::Client {
 /// Shared HTTP client (browser User-Agent) for the site fetches — metadata
 /// requests, where 30s is generous.
 pub(crate) static CLIENT: LazyLock<reqwest::Client> =
-    LazyLock::new(|| build_client(Some(Duration::from_secs(30))));
+    LazyLock::new(|| build_client(Some(Duration::from_secs(30)), false));
 
 /// Client for media *downloads*, with no reqwest-level total timeout: a 10 MiB
 /// fallback download, or an ugoira frame zip that may be hundreds of MB,
@@ -93,7 +106,7 @@ pub(crate) static CLIENT: LazyLock<reqwest::Client> =
 /// chunk are bounded by [`DOWNLOAD_IDLE_TIMEOUT`] (see [`next_chunk`]), and a
 /// transfer that keeps trickling but never finishes is bounded by the
 /// caller's total budget (see [`download_media_limited`]).
-static MEDIA_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| build_client(None));
+static MEDIA_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| build_client(None, true));
 
 /// The error a download reports when it stops making progress.
 fn download_stalled() -> FetchError {
@@ -384,5 +397,33 @@ mod tests {
             .await
             .unwrap();
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn redirect_policy_only_applies_cdn_allowlist_to_media_client() {
+        for api_url in [
+            "https://x.com/i/api/graphql/TweetDetail",
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail",
+            "https://app-api.pixiv.net/v1/illust/detail",
+        ] {
+            let parsed = url::Url::parse(api_url).unwrap();
+            assert!(
+                redirect_url_allowed(&parsed, false),
+                "{api_url} should be allowed for site client"
+            );
+            assert!(
+                !redirect_url_allowed(&parsed, true),
+                "{api_url} should be blocked for media client"
+            );
+        }
+        for unsafe_url in [
+            "http://localhost/secret",
+            "http://sub.localhost/secret",
+            "file:///etc/passwd",
+        ] {
+            let parsed = url::Url::parse(unsafe_url).unwrap();
+            assert!(!redirect_url_allowed(&parsed, false), "{unsafe_url}");
+            assert!(!redirect_url_allowed(&parsed, true), "{unsafe_url}");
+        }
     }
 }
