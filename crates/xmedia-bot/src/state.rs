@@ -3,8 +3,7 @@
 
 use crate::db::unix_now;
 use parking_lot::Mutex;
-use rusqlite::OptionalExtension;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +13,8 @@ use std::time::Duration;
 pub struct ChatData {
     pub forward_channel_id: Option<i64>,
     pub edit_before_forward: bool,
-    /// Key: prompt message id.
+    /// Key: prompt message id (stored in the `edit_messages` table).
+    #[serde(default)]
     pub edit_message: HashMap<i64, EditMessage>,
     /// name -> HTML template containing "[]"
     pub template: HashMap<String, String>,
@@ -71,32 +71,49 @@ impl ChatStore {
             return Ok(data.clone());
         }
         let chat_key = chat_id.to_string();
-        let payload = self
+        let (payload, edit_rows) = self
             .pool
             .with_conn(move |conn| {
                 // Concurrent handler tasks (batch-forwards) may write
                 // chat_state while this read runs; the shared busy timeout
                 // handles the write-lock collision instead of failing the
                 // query.
-                conn.query_row(
-                    "SELECT payload FROM chat_state WHERE chat_id = ?1",
-                    params![chat_key],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
+                let payload = conn
+                    .query_row(
+                        "SELECT payload FROM chat_state WHERE chat_id = ?1",
+                        params![chat_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let mut stmt = conn.prepare(
+                    "SELECT prompt_message_id, payload FROM edit_messages WHERE chat_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![chat_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let edit_rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((payload, edit_rows))
             })
             .await
             .map_err(|e| {
                 log::warn!("chat_state read failed: {e}");
             })?;
         let payload = payload.unwrap_or_default();
-        let data = if payload.is_empty() {
+        let mut data = if payload.is_empty() {
             ChatData::default()
         } else {
             serde_json::from_str(&payload).map_err(|e| {
                 log::warn!("chat_state payload is invalid: {e}");
             })?
         };
+        for (prompt_id, entry_json) in edit_rows {
+            match serde_json::from_str::<EditMessage>(&entry_json) {
+                Ok(entry) => {
+                    data.edit_message.insert(prompt_id, entry);
+                }
+                Err(e) => log::warn!("edit_messages row ({chat_id}, {prompt_id}) invalid: {e}"),
+            }
+        }
         // Only fill a miss: an unconditional insert would let this (possibly
         // stale) snapshot overwrite what a concurrent set just wrote.
         self.cache
@@ -126,18 +143,45 @@ impl ChatStore {
     /// instead of reporting a save that did not happen.
     pub async fn set(&self, chat_id: i64, data: &ChatData) -> bool {
         self.cache.lock().insert(chat_id, data.clone());
-        let payload = serde_json::to_string(data).expect("chat state serializes");
-        let chat_id = chat_id.to_string();
+        let mut stripped = data.clone();
+        stripped.edit_message.clear();
+        let payload = serde_json::to_string(&stripped).expect("chat state serializes");
+        let edits: Vec<(i64, String, i64)> = data
+            .edit_message
+            .iter()
+            .map(|(prompt_id, entry)| {
+                (
+                    *prompt_id,
+                    serde_json::to_string(entry).expect("edit entry serializes"),
+                    entry.created_at,
+                )
+            })
+            .collect();
+        let chat_key = chat_id.to_string();
         self.pool
             .with_conn_or(
                 log::Level::Warn,
                 "chat_state write failed",
                 false,
                 move |conn| {
-                    conn.execute(
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
                         "INSERT OR REPLACE INTO chat_state (chat_id, payload) VALUES (?1, ?2)",
-                        params![chat_id, payload],
+                        params![chat_key, payload],
                     )?;
+                    tx.execute(
+                        "DELETE FROM edit_messages WHERE chat_id = ?1",
+                        params![chat_id],
+                    )?;
+                    for (prompt_id, entry_json, created_at) in edits {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO edit_messages \
+                             (chat_id, prompt_message_id, payload, created_at) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![chat_id, prompt_id, entry_json, created_at],
+                        )?;
+                    }
+                    tx.commit()?;
                     Ok(true)
                 },
             )
@@ -208,6 +252,7 @@ impl ChatStore {
                 .map(|(chat_id, _)| *chat_id)
                 .collect()
         };
+        let cutoff = now - ttl_secs;
         let persisted = self
             .pool
             .with_conn_or(
@@ -215,35 +260,11 @@ impl ChatStore {
                 "expired prompt scan failed",
                 Vec::<i64>::new(),
                 move |conn| {
-                    let mut stmt = conn.prepare("SELECT chat_id, payload FROM chat_state")?;
-                    let rows = stmt.query_map([], |row| {
-                        let id: String = row.get(0)?;
-                        let id: i64 = id.parse().map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-                        let payload: String = row.get(1)?;
-                        let data: ChatData = serde_json::from_str(&payload).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-                        Ok((id, data))
-                    })?;
-                    Ok(rows
-                        .filter_map(Result::ok)
-                        .filter(|(_, data)| {
-                            data.edit_message
-                                .values()
-                                .any(|entry| entry.created_at + ttl_secs <= now)
-                        })
-                        .map(|(id, _)| id)
-                        .collect())
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT chat_id FROM edit_messages WHERE created_at <= ?1",
+                    )?;
+                    let rows = stmt.query_map(params![cutoff], |row| row.get::<_, i64>(0))?;
+                    Ok(rows.filter_map(Result::ok).collect())
                 },
             )
             .await;
@@ -290,6 +311,10 @@ impl ChatStore {
             );
         }
         removed
+    }
+
+    pub async fn wal_checkpoint(&self) -> Option<(i64, i64, i64)> {
+        self.pool.wal_checkpoint().await
     }
 }
 
@@ -376,18 +401,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cold.db");
         let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        let data = ChatData {
-            edit_message: [(1, edit_entry(7, unix_now() - 3600))]
-                .into_iter()
-                .collect(),
-            ..ChatData::default()
-        };
-        raw.execute(
-            "INSERT INTO chat_state (chat_id, payload) VALUES ('7', ?1)",
-            rusqlite::params![serde_json::to_string(&data).unwrap()],
-        )
-        .unwrap();
+        {
+            let first = ChatStore::new(Arc::clone(&pool));
+            first
+                .update(7, |data| {
+                    data.edit_message
+                        .insert(1, edit_entry(7, unix_now() - 3600));
+                })
+                .await
+                .unwrap();
+        }
         let store = ChatStore::new(pool);
         assert!(store.cache.lock().get(&7).is_none());
         assert_eq!(

@@ -12,7 +12,7 @@
 //! chat_state or the link cache).
 
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, params};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,6 +104,22 @@ impl DbPool {
             }
         }
     }
+
+    /// Runs a non-blocking WAL checkpoint so long-running processes keep `-wal`
+    /// growth bounded without blocking active readers or writers.
+    pub async fn wal_checkpoint(&self) -> Option<(i64, i64, i64)> {
+        self.with_conn_or(log::Level::Warn, "wal checkpoint failed", None, |conn| {
+            let row = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            Ok(Some(row))
+        })
+        .await
+    }
 }
 
 impl PoolInner {
@@ -129,9 +145,10 @@ pub fn open_db(path: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     // WAL lets readers run alongside writer leases instead of blocking on
-    // the rollback journal; the mode persists in the DB header, so the
-    // idempotent pragma here and in ensure_schema only needs to win once.
+    // the rollback journal; synchronous = NORMAL is safe and recommended under
+    // WAL, avoiding an extra fsync on every commit.
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }
 
@@ -163,7 +180,64 @@ const MIGRATIONS: &[&str] = &[
     // is a full scan of every post sent inside the TTL window — up to a week
     // of them — on every sweep; the `url` primary key cannot serve it.
     "CREATE INDEX IF NOT EXISTS idx_link_cache_created_at ON link_cache(created_at)",
+    // 3: move ephemeral edit-before-forward prompts out of `chat_state`'s
+    // JSON blob into an indexed table so the 300 s expiry sweep queries
+    // `created_at <= ?` instead of scanning and deserializing every chat row.
+    "CREATE TABLE IF NOT EXISTS edit_messages (\
+     chat_id INTEGER NOT NULL, \
+     prompt_message_id INTEGER NOT NULL, \
+     payload TEXT NOT NULL, \
+     created_at INTEGER NOT NULL, \
+     PRIMARY KEY (chat_id, prompt_message_id)\
+     ); \
+     CREATE INDEX IF NOT EXISTS idx_edit_messages_created_at ON edit_messages(created_at);",
 ];
+
+/// Moves any existing `edit_message` entries out of `chat_state.payload` into
+/// the normalized `edit_messages` table inside migration 3's transaction.
+fn backfill_edit_messages(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT chat_id, payload FROM chat_state")?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (chat_id_str, payload) in rows {
+        let Ok(chat_id) = chat_id_str.parse::<i64>() else {
+            continue;
+        };
+        let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let Some(map) = root.get_mut("edit_message").and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        if map.is_empty() {
+            continue;
+        }
+        for (prompt_key, entry_val) in map.iter() {
+            let Ok(prompt_id) = prompt_key.parse::<i64>() else {
+                continue;
+            };
+            let created_at = entry_val
+                .get("created_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let entry_json = serde_json::to_string(entry_val).expect("edit entry serializes");
+            tx.execute(
+                "INSERT OR REPLACE INTO edit_messages (chat_id, prompt_message_id, payload, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![chat_id, prompt_id, entry_json, created_at],
+            )?;
+        }
+        map.clear();
+        let cleaned = serde_json::to_string(&root).expect("chat_state serializes");
+        tx.execute(
+            "UPDATE chat_state SET payload = ?1 WHERE chat_id = ?2",
+            params![cleaned, chat_id_str],
+        )?;
+    }
+    Ok(())
+}
 
 /// Brings an existing database up to [`MIGRATIONS`]. Idempotent: a database
 /// already at the latest version does no work.
@@ -176,6 +250,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(statement)?;
+        if target == 3 {
+            backfill_edit_messages(&tx)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {target}"))?;
         tx.commit()?;
     }
@@ -355,5 +432,66 @@ mod tests {
         .unwrap();
         // Opening the same file again is a no-op (the version gate skips it).
         open_store(path.to_str().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_3_backfills_edit_messages_and_wal_helpers_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V0_SCHEMA).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE tasks ADD COLUMN lease_token TEXT;
+                 CREATE INDEX idx_link_cache_created_at ON link_cache(created_at);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let legacy_chat = serde_json::json!({
+                "forward_channel_id": -100,
+                "edit_before_forward": true,
+                "edit_message": {
+                    "77": {
+                        "url": "https://x.com/u/status/1",
+                        "chat_id": 10,
+                        "forward_message_ids": [99],
+                        "template": "tpl",
+                        "created_at": 12345
+                    }
+                },
+                "template": { "tpl": "[]" },
+                "message_format": {}
+            });
+            conn.execute(
+                "INSERT INTO chat_state (chat_id, payload) VALUES ('10', ?1)",
+                params![legacy_chat.to_string()],
+            )
+            .unwrap();
+        }
+
+        let pool = open_store(path.to_str().unwrap()).unwrap();
+        assert!(pool.wal_checkpoint().await.is_some());
+        pool.with_conn(|conn| {
+            assert_eq!(user_version(conn), MIGRATIONS.len() as i64);
+            let (entry_payload, created_at): (String, i64) = conn.query_row(
+                "SELECT payload, created_at FROM edit_messages WHERE chat_id = 10 AND prompt_message_id = 77",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(created_at, 12345);
+            assert!(entry_payload.contains("https://x.com/u/status/1"));
+
+            let cleaned: String = conn.query_row(
+                "SELECT payload FROM chat_state WHERE chat_id = '10'",
+                [],
+                |row| row.get(0),
+            )?;
+            let val: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+            assert!(val["edit_message"].as_object().unwrap().is_empty());
+            assert_eq!(val["forward_channel_id"], -100);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

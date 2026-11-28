@@ -344,6 +344,13 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
         if pruned_done > 0 {
             log::debug!("queue: pruned {pruned_done} completed tombstone(s)");
         }
+        if let Some((busy, log_frames, checkpointed)) = ctx.chat_store.wal_checkpoint().await
+            && (log_frames > 0 || checkpointed > 0)
+        {
+            log::debug!(
+                "sqlite wal checkpoint: busy={busy}, log={log_frames}, checkpointed={checkpointed}"
+            );
+        }
         // Only speaks up when the queue is not empty: a healthy bot has nothing
         // to report, and a periodic "0 pending" line is noise that hides the
         // lines that matter.
