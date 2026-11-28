@@ -45,6 +45,10 @@ impl Site for PixivSite {
         media_headers(url)
     }
 
+    fn supports_inline_fetch(&self) -> bool {
+        false
+    }
+
     fn validate(&self) -> SiteFuture<'static, (), String> {
         Box::pin(async { startup_validation(super::api::validate().await) })
     }

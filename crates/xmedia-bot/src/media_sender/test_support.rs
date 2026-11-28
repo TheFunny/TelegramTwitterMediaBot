@@ -255,6 +255,7 @@ fn inline_result_tag(result: &InlineQueryResult) -> String {
         InlineQueryResult::Photo(r) => format!("photo:{}", r.photo_url),
         InlineQueryResult::Video(r) => format!("video:{}", r.video_url),
         InlineQueryResult::Mpeg4Gif(r) => format!("gif:{}", r.mpeg4_url),
+        InlineQueryResult::Gif(r) => format!("raw_gif:{}", r.gif_url),
         other => format!("{other:?}"),
     }
 }

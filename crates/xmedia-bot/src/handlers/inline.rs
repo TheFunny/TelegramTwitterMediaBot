@@ -11,8 +11,8 @@ use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{
     FileId, InlineQuery, InlineQueryResult, InlineQueryResultCachedMpeg4Gif,
-    InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, InlineQueryResultMpeg4Gif,
-    InlineQueryResultPhoto, InlineQueryResultVideo, ParseMode,
+    InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, InlineQueryResultGif,
+    InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InlineQueryResultVideo, ParseMode,
 };
 use x_media::media::Media;
 
@@ -116,15 +116,16 @@ static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
 
 pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
     let ctx = AppContext::from_statics(&bot);
-    if query.query.is_empty() || x_media::site::cache_key(&query.query).is_none() {
+    let trimmed = query.query.trim();
+    if trimmed.is_empty() || x_media::site::cache_key(trimmed).is_none() {
         return answer_inline_query(&ctx, query).await.map(|_| ());
     }
     let user_id = query.from.id.0;
-    let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &query.query);
+    let query_text = trimmed.to_string();
+    let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &query_text);
     if !should_answer {
         return respond(());
     }
-    let query_text = query.query.clone();
     tokio::spawn(async move {
         tokio::time::sleep(INLINE_DEBOUNCE).await;
         if !INLINE_DEBOUNCE_STATE
@@ -152,11 +153,12 @@ async fn answer_inline_query(
     ctx: &AppContext<'_>,
     query: InlineQuery,
 ) -> Result<bool, RequestError> {
+    let query_text = query.query.trim();
     // The query is user input: `debug` keeps only its normalized key, the
     // text itself is `trace` (same split as the message handler).
-    log::debug!("inline query [key={}]", log_key(&query.query));
-    log::trace!("inline query: {}", super::log_escape(&query.query));
-    let Some(key) = x_media::site::cache_key(&query.query) else {
+    log::debug!("inline query [key={}]", log_key(query_text));
+    log::trace!("inline query: {}", super::log_escape(query_text));
+    let Some(key) = x_media::site::cache_key(query_text) else {
         answer(ctx.sender, query.id, Vec::new()).await?;
         return Ok(true);
     };
@@ -173,8 +175,9 @@ async fn answer_inline_query(
         return Ok(true);
     }
     // No retries: the debounce plus a 1s/2s backoff would outlast the inline
-    // query the answer belongs to.
-    match x_media::site::fetch_once(&query.query).await {
+    // query the answer belongs to. Skip sites/embeds that only yield local or
+    // header-protected media.
+    match x_media::site::fetch_inline(query_text).await {
         Ok(Some(fetched)) => {
             // Inline results have the same 1024-char caption limit as regular
             // messages; truncate once here for all items, then apply the same
@@ -191,43 +194,9 @@ async fn answer_inline_query(
                 &text,
                 ctx.config.caption_quote_text_chars,
             );
-            let mut results: Vec<InlineQueryResult> = Vec::new();
-            for (i, media) in fetched.media.iter().enumerate() {
-                // Telegram fetches an inline result's URL itself and cannot
-                // send site-specific headers, so hotlink-protected media
-                // (pixiv's pximg.net) would render as a broken file there.
-                // Locally produced media (ugoira MP4, bsky remux) is a local
-                // path and does not parse as a URL at all — same skip.
-                if x_media::site::needs_media_headers(media.url()) {
-                    log::debug!("inline: skipping hotlink-protected media {i}");
-                    continue;
-                }
-                let Some(url) = url::Url::parse(media.url()).ok() else {
-                    continue;
-                };
-                let thumbnail = media
-                    .thumbnail_url()
-                    .and_then(|t| url::Url::parse(t).ok())
-                    .unwrap_or_else(|| url.clone());
-                // Inline photo results have their own (smaller) size cap; use
-                // the reduced variant when one exists.
-                let url = media
-                    .smaller_url()
-                    .and_then(|u| url::Url::parse(u).ok())
-                    .unwrap_or(url);
-                results.push(url_result(
-                    i.to_string(),
-                    match media {
-                        Media::Illustration { .. } => CachedMediaKind::Photo,
-                        Media::Video { .. } => CachedMediaKind::Video,
-                        Media::Animated { .. } => CachedMediaKind::Animation,
-                    },
-                    url,
-                    thumbnail,
-                    fetched.title.clone(),
-                    caption.clone().into_owned(),
-                ));
-            }
+            let video_title =
+                inline_video_title(&fetched.title, &fetched.content, &fetched.source_url);
+            let results = fetched_inline_results(&fetched.media, &video_title, &caption);
             answer(ctx.sender, query.id, results).await?;
             Ok(true)
         }
@@ -235,13 +204,104 @@ async fn answer_inline_query(
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
                     "inline empty answer failed for [key={}]: {e}",
-                    log_key(&query.query)
+                    log_key(query_text)
                 );
                 return Err(e);
             }
             Ok(true)
         }
     }
+}
+
+fn cap_inline_title(s: &str) -> String {
+    const MAX_INLINE_TITLE_CHARS: usize = 64;
+    if s.chars().count() <= MAX_INLINE_TITLE_CHARS {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(MAX_INLINE_TITLE_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Telegram rejects `InlineQueryResultVideo` / `CachedVideo` with an empty
+/// `title`, so platforms without a title (X/Twitter, Bluesky, Misskey) fall
+/// back to the first non-empty line of text, then the post URL, then `"Video"`.
+fn inline_video_title(title: &str, content: &str, url: &str) -> String {
+    let title = title.trim();
+    if !title.is_empty() {
+        return cap_inline_title(title);
+    }
+    if let Some(line) = content.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return cap_inline_title(line);
+    }
+    let url = url.trim();
+    if !url.is_empty() {
+        return cap_inline_title(url);
+    }
+    "Video".to_string()
+}
+
+fn is_gif_url(url: &url::Url) -> bool {
+    url.path().to_ascii_lowercase().ends_with(".gif")
+}
+
+fn fetched_inline_results(
+    media_list: &[Media],
+    video_title: &str,
+    caption: &str,
+) -> Vec<InlineQueryResult> {
+    let mut results = Vec::new();
+    for (i, media) in media_list.iter().enumerate() {
+        // Telegram fetches an inline result's URL itself and cannot
+        // send site-specific headers, so hotlink-protected media
+        // (pixiv's pximg.net) would render as a broken file there.
+        // Locally produced media (ugoira MP4, bsky remux) is a local
+        // path and does not parse as a URL at all — same skip.
+        if x_media::site::needs_media_headers(media.url()) {
+            log::debug!("inline: skipping hotlink-protected media {i}");
+            continue;
+        }
+        let Some(url) = url::Url::parse(media.url()).ok() else {
+            continue;
+        };
+        let valid_thumb = media
+            .thumbnail_url()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !x_media::site::needs_media_headers(t))
+            .and_then(|t| url::Url::parse(t).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"));
+        let thumbnail = match media {
+            Media::Illustration { .. } => valid_thumb.unwrap_or_else(|| url.clone()),
+            Media::Video { .. } | Media::Animated { .. } => match valid_thumb {
+                Some(t) => t,
+                None => {
+                    log::debug!("inline: skipping video/animation without usable thumbnail {i}");
+                    continue;
+                }
+            },
+        };
+        // Inline photo results have their own (smaller) size cap; use
+        // the reduced variant when one exists.
+        let url = media
+            .smaller_url()
+            .filter(|u| !x_media::site::needs_media_headers(u))
+            .and_then(|u| url::Url::parse(u).ok())
+            .unwrap_or(url);
+        results.push(url_result(
+            i.to_string(),
+            match media {
+                Media::Illustration { .. } => CachedMediaKind::Photo,
+                Media::Video { .. } => CachedMediaKind::Video,
+                Media::Animated { .. } => CachedMediaKind::Animation,
+            },
+            url,
+            thumbnail,
+            video_title.to_string(),
+            caption.to_string(),
+        ));
+    }
+    results
 }
 
 /// The caption of an inline answer, from a cached post: the caption that was
@@ -284,11 +344,21 @@ fn url_result(
             .caption(caption)
             .parse_mode(parse_mode),
         ),
-        CachedMediaKind::Animation => InlineQueryResult::Mpeg4Gif(
-            InlineQueryResultMpeg4Gif::new(id, url, thumbnail)
-                .caption(caption)
-                .parse_mode(parse_mode),
-        ),
+        CachedMediaKind::Animation => {
+            if is_gif_url(&url) {
+                InlineQueryResult::Gif(
+                    InlineQueryResultGif::new(id, url, thumbnail)
+                        .caption(caption)
+                        .parse_mode(parse_mode),
+                )
+            } else {
+                InlineQueryResult::Mpeg4Gif(
+                    InlineQueryResultMpeg4Gif::new(id, url, thumbnail)
+                        .caption(caption)
+                        .parse_mode(parse_mode),
+                )
+            }
+        }
     }
 }
 
@@ -327,6 +397,9 @@ fn cached_result(
 /// fetch path; a *file id* needs no headers, which is what makes a pixiv post
 /// answerable inline.
 fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryResult> {
+    let decoded_title = html_escape::decode_html_entities(&cached.title);
+    let decoded_content = html_escape::decode_html_entities(&cached.content);
+    let video_title = inline_video_title(&decoded_title, &decoded_content, &cached.url);
     cached
         .media
         .iter()
@@ -339,7 +412,7 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
                     id,
                     media.kind,
                     media.file_id.clone(),
-                    cached.title.clone(),
+                    video_title.clone(),
                     caption(),
                 ));
             }
@@ -348,8 +421,10 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
                 return None;
             }
             let url = url::Url::parse(&media.url).ok()?;
-            if matches!(media.kind, CachedMediaKind::Video) {
-                log::debug!("inline: skipping a cached video with no thumbnail {i}");
+            if matches!(media.kind, CachedMediaKind::Video)
+                || (matches!(media.kind, CachedMediaKind::Animation) && !is_gif_url(&url))
+            {
+                log::debug!("inline: skipping a cached video/mp4-gif with no thumbnail {i}");
                 return None;
             }
             Some(url_result(
@@ -357,7 +432,7 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
                 media.kind,
                 url.clone(),
                 url,
-                cached.title.clone(),
+                video_title.clone(),
                 caption(),
             ))
         })
@@ -586,5 +661,106 @@ mod tests {
         assert!(states.claim(1, URL_B, generation_b));
         states.release(1, URL_B, generation_b);
         assert!(states.claim(1, URL_B, generation_b));
+    }
+
+    #[tokio::test]
+    async fn inline_fixes_empty_video_title_gif_kind_thumbnails_and_whitespace() {
+        use super::Media;
+        use teloxide::types::InlineQueryResult;
+
+        // 1. Cached video with empty title falls back to non-empty title.
+        let mut entry = cached_photo();
+        entry.title = String::new();
+        entry.content = "First line &amp; more\nSecond line".into();
+        entry.media = vec![CachedMedia {
+            kind: CachedMediaKind::Video,
+            file_id: "BAAC-vid".into(),
+            url: "https://video.twimg.com/v.mp4".into(),
+        }];
+        let results = cached_inline_results(&entry, "caption");
+        match &results[0] {
+            InlineQueryResult::CachedVideo(v) => {
+                assert!(
+                    !v.title.trim().is_empty(),
+                    "cached video title must not be empty"
+                );
+                assert_eq!(v.title, "First line & more");
+            }
+            other => panic!("expected CachedVideo, got {other:?}"),
+        }
+
+        // 2. Degraded .gif animation uses InlineQueryResult::Gif, while
+        //    degraded .mp4 animation without thumbnail is skipped.
+        let mut gif_entry = cached_photo();
+        gif_entry.media = vec![
+            CachedMedia {
+                kind: CachedMediaKind::Animation,
+                file_id: String::new(),
+                url: "https://m.example/a.gif".into(),
+            },
+            CachedMedia {
+                kind: CachedMediaKind::Animation,
+                file_id: String::new(),
+                url: "https://video.twimg.com/g.mp4".into(),
+            },
+        ];
+        let gif_results = cached_inline_results(&gif_entry, "caption");
+        assert_eq!(
+            gif_results.len(),
+            1,
+            "mp4 without thumbnail must be skipped"
+        );
+        assert!(
+            matches!(&gif_results[0], InlineQueryResult::Gif(g) if g.gif_url.as_str() == "https://m.example/a.gif"),
+            "expected InlineQueryResult::Gif, got {:?}",
+            gif_results[0]
+        );
+
+        // 3. Query with leading/trailing whitespace still hits link cache.
+        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        answer_inline_query(&ctx, inline_query("  https://x.com/u/status/1  "))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.inline_answers(),
+            vec![vec!["cached_photo:AgAC-file-id"]],
+            "trimmed query must hit link cache"
+        );
+
+        // 4. URL results: video without usable thumbnail is skipped, video
+        //    with thumbnail uses fallback title, .gif vs .mp4 animations map
+        //    to Gif vs Mpeg4Gif.
+        let built = super::fetched_inline_results(
+            &[
+                Media::Video {
+                    url: "https://video.twimg.com/no-thumb.mp4".into(),
+                    thumbnail_url: String::new(),
+                },
+                Media::Video {
+                    url: "https://video.twimg.com/ok.mp4".into(),
+                    thumbnail_url: "https://pbs.twimg.com/thumb.jpg".into(),
+                },
+                Media::Animated {
+                    url: "https://i0.hdslb.com/bfs/a.gif".into(),
+                    thumbnail_url: "https://i0.hdslb.com/bfs/a.gif".into(),
+                },
+                Media::Animated {
+                    url: "https://video.twimg.com/a.mp4".into(),
+                    thumbnail_url: "https://pbs.twimg.com/a.jpg".into(),
+                },
+            ],
+            &super::inline_video_title("", "Hello world", "https://x.com/u/status/1"),
+            "caption",
+        );
+        assert_eq!(built.len(), 3);
+        assert!(matches!(
+            &built[0],
+            InlineQueryResult::Video(v) if v.title == "Hello world" && v.thumbnail_url.as_str() == "https://pbs.twimg.com/thumb.jpg"
+        ));
+        assert!(matches!(&built[1], InlineQueryResult::Gif(_)));
+        assert!(matches!(&built[2], InlineQueryResult::Mpeg4Gif(_)));
     }
 }

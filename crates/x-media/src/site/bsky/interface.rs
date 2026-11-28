@@ -24,13 +24,17 @@ impl Site for BskySite {
     fn fetch_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
         Box::pin(async move { fetch_from_url(url).await })
     }
+
+    fn fetch_inline_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
+        Box::pin(async move { fetch_inline_from_url(url).await })
+    }
 }
 
 pub static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:https?://)?bsky\.app/profile/([\w.\-:]+)/post/([\w.\-~]+)").unwrap()
 });
 
-pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
+async fn fetch_post_raw(url: &str) -> Result<Fetched, FetchError> {
     let caps = PATTERN.captures(url).ok_or(FetchError::NotFound)?;
     let handle = caps
         .get(1)
@@ -41,7 +45,23 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         .map(|m| m.as_str())
         .ok_or(FetchError::NotFound)?;
     let post = fetch(handle, rkey).await?;
-    let mut fetched: Fetched = post.into();
+    Ok(post.into())
+}
+
+fn is_hls_media(item: &Media) -> bool {
+    matches!(item, Media::Video { url, .. } if url.contains("playlist") || url.ends_with(".m3u8"))
+}
+
+/// Inline cache-miss fetch: keep photos, drop HLS playlists without remuxing
+/// (inline results cannot serve local MP4 files or HLS playlists).
+pub async fn fetch_inline_from_url(url: &str) -> Result<Fetched, FetchError> {
+    let mut fetched = fetch_post_raw(url).await?;
+    fetched.media.retain(|item| !is_hls_media(item));
+    Ok(fetched)
+}
+
+pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
+    let mut fetched = fetch_post_raw(url).await?;
     // bsky video embeds expose only an HLS playlist URL, which Telegram
     // cannot fetch; remux it to a single MP4 (mirrors the pixiv ugoira
     // encode path — the temp file stays alive via `_keep_alive`). On any
@@ -59,9 +79,7 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     // fail the same way.
     let mut remux_failure: Option<String> = None;
     for item in fetched.media {
-        let is_hls = matches!(&item, Media::Video { url, .. }
-            if url.contains("playlist") || url.ends_with(".m3u8"));
-        if !is_hls {
+        if !is_hls_media(&item) {
             media.push(item);
             continue;
         }

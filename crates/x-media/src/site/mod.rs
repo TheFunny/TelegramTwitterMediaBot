@@ -437,6 +437,17 @@ pub trait Site: Send + Sync {
     fn media_headers(&self, _url: &str) -> Option<Vec<(&'static str, String)>> {
         None
     }
+    /// Whether an inline cache-miss query can fetch URLs Telegram can serve
+    /// directly without site headers or local transcoding.
+    fn supports_inline_fetch(&self) -> bool {
+        true
+    }
+    /// Inline-specific fetch path on cache miss (single attempt, skipping
+    /// local-only transcodes such as HLS remuxes that inline results cannot
+    /// serve).
+    fn fetch_inline_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
+        self.fetch_from_url(url)
+    }
     /// Startup validation (token check etc.); failures are surfaced by
     /// [`validate_all`]. The default is a no-op.
     fn validate(&self) -> SiteFuture<'static, (), String> {
@@ -506,14 +517,27 @@ pub async fn validate_all() -> Vec<(&'static str, String)> {
 /// are returned immediately; retrying them only wastes attempts against the
 /// source site.
 pub async fn fetch(url: &str) -> Result<Option<Fetched>, FetchError> {
-    fetch_with_attempts(url, MAX_FETCH_ATTEMPTS).await
+    fetch_with_attempts(url, MAX_FETCH_ATTEMPTS, false).await
 }
 
 /// [`fetch`] without the retry backoff (one attempt). For callers with a
 /// short deadline: an inline query's answer window is measured in seconds, so
 /// the 1s + 2s retry sleeps would outlast the query the answer belongs to.
 pub async fn fetch_once(url: &str) -> Result<Option<Fetched>, FetchError> {
-    fetch_with_attempts(url, 1).await
+    fetch_with_attempts(url, 1, false).await
+}
+
+/// Whether `url` belongs to a site whose uncached posts can yield inline-servable
+/// URLs without site headers or local transcoding.
+pub fn supports_inline_fetch(url: &str) -> bool {
+    matching_site(url).is_some_and(|site| site.supports_inline_fetch())
+}
+
+/// Cache-miss inline fetch: single attempt, skips sites with no inline-servable
+/// URLs (such as Pixiv) and uses each site's inline hook (e.g. skipping HLS
+/// remuxes).
+pub async fn fetch_inline(url: &str) -> Result<Option<Fetched>, FetchError> {
+    fetch_with_attempts(url, 1, true).await
 }
 
 /// A small admission gate for `/test` and `/debug`, which run directly in
@@ -542,13 +566,20 @@ static FETCH_SLOTS: LazyLock<tokio::sync::Semaphore> =
 static COMMAND_FETCH_SLOTS: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
 
-async fn fetch_with_attempts(url: &str, attempts: u32) -> Result<Option<Fetched>, FetchError> {
+async fn fetch_with_attempts(
+    url: &str,
+    attempts: u32,
+    inline: bool,
+) -> Result<Option<Fetched>, FetchError> {
     // Wall time of the whole fetch, retry backoff included: the ugoira encode
     // and the HLS remux live inside it, so this is where a slow fetch shows.
     let started = std::time::Instant::now();
     let Some(site) = matching_site(url) else {
         return Ok(None); // unsupported link: silently ignored
     };
+    if inline && !site.supports_inline_fetch() {
+        return Ok(None);
+    }
     // A registered-but-disabled site (pixiv without a token) is not an
     // unsupported link: report it, so the bot answers the user instead of
     // ignoring the message. One match is the whole lookup — the site patterns
@@ -567,7 +598,12 @@ async fn fetch_with_attempts(url: &str, attempts: u32) -> Result<Option<Fetched>
         // — minutes, not hours — and the deadline the audit's low finding
         // asked for.
         for attempt in 0..attempts.max(1) {
-            match site.fetch_from_url(url).await {
+            let result = if inline {
+                site.fetch_inline_from_url(url).await
+            } else {
+                site.fetch_from_url(url).await
+            };
+            match result {
                 Ok(fetched) => {
                     // Per-request detail: debug only, keyed by the post id.
                     log::debug!(
@@ -941,5 +977,18 @@ mod tests {
             cache_key("https://www.pixiv.net/artworks/1"),
             Some("pixiv:1".into())
         );
+    }
+
+    #[tokio::test]
+    async fn inline_fetch_skips_pixiv_without_network() {
+        assert!(!supports_inline_fetch("https://www.pixiv.net/artworks/1"));
+        assert!(supports_inline_fetch("https://x.com/u/status/1"));
+        assert!(supports_inline_fetch("https://bsky.app/profile/u/post/1"));
+        assert!(supports_inline_fetch("https://misskey.io/notes/abc"));
+        assert!(supports_inline_fetch("https://t.bilibili.com/123"));
+        assert!(matches!(
+            fetch_inline("https://www.pixiv.net/artworks/1").await,
+            Ok(None)
+        ));
     }
 }
