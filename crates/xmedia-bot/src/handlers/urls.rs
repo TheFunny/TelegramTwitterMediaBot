@@ -534,6 +534,18 @@ fn site_title(site: &str) -> String {
     }
 }
 
+async fn notify_admins_alert(ctx: &AppContext<'_>, alert: &str) {
+    for &admin_id in &ctx.config.admin_ids {
+        if let Err(err) = ctx
+            .sender
+            .send_message(ChatId(admin_id), alert.to_string(), None, None)
+            .await
+        {
+            log::warn!("failed to send admin alert to {admin_id}: {err}");
+        }
+    }
+}
+
 /// The chat's settings, or `None` after telling the user the send was dropped
 /// because they could not be read. Falling back to defaults silently dropped
 /// the chat's channel forward / edit-before-forward, and wrote those defaults
@@ -648,6 +660,9 @@ async fn url_media_inner(
                 .and_then(|k| k.split(':').next().map(str::to_string))
                 .unwrap_or_else(|| "unknown".into());
             crate::telemetry::record_fetch_error(&site, &err_text);
+            if let Some(alert) = crate::telemetry::note_fetch_failure(&site, e) {
+                notify_admins_alert(ctx, &alert).await;
+            }
             log::error!(
                 "fetch [key={}]: {}",
                 log_key(url),
@@ -656,6 +671,7 @@ async fn url_media_inner(
             let _ = reply(ctx.sender, chat_id, reply_to, fetch_error_message(e)).await;
         }
         Ok(Some(fetched)) => {
+            crate::telemetry::note_fetch_success(fetched.site_id);
             let Some(chat_data) = settings_or_report(ctx, chat_id, reply_to).await else {
                 return;
             };
@@ -1363,6 +1379,39 @@ mod tests {
         assert!(
             matches!(task, Task::SendAnimation { .. }),
             "single animated item must build Task::SendAnimation, got {task:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_auth_or_risk_control_alerts_are_delivered_to_admins() {
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![1001, 1002];
+        let sender = MockSender::scripted(
+            vec![Outcome::MessageOk, Outcome::MessageOk],
+            permanent_error,
+        );
+        let ctx = stores.ctx(&sender);
+
+        let mut tracker = crate::telemetry::AlertTracker::default();
+        let err = x_media::site::FetchError::Transient("bilibili risk control (-352)".into());
+        for i in 0..2 {
+            assert!(
+                tracker
+                    .note_failure("bilibili", &err, 1_000 + i, false, false)
+                    .is_none()
+            );
+        }
+        let alert = tracker
+            .note_failure("bilibili", &err, 1_003, false, false)
+            .expect("3rd failure produces admin alert");
+        notify_admins_alert(&ctx, &alert).await;
+
+        assert_eq!(sender.messages().len(), 2);
+        assert!(
+            sender
+                .messages()
+                .iter()
+                .all(|text| text.contains("Bilibili risk control"))
         );
     }
 }
