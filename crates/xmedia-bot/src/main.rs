@@ -156,6 +156,22 @@ async fn main() {
     );
     log::debug!("config: admin ids {:?}", CONFIG.admin_ids);
 
+    // Site login validation before startup repair so invalid credentials
+    // disable failing sites before any queued task is re-fetched.
+    let failures = site::validate_all().await;
+    if failures.is_empty() {
+        log::info!("site logins validated");
+    } else {
+        for (site_id, message) in &failures {
+            log::error!("{site_id} login failed: {message}");
+            for &admin in &CONFIG.admin_ids {
+                let _ = bot
+                    .send_message(ChatId(admin), format!("{site_id} login failed: {message}"))
+                    .await;
+            }
+        }
+    }
+
     // Startup repair, before any worker runs: a queued retry whose media was a
     // local file (ugoira MP4, bsky remux, a downloaded temp file) can never
     // succeed after a restart — the registry that kept those files alive is in
@@ -186,22 +202,6 @@ async fn main() {
     // URL job workers: bounded channel + fixed pool for per-URL work.
     handlers::start_url_workers().await;
     log::info!("url workers started");
-
-    // Site login validation (user request): a failed login notifies the
-    // admin and the site disables itself for this process (pixiv).
-    let failures = site::validate_all().await;
-    if failures.is_empty() {
-        log::info!("site logins validated");
-    } else {
-        for (site_id, message) in &failures {
-            log::error!("{site_id} login failed: {message}");
-            if let Some(admin) = CONFIG.admin_ids.first() {
-                let _ = bot
-                    .send_message(ChatId(*admin), format!("{site_id} login failed: {message}"))
-                    .await;
-            }
-        }
-    }
 
     // Background sweep: expires the edit prompts and prunes what has aged out.
     log::info!(
@@ -283,8 +283,8 @@ async fn main() {
         let _ = stop_tx.send(true);
         TASK_QUEUE.stop().await;
         handlers::stop_url_workers().await;
-        if let Some(admin) = CONFIG.admin_ids.first() {
-            let _ = bot.send_message(ChatId(*admin), "Shutting down...").await;
+        for &admin in &CONFIG.admin_ids {
+            let _ = bot.send_message(ChatId(admin), "Shutting down...").await;
         }
     };
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown)
@@ -332,6 +332,10 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
         let idle_inline = handlers::prune_idle_states();
         if idle_inline > 0 {
             log::debug!("inline queries: dropped {idle_inline} idle entry(ies)");
+        }
+        let pruned_done = ctx.task_queue.prune_done().await;
+        if pruned_done > 0 {
+            log::debug!("queue: pruned {pruned_done} completed tombstone(s)");
         }
         // Only speaks up when the queue is not empty: a healthy bot has nothing
         // to report, and a periodic "0 pending" line is noise that hides the

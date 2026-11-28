@@ -172,6 +172,14 @@ impl ChatStore {
         Ok((r, saved))
     }
 
+    /// Drops `chat_id` from the in-memory cache under its per-chat lock so a
+    /// failed persistence path does not leave unpersisted mutations resident.
+    pub async fn evict_cached(&self, chat_id: i64) {
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        self.cache.lock().remove(&chat_id);
+    }
+
     /// Removes edit-before-forward records whose `created_at + ttl` is in the
     /// past. Returns the removed `(chat_id, prompt_message_id)` pairs so the
     /// caller can clear the prompt's buttons.
@@ -243,7 +251,6 @@ impl ChatStore {
         candidates.sort_unstable();
         candidates.dedup();
         let mut removed = Vec::new();
-        let mut evicted_chats = Vec::new();
         for chat_id in candidates {
             let lock = self.lock_for(chat_id);
             let _guard = lock.lock().await;
@@ -259,17 +266,11 @@ impl ChatStore {
             if data.edit_message.len() != before {
                 self.set(chat_id, &data).await;
             }
-            // Chats with no live edit records: evicted from the cache (and
-            // their per-chat lock) so the cache stays bounded to active
-            // prompts. The DB keeps the row; the next get() reloads it.
+            // Chats with no live edit records: evicted from the cache while
+            // still holding the per-chat lock so a concurrent update cannot be
+            // dropped between releasing the lock and removing from the cache.
             if data.edit_message.is_empty() {
-                evicted_chats.push(chat_id);
-            }
-        }
-        if !evicted_chats.is_empty() {
-            let mut cache = self.cache.lock();
-            for chat_id in &evicted_chats {
-                cache.remove(chat_id);
+                self.cache.lock().remove(&chat_id);
             }
         }
         // Per-chat locks go only while uncontended (the same rule as
@@ -569,5 +570,28 @@ mod tests {
             !store.locks.lock().contains_key(&1),
             "the next sweep drops it once uncontended"
         );
+    }
+
+    #[tokio::test]
+    async fn evict_cached_drops_unpersisted_in_memory_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open_store(dir.path().join("e.db").to_str().unwrap()).unwrap();
+        let store = ChatStore::new(pool);
+
+        let persisted = ChatData {
+            forward_channel_id: Some(42),
+            ..Default::default()
+        };
+        assert!(store.set(1, &persisted).await);
+
+        let unpersisted = ChatData {
+            forward_channel_id: Some(99),
+            ..Default::default()
+        };
+        store.cache.lock().insert(1, unpersisted);
+        assert_eq!(store.get(1).await.forward_channel_id, Some(99));
+
+        store.evict_cached(1).await;
+        assert_eq!(store.get(1).await.forward_channel_id, Some(42));
     }
 }

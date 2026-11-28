@@ -345,6 +345,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 };
                 if !saved {
                     log::error!("edit prompt {prompt_id} could not be persisted; removing it");
+                    ctx.chat_store.evict_cached(chat_id).await;
                     let _ = ctx
                         .sender
                         .delete_message(ChatId(chat_id), MessageId(prompt_id as i32))

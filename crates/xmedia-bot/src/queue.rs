@@ -377,6 +377,15 @@ impl PersistentTaskQueue {
             .await
     }
 
+    /// Removes `'done'` tombstone rows left by fallback completion updates.
+    pub async fn prune_done(&self) -> usize {
+        self.pool
+            .with_conn_or(log::Level::Warn, "queue done prune failed", 0, |conn| {
+                conn.execute("DELETE FROM tasks WHERE status='done'", [])
+            })
+            .await
+    }
+
     pub async fn pending_backlog(&self) -> Option<(i64, f64)> {
         self.pool
             .with_conn_or(
@@ -414,7 +423,7 @@ async fn mark_done(
     let lease_token = lease_token.to_string();
     pool.with_conn(move |conn| {
         let affected = conn.execute(
-            "UPDATE tasks SET status='done', locked_until=0 WHERE id = ?1 AND lease_token = ?2",
+            "UPDATE tasks SET status='done', locked_until=0 WHERE id = ?1 AND lease_token = ?2 AND status='in_progress'",
             params![id, lease_token],
         )?;
         Ok(affected == 1)
@@ -1401,5 +1410,36 @@ mod tests {
             "the periodic sweep must recover the row and wake a worker"
         );
         queue.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mark_done_requires_in_progress_and_prune_done_clears_tombstones() {
+        let (queue, _dir) = new_queue().await;
+        {
+            let conn = rusqlite::Connection::open(queue.pool.path()).unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, lease_token, created_at) \
+                 VALUES ('task_pending', '{\"s\":1}', 0, 0, 'pending', 0, 'tok1', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, lease_token, created_at) \
+                 VALUES ('task_done', '{\"s\":2}', 0, 0, 'done', 0, 'tok2', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(
+            !mark_done(&queue.pool, "task_pending", "tok1")
+                .await
+                .unwrap(),
+            "mark_done must only transition in_progress rows"
+        );
+        assert_eq!(queue.prune_done().await, 1);
+        let rows = queue.runnable_rows().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "task_pending");
     }
 }
