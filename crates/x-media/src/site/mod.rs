@@ -528,7 +528,7 @@ pub(crate) fn classify_status(
 }
 
 /// Whether a usable `ffmpeg` binary is on PATH (probed once). Shared by the
-/// pixiv ugoira encoder and the bsky HLS remuxer.
+/// pixiv ugoira encoder, the bsky HLS remuxer, and the misskey WebM transcoder.
 static FFMPEG_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
     std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -540,6 +540,40 @@ static FFMPEG_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
 });
 
 static FFMPEG_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Telegram's 50 MiB multipart upload limit for videos (`RequestEntityTooLarge`
+/// above 50 MB). Local encodes/remuxes target staying within this cap.
+pub(crate) const MAX_TELEGRAM_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Runs `ffmpeg` with stdout/stderr discarded and enforces a hard `timeout`.
+pub(crate) fn run_ffmpeg(args: &[&str], timeout: Duration) -> Result<(), String> {
+    let mut child = std::process::Command::new("ffmpeg")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("ffmpeg wait failed: {e}"))?
+        {
+            Some(status) => {
+                if !status.success() {
+                    return Err(format!("ffmpeg exited with {status}"));
+                }
+                return Ok(());
+            }
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ffmpeg exceeded {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
 
 /// Whether the encode step must be skipped: no ffmpeg on PATH, logged once
 /// per process. The one gate both encoders check — the probe and the

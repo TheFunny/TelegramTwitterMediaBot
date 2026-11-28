@@ -126,9 +126,84 @@ pub fn cache_key(url: &str) -> Option<String> {
 }
 
 /// Segments fetched (and written) at once while remuxing an HLS video. Small
-/// on purpose: a segment can be up to 20 MiB and the whole playlist is capped
-/// at 256 MiB, so this is also what bounds the remux's peak memory.
+/// on purpose: a segment can be up to 20 MiB and segments stop downloading as
+/// soon as the variant crosses [`MAX_HLS_TS_BYTES`], bounding peak memory.
 const SEGMENT_CONCURRENCY: usize = 4;
+/// Raw MPEG-TS budget per HLS variant before remuxing to MP4 (headroom for TS
+/// packetization overhead over Telegram's 50 MiB upload cap; the final MP4 is
+/// checked strictly against [`crate::site::MAX_TELEGRAM_VIDEO_BYTES`]).
+const MAX_HLS_TS_BYTES: u64 = 55 * 1024 * 1024;
+
+/// Parses `#EXT-X-STREAM-INF` variants from a master playlist, returning
+/// `(bandwidth_bps, resolved_url)` pairs sorted highest-bitrate first.
+fn parse_master_variants(master: &str, base_url: &str) -> Result<Vec<(u64, String)>, String> {
+    let base = url::Url::parse(base_url).map_err(|e| format!("bsky video variant URL: {e}"))?;
+    let mut variants = Vec::new();
+    let mut lines = master.lines();
+    while let Some(line) = lines.next() {
+        if !line.starts_with("#EXT-X-STREAM-INF") {
+            continue;
+        }
+        let bandwidth = line
+            .split_once("BANDWIDTH=")
+            .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        if let Some(uri) = lines
+            .next()
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && !u.starts_with('#'))
+        {
+            let resolved = base
+                .join(uri)
+                .map_err(|e| format!("bsky video variant URL: {e}"))?
+                .to_string();
+            variants.push((bandwidth, resolved));
+        }
+    }
+    if variants.is_empty() {
+        return Err("bsky video master playlist has no variants".to_string());
+    }
+    variants.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(variants)
+}
+
+/// Total duration (seconds) declared by `#EXTINF` lines in a media playlist.
+fn parse_playlist_duration_secs(variant: &str) -> f64 {
+    variant
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#EXTINF:"))
+        .filter_map(|rest| rest.split(',').next())
+        .filter_map(|secs| secs.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .sum()
+}
+
+fn estimated_variant_bytes(bandwidth_bps: u64, duration_secs: f64) -> Option<u64> {
+    if bandwidth_bps == 0 || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return None;
+    }
+    Some(((bandwidth_bps as f64 / 8.0) * duration_secs) as u64)
+}
+
+/// Index into `variants` (sorted descending by bandwidth) of the highest
+/// bitrate likely to stay within `max_bytes`, falling back to the lowest
+/// bitrate variant if all exceed the estimate.
+fn select_starting_variant_index(
+    variants: &[(u64, String)],
+    duration_secs: f64,
+    max_bytes: u64,
+) -> usize {
+    variants
+        .iter()
+        .position(
+            |(bw, _)| match estimated_variant_bytes(*bw, duration_secs) {
+                Some(est) => est <= max_bytes,
+                None => true,
+            },
+        )
+        .unwrap_or_else(|| variants.len().saturating_sub(1))
+}
 
 /// The ffmpeg concat list for the downloaded segments, **in segment order**.
 /// The downloads complete in completion order (`JoinSet`), and ffmpeg would
@@ -169,8 +244,9 @@ async fn fetch_hls(url: &str, cap: u64) -> Result<bytes::Bytes, String> {
 }
 
 /// Downloads an HLS playlist (master or media) and remuxes its segments to a
-/// single MP4 via ffmpeg. Returns the MP4 path plus the temp dir that must
-/// stay alive until the file is uploaded. `Ok(None)` when ffmpeg is missing.
+/// single MP4 via ffmpeg within Telegram's 50 MiB limit. Returns the MP4 path
+/// plus the temp dir that must stay alive until the file is uploaded.
+/// `Ok(None)` when ffmpeg is missing.
 ///
 /// Verified live (2026-08): bsky master playlists carry `#EXT-X-STREAM-INF`
 /// variant lines (e.g. `720p/video.m3u8?session_id=…`), and the media
@@ -187,149 +263,150 @@ async fn resolve_bsky_video(
         .map_err(|e| format!("bsky video master playlist: {e}"))?;
     let master = String::from_utf8_lossy(&master);
 
-    // Master playlist: pick the variant with the highest declared bandwidth.
-    let playlist_url = if master.contains("#EXT-X-STREAM-INF") {
-        let mut best: Option<(u64, String)> = None;
-        let mut lines = master.lines();
-        while let Some(line) = lines.next() {
-            if !line.starts_with("#EXT-X-STREAM-INF") {
-                continue;
-            }
-            let bandwidth = line
-                .split_once("BANDWIDTH=")
-                .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-                .and_then(|n| n.parse::<u64>().ok())
-                .unwrap_or(0);
-            if let Some(uri) = lines.next().filter(|u| !u.starts_with('#'))
-                && bandwidth >= best.as_ref().map(|(b, _)| *b).unwrap_or(0)
-            {
-                best = Some((bandwidth, uri.to_string()));
-            }
-        }
-        let Some((_, uri)) = best else {
-            return Err("bsky video master playlist has no variants".to_string());
+    let (candidates, mut cached_first) = if master.contains("#EXT-X-STREAM-INF") {
+        let variants = parse_master_variants(&master, playlist_url)?;
+        let first_url = variants[0].1.clone();
+        let first_bytes = fetch_hls(&first_url, 1_048_576)
+            .await
+            .map_err(|e| format!("bsky video media playlist: {e}"))?;
+        let first_text = String::from_utf8_lossy(&first_bytes).into_owned();
+        let duration_secs = parse_playlist_duration_secs(&first_text);
+        let start_idx = select_starting_variant_index(&variants, duration_secs, MAX_HLS_TS_BYTES);
+        let cached = if start_idx == 0 {
+            Some(first_text)
+        } else {
+            log::debug!(
+                "bsky skipping {} higher-bitrate variant(s) (duration={duration_secs:.1}s)",
+                start_idx
+            );
+            None
         };
-        url::Url::parse(playlist_url)
-            .and_then(|base| base.join(&uri))
-            .map_err(|e| format!("bsky video variant URL: {e}"))?
-            .to_string()
+        (variants[start_idx..].to_vec(), cached)
     } else {
-        playlist_url.to_string()
+        (
+            vec![(0, playlist_url.to_string())],
+            Some(master.into_owned()),
+        )
     };
 
-    let variant = fetch_hls(&playlist_url, 1_048_576)
-        .await
-        .map_err(|e| format!("bsky video media playlist: {e}"))?;
-    let variant = String::from_utf8_lossy(&variant);
-    // Segment URIs: non-#, non-empty lines, resolved relative to the playlist.
-    let base = url::Url::parse(&playlist_url).map_err(|e| format!("bsky playlist URL: {e}"))?;
-    let segments: Vec<String> = variant
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| base.join(l).map(|u| u.to_string()))
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("bsky segment URL: {e}"))?;
-    if segments.is_empty() {
-        return Err("bsky video playlist has no segments".to_string());
-    }
-    if segments.len() > 500 {
-        return Err("bsky video has too many segments".to_string());
-    }
-
-    let frames_dir = tempfile::Builder::new()
-        .prefix(crate::TEMP_FILE_PREFIX)
-        .tempdir()
-        .map_err(|e| e.to_string())?;
-    let out_dir = tempfile::Builder::new()
-        .prefix(crate::TEMP_FILE_PREFIX)
-        .tempdir()
-        .map_err(|e| e.to_string())?;
-    // Segments are fetched concurrently under a small bound, and written with
-    // `tokio::fs` (a multi-megabyte `std::fs::write` blocks the executor
-    // thread). Serially, a several-hundred-segment video made the user wait
-    // for every round trip in turn — the dominant cost of a remux.
-    let mut total: u64 = 0;
-    let mut written: Vec<(usize, std::path::PathBuf)> = Vec::with_capacity(segments.len());
-    let mut next = 0;
-    let mut set = tokio::task::JoinSet::new();
-    loop {
-        while set.len() < SEGMENT_CONCURRENCY && next < segments.len() {
-            let i = next;
-            next += 1;
-            let seg = segments[i].clone();
-            let path = frames_dir.path().join(format!("seg_{i:04}.ts"));
-            set.spawn(async move {
-                let bytes = fetch_hls(&seg, 20 * 1024 * 1024)
+    for (bandwidth, variant_url) in candidates {
+        let variant = match cached_first.take() {
+            Some(text) => text,
+            None => {
+                let bytes = fetch_hls(&variant_url, 1_048_576)
                     .await
-                    .map_err(|e| format!("bsky segment {i}: {e}"))?;
-                tokio::fs::write(&path, &bytes)
-                    .await
-                    .map_err(|e| format!("bsky segment {i}: {e}"))?;
-                Ok::<_, String>((i, bytes.len() as u64, path))
-            });
-        }
-        let Some(joined) = set.join_next().await else {
-            break;
-        };
-        let (i, len, path) = joined.map_err(|e| format!("bsky segment task panicked: {e}"))??;
-        total += len;
-        if total > 256 * 1024 * 1024 {
-            return Err("bsky video exceeds total size cap".to_string());
-        }
-        written.push((i, path));
-    }
-    let list = concat_list(&mut written);
-    let list_path = frames_dir.path().join("list.txt");
-    tokio::fs::write(&list_path, &list)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let output = out_dir.path().join("video.mp4");
-    let list_str = list_path.to_string_lossy().into_owned();
-    let output_str = output.to_string_lossy().into_owned();
-    let status = tokio::task::spawn_blocking(move || {
-        let mut child = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                &list_str,
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                &output_str,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        loop {
-            match child
-                .try_wait()
-                .map_err(|e| format!("ffmpeg wait failed: {e}"))?
-            {
-                Some(status) => break Ok(status),
-                None if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("ffmpeg exceeded 300s".to_string());
-                }
-                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    .map_err(|e| format!("bsky video media playlist: {e}"))?;
+                String::from_utf8_lossy(&bytes).into_owned()
             }
+        };
+        // Segment URIs: non-#, non-empty lines, resolved relative to the playlist.
+        let base = url::Url::parse(&variant_url).map_err(|e| format!("bsky playlist URL: {e}"))?;
+        let segments: Vec<String> = variant
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| base.join(l).map(|u| u.to_string()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("bsky segment URL: {e}"))?;
+        if segments.is_empty() {
+            return Err("bsky video playlist has no segments".to_string());
         }
-    })
-    .await
-    .map_err(|e| format!("bsky remux worker panicked: {e}"))??;
-    if !status.success() {
-        return Err(format!("ffmpeg exited with {status}"));
+        if segments.len() > 500 {
+            return Err("bsky video has too many segments".to_string());
+        }
+
+        let frames_dir = tempfile::Builder::new()
+            .prefix(crate::TEMP_FILE_PREFIX)
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let out_dir = tempfile::Builder::new()
+            .prefix(crate::TEMP_FILE_PREFIX)
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        // Segments are fetched concurrently under a small bound, and written with
+        // `tokio::fs` (a multi-megabyte `std::fs::write` blocks the executor
+        // thread). Serially, a several-hundred-segment video made the user wait
+        // for every round trip in turn — the dominant cost of a remux.
+        let mut total: u64 = 0;
+        let mut written: Vec<(usize, std::path::PathBuf)> = Vec::with_capacity(segments.len());
+        let mut next = 0;
+        let mut set = tokio::task::JoinSet::new();
+        let mut exceeded_budget = false;
+        loop {
+            while set.len() < SEGMENT_CONCURRENCY && next < segments.len() {
+                let i = next;
+                next += 1;
+                let seg = segments[i].clone();
+                let path = frames_dir.path().join(format!("seg_{i:04}.ts"));
+                set.spawn(async move {
+                    let bytes = fetch_hls(&seg, 20 * 1024 * 1024)
+                        .await
+                        .map_err(|e| format!("bsky segment {i}: {e}"))?;
+                    tokio::fs::write(&path, &bytes)
+                        .await
+                        .map_err(|e| format!("bsky segment {i}: {e}"))?;
+                    Ok::<_, String>((i, bytes.len() as u64, path))
+                });
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (i, len, path) =
+                joined.map_err(|e| format!("bsky segment task panicked: {e}"))??;
+            total += len;
+            if total > MAX_HLS_TS_BYTES {
+                exceeded_budget = true;
+                break;
+            }
+            written.push((i, path));
+        }
+        drop(set);
+        if exceeded_budget {
+            log::debug!("bsky variant (bandwidth={bandwidth}) exceeded TS size cap; trying lower");
+            continue;
+        }
+        let list = concat_list(&mut written);
+        let list_path = frames_dir.path().join("list.txt");
+        tokio::fs::write(&list_path, &list)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let output = out_dir.path().join("video.mp4");
+        let list_str = list_path.to_string_lossy().into_owned();
+        let output_str = output.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::site::run_ffmpeg(
+                &[
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    &list_str,
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    &output_str,
+                ],
+                std::time::Duration::from_secs(300),
+            )
+        })
+        .await
+        .map_err(|e| format!("bsky remux worker panicked: {e}"))??;
+        let out_size = tokio::fs::metadata(&output)
+            .await
+            .map_err(|e| format!("bsky mp4 metadata: {e}"))?
+            .len();
+        if out_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+            return Ok(Some((output, out_dir)));
+        }
+        log::debug!(
+            "bsky variant (bandwidth={bandwidth}) remuxed to {out_size} bytes (> 50 MiB); trying lower"
+        );
     }
-    Ok(Some((output, out_dir)))
+    Err("bsky video exceeds Telegram 50 MiB upload limit".to_string())
 }
 
 /// Fetches a post thread by handle or DID (`at://` URIs work for both).
@@ -737,6 +814,60 @@ mod tests {
             fetched.caption.contains(">alice.bsky.social</a>"),
             "missing/blank displayName should fall back to handle: {}",
             fetched.caption
+        );
+    }
+
+    #[test]
+    fn selects_highest_hls_variant_estimated_under_budget() {
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360
+360p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080
+1080p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720
+720p/video.m3u8
+";
+        let variants =
+            parse_master_variants(master, "https://video.bsky.app/master/playlist.m3u8").unwrap();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0].0, 8_000_000);
+        assert_eq!(
+            variants[0].1,
+            "https://video.bsky.app/master/1080p/video.m3u8"
+        );
+        assert_eq!(variants[1].0, 3_500_000);
+        assert_eq!(variants[2].0, 1_000_000);
+
+        let media = "\
+#EXTM3U
+#EXTINF:10.5,
+seg0.ts
+#EXTINF:59.5,
+seg1.ts
+#EXT-X-ENDLIST
+";
+        let duration = parse_playlist_duration_secs(media);
+        assert!((duration - 70.0).abs() < 1e-6);
+
+        // At 70s under 55 MiB:
+        // - 8 Mbps ~= 70 MB (> 55 MiB) -> skip
+        // - 3.5 Mbps ~= 30.6 MB (<= 55 MiB) -> pick index 1 (720p)
+        assert_eq!(
+            select_starting_variant_index(&variants, duration, MAX_HLS_TS_BYTES),
+            1
+        );
+
+        // Short 10s clip: 8 Mbps ~= 10 MB -> pick index 0 (1080p)
+        assert_eq!(
+            select_starting_variant_index(&variants, 10.0, MAX_HLS_TS_BYTES),
+            0
+        );
+
+        // Very long 600s clip: all exceed 55 MiB -> fall back to lowest variant (index 2)
+        assert_eq!(
+            select_starting_variant_index(&variants, 600.0, MAX_HLS_TS_BYTES),
+            2
         );
     }
 }
