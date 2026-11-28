@@ -204,6 +204,21 @@ impl Task {
                 cache_data,
             }
         } else {
+            // Telegram's sendMediaGroup only accepts photo/video/audio/document,
+            // never animation; convert any animation inside a multi-item batch
+            // to Video before ordering and chunking.
+            let items = items
+                .into_iter()
+                .map(|item| match item {
+                    MediaItemPayload::Animation { media, has_spoiler } => MediaItemPayload::Video {
+                        media,
+                        has_spoiler,
+                        thumbnail: None,
+                        fallback_url: None,
+                    },
+                    other => other,
+                })
+                .collect();
             Task::SendMediaSequence {
                 chat_id,
                 reply_to_message_id,
@@ -1940,5 +1955,47 @@ mod tests {
             replayable_cache_url("https://cdn.example/video.mp4"),
             "https://cdn.example/video.mp4"
         );
+    }
+
+    #[test]
+    fn media_group_converts_animation_items_to_video() {
+        let delivery = Delivery {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            edit_before_forward: false,
+            forward_channel_id: None,
+            notify_chat_id: Some(1),
+            notify_message_id: Some(2),
+        };
+        let task = Task::from_items(
+            delivery,
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            vec![
+                photo_item("https://p/1.jpg", false, false),
+                MediaItemPayload::Animation {
+                    media: MediaRef::Source("https://v/1.mp4".into()),
+                    has_spoiler: true,
+                },
+            ],
+            None,
+        );
+        let Task::SendMediaSequence { media_batches, .. } = task else {
+            panic!("multi-item task must build SendMediaSequence");
+        };
+        let built = build_media_group(&media_batches[0], Some("cap")).unwrap();
+        assert!(
+            built
+                .iter()
+                .all(|m| !matches!(m, teloxide::types::InputMedia::Animation(_))),
+            "sendMediaGroup must never contain InputMedia::Animation"
+        );
+        assert!(matches!(
+            &media_batches[0][1],
+            MediaItemPayload::Video {
+                has_spoiler: true,
+                ..
+            }
+        ));
     }
 }

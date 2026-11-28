@@ -197,8 +197,6 @@ pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaIt
         .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
         .map(str::to_string);
     Some(match media {
-        // A gif inside a group becomes a video item; a lone gif takes the
-        // animation path (see url_media).
         Media::Illustration { .. } => MediaItemPayload::Photo {
             media: media_ref,
             has_spoiler: sensitive,
@@ -210,11 +208,12 @@ pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaIt
             thumbnail: thumbnail_for(media),
             fallback_url,
         },
-        Media::Animated { .. } => MediaItemPayload::Video {
+        // Single animations route to SendAnimation in Task::from_items; when
+        // grouped with other items, Task::from_items converts them to Video so
+        // sendMediaGroup never receives an unsupported animation entry.
+        Media::Animated { .. } => MediaItemPayload::Animation {
             media: media_ref,
             has_spoiler: sensitive,
-            thumbnail: thumbnail_for(media),
-            fallback_url,
         },
     })
 }
@@ -1332,5 +1331,39 @@ mod tests {
             .filter(|call| **call == "send_chat_action")
             .count();
         assert_eq!(actions, 3, "expected the initial action plus two refreshes");
+    }
+
+    #[test]
+    fn single_animated_media_routes_to_send_animation() {
+        let media = Media::Animated {
+            url: "https://video.twimg.com/g.mp4".into(),
+            thumbnail_url: "https://pbs.twimg.com/g.jpg".into(),
+        };
+        let payload = media_to_payload(&media, true).expect("animated media payload");
+        assert!(
+            matches!(
+                &payload,
+                MediaItemPayload::Animation {
+                    media: MediaRef::Source(url),
+                    has_spoiler: true,
+                } if url == "https://video.twimg.com/g.mp4"
+            ),
+            "expected Animation payload, got {payload:?}"
+        );
+
+        let task = build_send_task(
+            &ChatData::default(),
+            1,
+            2,
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            vec![payload],
+            None,
+            PostSend::FromChat,
+        );
+        assert!(
+            matches!(task, Task::SendAnimation { .. }),
+            "single animated item must build Task::SendAnimation, got {task:?}"
+        );
     }
 }
