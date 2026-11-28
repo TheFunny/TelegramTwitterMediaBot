@@ -39,6 +39,16 @@ pub trait MediaSender: Send + Sync {
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>>;
 
+    /// Sends a single file as a document (used for photos whose >20:1 aspect
+    /// ratio Telegram rejects on `sendPhoto`).
+    fn send_document<'a>(
+        &'a self,
+        chat_id: ChatId,
+        reply_to: MessageId,
+        caption: Option<&'a str>,
+        file: InputFile,
+    ) -> BoxFuture<'a, Result<Message, RequestError>>;
+
     /// Copies messages between chats (forward to channel).
     fn copy_messages(
         &self,
@@ -163,6 +173,25 @@ impl MediaSender for Bot {
                 .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
             if spoiler {
                 request = request.has_spoiler(true);
+            }
+            request.await
+        })
+    }
+
+    fn send_document<'a>(
+        &'a self,
+        chat_id: ChatId,
+        reply_to: MessageId,
+        caption: Option<&'a str>,
+        file: InputFile,
+    ) -> BoxFuture<'a, Result<Message, RequestError>> {
+        Box::pin(async move {
+            crate::rate_limit::limiter_for(chat_id.0).acquire(1.0).await;
+            crate::rate_limit::acquire_global(1.0).await;
+            let mut request = <Bot as Requester>::send_document(self, chat_id, file)
+                .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+            if let Some(caption) = caption.filter(|c| !c.is_empty()) {
+                request = request.caption(caption).parse_mode(ParseMode::Html);
             }
             request.await
         })

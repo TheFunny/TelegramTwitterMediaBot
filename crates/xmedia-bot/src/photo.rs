@@ -1,9 +1,11 @@
 //! Pure-Rust photo processing: brings a downloaded photo within Telegram's
-//! limits (width + height ≤ 10000 px, bytes ≤ 10 MiB) without ffmpeg.
+//! limits (width + height ≤ 10000 px, aspect ratio ≤ 20:1, bytes ≤ 10 MiB)
+//! without ffmpeg.
 //!
 //! Stack: `png` (image-png) for PNG decode/encode, `zune-jpeg` for JPEG
-//! decode, `fast_image_resize` (Lanczos3) for downsampling, `jpeg-encoder`
-//! for JPEG output.
+//! decode, `image-webp` for static WebP decode, `fast_image_resize` (Lanczos3)
+//! for downsampling, `jpeg-encoder` for JPEG output, plus a pure-Rust TIFF IFD0
+//! EXIF orientation reader/rotator for JPEG inputs.
 //!
 //! Bit-depth rule: a PNG above 24 bits (32-bit RGBA or 16-bit per channel)
 //! is reduced to 24-bit RGB; 24-bit and lower depths are left untouched —
@@ -23,6 +25,10 @@ use tempfile::NamedTempFile;
 pub const PHOTO_MAX_DIMENSION_SUM: u32 = 10000;
 /// Resize target with a safety margin so rounding cannot cross the cap.
 pub const PHOTO_TARGET_DIMENSION_SUM: u32 = 9900;
+/// Telegram also rejects `sendPhoto` when `max(w, h) / min(w, h) > 20`
+/// (PHOTO_INVALID_DIMENSIONS) even when the dimension sum is under 10000.
+/// Those ultra-long images are sent as original documents instead.
+pub const PHOTO_MAX_ASPECT_RATIO: u32 = 20;
 /// Photo upload cap (bytes): Telegram rejects a larger `sendPhoto`, so the bot
 /// falls back to a smaller media URL instead. Videos and animations have their
 /// own, larger cap — `send::upload::MAX_MEDIA_UPLOAD_BYTES` — and never become
@@ -108,9 +114,12 @@ async fn reserve(
 /// live, so the memory reservation and the branch that acts on it cannot
 /// drift.
 enum PhotoPlan {
-    /// Already within Telegram's limits (dimension sum and upload cap): the
-    /// downloaded file is uploaded untouched, no decode buffer.
+    /// Already within Telegram's limits (dimension sum, aspect ratio, and
+    /// upload cap): the downloaded file is uploaded untouched, no decode buffer.
     AsIs,
+    /// Aspect ratio exceeds [`PHOTO_MAX_ASPECT_RATIO`] (20:1): Telegram
+    /// refuses `sendPhoto` regardless of scaling, so upload as a document.
+    SendAsDocument,
     /// Needs processing: the decode buffer it will allocate, in bytes.
     Decode(u64),
     /// Processing would need a decode buffer over [`MAX_DECODE_BYTES`]: the
@@ -118,11 +127,33 @@ enum PhotoPlan {
     TooLarge,
 }
 
+fn is_extreme_aspect_ratio(w: u32, h: u32) -> bool {
+    w == 0 || h == 0 || (w.max(h) as u64) > (w.min(h) as u64) * (PHOTO_MAX_ASPECT_RATIO as u64)
+}
+
 /// [`PhotoPlan`] for a photo whose header said `w`×`h` in `channels` output
 /// channels, `len` bytes long.
 fn plan_photo(w: u32, h: u32, len: usize, channels: usize) -> PhotoPlan {
+    if is_extreme_aspect_ratio(w, h) {
+        return PhotoPlan::SendAsDocument;
+    }
     if (w as u64) + (h as u64) <= PHOTO_MAX_DIMENSION_SUM as u64 && len as u64 <= MAX_UPLOAD_BYTES {
         return PhotoPlan::AsIs;
+    }
+    let bytes = decode_bytes(w, h, channels);
+    if bytes > MAX_DECODE_BYTES {
+        PhotoPlan::TooLarge
+    } else {
+        PhotoPlan::Decode(bytes)
+    }
+}
+
+/// Static WebP images can never be sent as-is via `sendPhoto` (Telegram rejects
+/// `.webp`), so normal dimensions still need a decode + JPEG transcode unless
+/// their aspect ratio triggers document fallback.
+fn plan_webp(w: u32, h: u32, channels: usize) -> PhotoPlan {
+    if is_extreme_aspect_ratio(w, h) {
+        return PhotoPlan::SendAsDocument;
     }
     let bytes = decode_bytes(w, h, channels);
     if bytes > MAX_DECODE_BYTES {
@@ -141,13 +172,30 @@ pub(crate) fn prepare_budget_bytes(bytes: &[u8]) -> u64 {
         plan_photo(w, h, bytes.len(), output_channels(color))
     } else if let Some((w, h)) = jpeg_dims(bytes) {
         plan_photo(w, h, bytes.len(), 3)
+    } else if let Some((w, h, channels, animated)) = parse_webp_info(bytes) {
+        if animated {
+            PhotoPlan::AsIs
+        } else {
+            plan_webp(w, h, channels)
+        }
     } else {
         PhotoPlan::AsIs
     };
     match plan {
         PhotoPlan::Decode(decode) => processing_peak_bytes(bytes.len() as u64, decode),
-        PhotoPlan::AsIs | PhotoPlan::TooLarge => bytes.len() as u64,
+        PhotoPlan::AsIs | PhotoPlan::SendAsDocument | PhotoPlan::TooLarge => bytes.len() as u64,
     }
+}
+
+/// WebP header info without decoding pixels: `(width, height, channels, is_animated)`.
+fn parse_webp_info(bytes: &[u8]) -> Option<(u32, u32, usize, bool)> {
+    if !(bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") {
+        return None;
+    }
+    let decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    Some((w, h, channels, decoder.is_animated()))
 }
 
 /// JPEG dimensions from the headers, without decoding any pixels.
@@ -157,14 +205,152 @@ fn jpeg_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     let info = decoder.info()?;
     Some((info.width as u32, info.height as u32))
 }
-/// JPEG output quality (1-100).
+
+/// Reads the TIFF EXIF orientation tag (`0x0112`, values 1..=8) from a JPEG's
+/// APP1 segment without allocating or pulling in a full EXIF crate. Returns `1`
+/// (normal) if missing or malformed.
+fn parse_jpeg_exif_orientation(bytes: &[u8]) -> u16 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return 1;
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        let Some(&marker) = bytes.get(pos) else {
+            break;
+        };
+        pos += 1;
+        // SOS (0xDA) / EOI (0xD9) end the header metadata area.
+        if matches!(marker, 0xDA | 0xD9) {
+            break;
+        }
+        // Standalone markers without length field (padding/RST/SOI).
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        let Some(len_bytes) = bytes.get(pos..pos + 2) else {
+            break;
+        };
+        let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE1
+            && let Some(tiff) = payload.strip_prefix(b"Exif\0\0")
+            && let Some(orientation) = parse_tiff_orientation(tiff)
+        {
+            return orientation;
+        }
+        pos += seg_len;
+    }
+    1
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if little_endian {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if little_endian {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd_offset = usize::try_from(read_u32(4)?).ok()?;
+    let count = usize::from(read_u16(ifd_offset)?);
+    let entries_start = ifd_offset.checked_add(2)?;
+    for i in 0..count {
+        let entry = entries_start.checked_add(i.checked_mul(12)?)?;
+        let tag = read_u16(entry)?;
+        if tag != 0x0112 {
+            continue;
+        }
+        let field_type = read_u16(entry + 2)?;
+        let field_count = read_u32(entry + 4)?;
+        if field_type == 3 && field_count == 1 {
+            let value = read_u16(entry + 8)?;
+            if (1..=8).contains(&value) {
+                return Some(value);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Applies the EXIF orientation (`2..=8`) to a tightly packed 3-byte RGB buffer
+/// and returns the reoriented `(pixels, width, height)`.
+fn apply_exif_orientation_rgb(
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+) -> (Vec<u8>, u32, u32) {
+    if !(2..=8).contains(&orientation) || w == 0 || h == 0 {
+        return (pixels, w, h);
+    }
+    let (uw, uh) = (w as usize, h as usize);
+    if pixels.len() != uw.saturating_mul(uh).saturating_mul(3) {
+        return (pixels, w, h);
+    }
+    let (nw, nh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let unw = nw as usize;
+    let mut out = vec![0u8; pixels.len()];
+    for y in 0..uh {
+        for x in 0..uw {
+            let (dx, dy) = match orientation {
+                2 => (uw - 1 - x, y),
+                3 => (uw - 1 - x, uh - 1 - y),
+                4 => (x, uh - 1 - y),
+                5 => (y, x),
+                6 => (uh - 1 - y, x),
+                7 => (uh - 1 - y, uw - 1 - x),
+                8 => (y, uw - 1 - x),
+                _ => (x, y),
+            };
+            let src = (y * uw + x) * 3;
+            let dst = (dy * unw + dx) * 3;
+            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+        }
+    }
+    (out, nw, nh)
+}
+
+/// JPEG initial output quality (1-100) and fallback quality ladder.
 const JPEG_QUALITY: u8 = 90;
+const JPEG_QUALITY_STEPS: [u8; 3] = [JPEG_QUALITY, 80, 70];
+const MAX_DOWNSCALE_ROUNDS: usize = 4;
 
 /// What to upload for a downloaded photo.
+#[derive(Debug)]
 pub enum PhotoPrep {
-    /// Upload this file (the original when within limits, else the processed
-    /// copy).
+    /// Upload this file as a photo (the original when within limits, else the
+    /// processed copy).
     Upload(NamedTempFile),
+    /// Aspect ratio exceeds Telegram's 20:1 photo cap: send as a document
+    /// instead of a photo.
+    SendAsDocument(NamedTempFile),
     /// The photo cannot be brought within Telegram's limits — the caller
     /// falls back to the item's smaller URL.
     UseFallback,
@@ -202,6 +388,8 @@ pub fn prepare_photo(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, Str
         prepare_png(file, bytes)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         prepare_jpeg(file, bytes)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        prepare_webp(file, bytes)
     } else {
         log::warn!("photo in unsupported format; falling back to smaller media");
         Ok(PhotoPrep::UseFallback)
@@ -295,10 +483,15 @@ fn encode_png(out: &mut Vec<u8>, pix: &PixBuf, w: u32, h: u32) -> Result<(), png
     Ok(())
 }
 
+#[cfg(test)]
 fn encode_jpeg(pix: &PixBuf, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    encode_jpeg_with_quality(pix, w, h, JPEG_QUALITY)
+}
+
+fn encode_jpeg_with_quality(pix: &PixBuf, w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
     let mut out = Vec::new();
-    let encoder = Encoder::new(&mut out, JPEG_QUALITY);
+    let encoder = Encoder::new(&mut out, quality);
     match pix {
         PixBuf::Gray(v) => encoder
             .encode(v, w as u16, h as u16, ColorType::Luma)
@@ -325,6 +518,43 @@ fn encode_jpeg(pix: &PixBuf, w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Encodes `pix` as JPEG under `max_bytes`, stepping quality down (`90 -> 80
+/// -> 70`) and then downscaling iteratively if the byte cap is still exceeded.
+fn encode_jpeg_under_cap(
+    mut pix: PixBuf,
+    mut w: u32,
+    mut h: u32,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut last_len = 0u64;
+    for quality in JPEG_QUALITY_STEPS {
+        let out = encode_jpeg_with_quality(&pix, w, h, quality)?;
+        last_len = out.len() as u64;
+        if last_len <= max_bytes {
+            return Ok(Some(out));
+        }
+    }
+    for _ in 0..MAX_DOWNSCALE_ROUNDS {
+        let scale = ((max_bytes as f64 / last_len.max(1) as f64).sqrt() * 0.92).clamp(0.5, 0.85);
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        if (nw, nh) == (w, h) || nw < 64 || nh < 64 {
+            break;
+        }
+        pix = resize_pix(pix, w, h, nw, nh)?;
+        (w, h) = (nw, nh);
+        log::debug!("secondary downscale to {w}x{h} to fit byte cap");
+        for quality in [75u8, 70] {
+            let out = encode_jpeg_with_quality(&pix, w, h, quality)?;
+            last_len = out.len() as u64;
+            if last_len <= max_bytes {
+                return Ok(Some(out));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn write_temp(bytes: &[u8], ext: &str) -> Result<NamedTempFile, String> {
     let mut file = tempfile::Builder::new()
         .prefix(x_media::TEMP_FILE_PREFIX)
@@ -347,7 +577,7 @@ fn target_dims(w: u32, h: u32) -> (u32, u32) {
 
 /// PNG branch: decode (16→8, palette/sub-8-bit expanded; gray/GA stay), flatten
 /// RGBA to RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG
-/// still over the upload cap afterwards becomes JPEG.
+/// still over the upload cap afterwards becomes JPEG (quality/size ladder).
 fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png_transforms());
@@ -358,17 +588,24 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
     let (out_w, out_h) = (reader.info().width, reader.info().height);
     let channels = output_channels(out_color);
     let plan = plan_photo(out_w, out_h, bytes.len(), channels);
-    if let PhotoPlan::AsIs = plan {
-        return Ok(PhotoPrep::Upload(file));
+    match plan {
+        PhotoPlan::AsIs => return Ok(PhotoPrep::Upload(file)),
+        PhotoPlan::SendAsDocument => {
+            log::debug!("png {out_w}x{out_h} exceeds 20:1 aspect ratio; sending as document");
+            return Ok(PhotoPrep::SendAsDocument(file));
+        }
+        PhotoPlan::TooLarge => {
+            log::warn!(
+                "photo decode buffer exceeds the memory budget; falling back to smaller media"
+            );
+            return Ok(PhotoPrep::UseFallback);
+        }
+        PhotoPlan::Decode(_) => {}
     }
     log::debug!(
         "photo {out_w}x{out_h} ({out_depth:?} {out_color:?}, {} bytes) needs processing",
         bytes.len()
     );
-    if let PhotoPlan::TooLarge = plan {
-        log::warn!("photo decode buffer exceeds the memory budget; falling back to smaller media");
-        return Ok(PhotoPrep::UseFallback);
-    }
 
     let mut buf = vec![
         0u8;
@@ -405,15 +642,15 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
         return Ok(PhotoPrep::Upload(write_temp(&png_bytes, "png")?));
     }
     log::debug!("PNG still over the upload cap after processing; transcoding to JPEG");
-    let jpeg_bytes = encode_jpeg(&pix, w, h)?;
-    if jpeg_bytes.len() as u64 <= MAX_UPLOAD_BYTES {
+    if let Some(jpeg_bytes) = encode_jpeg_under_cap(pix, w, h, MAX_UPLOAD_BYTES)? {
         return Ok(PhotoPrep::Upload(write_temp(&jpeg_bytes, "jpg")?));
     }
     log::warn!("processed photo still exceeds the upload cap; falling back to smaller media");
     Ok(PhotoPrep::UseFallback)
 }
 
-/// JPEG branch: zune-jpeg decode → Lanczos downscale → jpeg-encoder output.
+/// JPEG branch: zune-jpeg decode → EXIF orientation → Lanczos downscale →
+/// jpeg-encoder quality/downscale ladder.
 fn prepare_jpeg(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
     // Decodes to RGB by default. Headers first so dimensions are known before
@@ -423,25 +660,82 @@ fn prepare_jpeg(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> 
         .map_err(|e| format!("jpeg headers: {e}"))?;
     let info = decoder.info().ok_or("jpeg info unavailable")?;
     let (w, h) = (info.width as u32, info.height as u32);
-    let plan = plan_photo(w, h, bytes.len(), 3);
-    if let PhotoPlan::AsIs = plan {
-        return Ok(PhotoPrep::Upload(file));
+    match plan_photo(w, h, bytes.len(), 3) {
+        PhotoPlan::AsIs => return Ok(PhotoPrep::Upload(file)),
+        PhotoPlan::SendAsDocument => {
+            log::debug!("jpeg {w}x{h} exceeds 20:1 aspect ratio; sending as document");
+            return Ok(PhotoPrep::SendAsDocument(file));
+        }
+        PhotoPlan::TooLarge => {
+            log::warn!(
+                "photo decode buffer exceeds the memory budget; falling back to smaller media"
+            );
+            return Ok(PhotoPrep::UseFallback);
+        }
+        PhotoPlan::Decode(_) => {}
     }
-    if let PhotoPlan::TooLarge = plan {
-        log::warn!("photo decode buffer exceeds the memory budget; falling back to smaller media");
-        return Ok(PhotoPrep::UseFallback);
-    }
+    let orientation = parse_jpeg_exif_orientation(bytes);
     let pixels = decoder.decode().map_err(|e| format!("jpeg decode: {e}"))?;
+    let (pixels, mut w, mut h) = apply_exif_orientation_rgb(pixels, w, h, orientation);
     let mut pix = PixBuf::Rgb(pixels);
-    let (mut w, mut h) = (w, h);
     if (w as u64) + (h as u64) > PHOTO_MAX_DIMENSION_SUM as u64 {
         let (nw, nh) = target_dims(w, h);
         pix = resize_pix(pix, w, h, nw, nh)?;
         (w, h) = (nw, nh);
         log::debug!("downscaled jpeg to {w}x{h} (Lanczos3)");
     }
-    let jpeg_bytes = encode_jpeg(&pix, w, h)?;
-    if jpeg_bytes.len() as u64 <= MAX_UPLOAD_BYTES {
+    if let Some(jpeg_bytes) = encode_jpeg_under_cap(pix, w, h, MAX_UPLOAD_BYTES)? {
+        return Ok(PhotoPrep::Upload(write_temp(&jpeg_bytes, "jpg")?));
+    }
+    log::warn!("processed photo still exceeds the upload cap; falling back to smaller media");
+    Ok(PhotoPrep::UseFallback)
+}
+
+/// WebP branch: image-webp decode (alpha flattened over white) → Lanczos
+/// downscale → JPEG encode (Telegram refuses `.webp` on `sendPhoto`).
+fn prepare_webp(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("webp headers: {e}"))?;
+    if decoder.is_animated() {
+        log::warn!("animated WebP photo unsupported; falling back to smaller media");
+        return Ok(PhotoPrep::UseFallback);
+    }
+    let (mut w, mut h) = decoder.dimensions();
+    let has_alpha = decoder.has_alpha();
+    let channels = if has_alpha { 4 } else { 3 };
+    match plan_webp(w, h, channels) {
+        PhotoPlan::AsIs => unreachable!("plan_webp never keeps webp as-is"),
+        PhotoPlan::SendAsDocument => {
+            log::debug!("webp {w}x{h} exceeds 20:1 aspect ratio; sending as document");
+            return Ok(PhotoPrep::SendAsDocument(file));
+        }
+        PhotoPlan::TooLarge => {
+            log::warn!(
+                "photo decode buffer exceeds the memory budget; falling back to smaller media"
+            );
+            return Ok(PhotoPrep::UseFallback);
+        }
+        PhotoPlan::Decode(_) => {}
+    }
+    let buf_size = decoder
+        .output_buffer_size()
+        .ok_or("webp output buffer size")?;
+    let mut buf = vec![0u8; buf_size];
+    decoder
+        .read_image(&mut buf)
+        .map_err(|e| format!("webp decode: {e}"))?;
+    let mut pix = if has_alpha {
+        PixBuf::Rgb(flatten_rgba_to_rgb(&buf))
+    } else {
+        PixBuf::Rgb(buf)
+    };
+    if (w as u64) + (h as u64) > PHOTO_MAX_DIMENSION_SUM as u64 {
+        let (nw, nh) = target_dims(w, h);
+        pix = resize_pix(pix, w, h, nw, nh)?;
+        (w, h) = (nw, nh);
+        log::debug!("downscaled webp to {w}x{h} (Lanczos3)");
+    }
+    if let Some(jpeg_bytes) = encode_jpeg_under_cap(pix, w, h, MAX_UPLOAD_BYTES)? {
         return Ok(PhotoPrep::Upload(write_temp(&jpeg_bytes, "jpg")?));
     }
     log::warn!("processed photo still exceeds the upload cap; falling back to smaller media");
@@ -559,11 +853,44 @@ mod tests {
 
     #[test]
     fn a_wrapping_dimension_sum_never_reads_as_within_limits() {
-        // u32::MAX + 2 wraps to 1: the pre-u64 sum advertised AsIs here and
-        // handed the absurd dimensions to Telegram untouched.
+        // u32::MAX + 2 overflows both the 20:1 ratio and the dimension sum:
+        // extreme aspect ratios route to Document without decoding pixels.
         assert!(matches!(
             plan_photo(u32::MAX, 2, 16, 3),
+            PhotoPlan::SendAsDocument
+        ));
+        // Within 20:1 aspect ratio, massive dimensions still hit TooLarge.
+        assert!(matches!(
+            plan_photo(100_000, 100_000, 16, 3),
             PhotoPlan::TooLarge
+        ));
+    }
+
+    #[test]
+    fn extreme_aspect_ratio_routes_to_document_without_decoding() {
+        assert!(!is_extreme_aspect_ratio(2000, 100)); // exact 20:1 stays photo
+        assert!(is_extreme_aspect_ratio(2001, 100)); // >20:1 goes document
+        assert!(is_extreme_aspect_ratio(100, 2001));
+        assert!(is_extreme_aspect_ratio(0, 100));
+
+        // 2001x100 PNG (dim sum 2101 <= 10000) still routes to SendAsDocument
+        let tall = png_header(100, 2001, 8, 2);
+        assert_eq!(prepare_budget_bytes(&tall), tall.len() as u64);
+
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 100, 2001);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![128u8; 100 * 2001 * 3])
+            .unwrap();
+        drop(writer);
+        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
+        assert!(matches!(
+            prepare_photo(file, &bytes).unwrap(),
+            PhotoPrep::SendAsDocument(_)
         ));
     }
 
@@ -572,21 +899,21 @@ mod tests {
     /// its buffered bytes, while a processed one costs its conservative peak.
     #[test]
     fn prepare_budget_follows_the_processing_decision() {
-        // 9999x2 (sum 10001) is over the dimension cap → processed → charged.
-        let oversized = png_header(9999, 2, 8, 2); // 8-bit RGB
+        // 9500x501 (sum 10001, ratio < 20:1) is over the dimension cap → processed → charged.
+        let oversized = png_header(9500, 501, 8, 2); // 8-bit RGB
         assert_eq!(
             prepare_budget_bytes(&oversized),
-            processing_peak_bytes(oversized.len() as u64, 9999 * 2 * 3)
+            processing_peak_bytes(oversized.len() as u64, 9500 * 501 * 3)
         );
-        // Inside the limits (dimensions *and* bytes) → uploaded as-is.
+        // Inside the limits (dimensions, aspect ratio *and* bytes) → uploaded as-is.
         let small = png_header(100, 100, 8, 2);
         assert_eq!(prepare_budget_bytes(&small), small.len() as u64);
         // An unsupported format still keeps its already-buffered bytes alive.
         let unsupported = b"GIF89a not a photo";
         assert_eq!(prepare_budget_bytes(unsupported), unsupported.len() as u64);
 
-        // JPEG: 9999x2 is over the cap, so its RGB decode buffer is charged.
-        let (w, h) = (9999u16, 2u16);
+        // JPEG: 9500x501 is over the cap, so its RGB decode buffer is charged.
+        let (w, h) = (9500u16, 501u16);
         let rgb = vec![90u8; w as usize * h as usize * 3];
         let mut bytes = Vec::new();
         jpeg_encoder::Encoder::new(&mut bytes, 90)
@@ -594,7 +921,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             prepare_budget_bytes(&bytes),
-            processing_peak_bytes(bytes.len() as u64, 9999 * 2 * 3)
+            processing_peak_bytes(bytes.len() as u64, 9500 * 501 * 3)
         );
     }
 
@@ -669,8 +996,8 @@ mod tests {
         assert!(out.starts_with(&[0xFF, 0xD8]));
     }
 
-    /// Writes a small dimension-oversized PNG (9999x2 → sum 10001) to a temp
-    /// file and runs the full pipeline.
+    /// Writes a small dimension-oversized PNG (9500x501 → sum 10001, ratio < 20:1)
+    /// to a temp file and runs the full pipeline.
     fn run_pipeline(w: u32, h: u32, color: png::ColorType, fill: u8) -> Result<PhotoPrep, String> {
         let (channels, data): (usize, Vec<u8>) = match color {
             png::ColorType::Grayscale => (1, vec![fill; (w * h) as usize]),
@@ -694,7 +1021,7 @@ mod tests {
 
     #[test]
     fn pipeline_downscales_oversized_png_keeping_format() {
-        let prep = run_pipeline(9999, 2, png::ColorType::Rgb, 128).unwrap();
+        let prep = run_pipeline(9500, 501, png::ColorType::Rgb, 128).unwrap();
         match prep {
             PhotoPrep::Upload(file) => {
                 let out = std::fs::read(file.path()).unwrap();
@@ -703,30 +1030,32 @@ mod tests {
                 assert_eq!(depth, png::BitDepth::Eight);
                 assert_eq!(color, png::ColorType::Rgb);
             }
-            PhotoPrep::UseFallback => panic!("over-dimension PNG should have been resized"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("over-dimension PNG should have been resized")
+            }
         }
     }
 
     #[test]
     fn pipeline_keeps_gray_png_gray() {
-        let prep = run_pipeline(9999, 2, png::ColorType::Grayscale, 200).unwrap();
+        let prep = run_pipeline(9500, 501, png::ColorType::Grayscale, 200).unwrap();
         match prep {
             PhotoPrep::Upload(file) => {
                 let out = std::fs::read(file.path()).unwrap();
                 let (_, _, _, color) = parse_png_header(&out).unwrap();
                 assert_eq!(color, png::ColorType::Grayscale, "gray must not upconvert");
             }
-            PhotoPrep::UseFallback => panic!("over-dimension gray PNG should have been resized"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("over-dimension gray PNG should have been resized")
+            }
         }
     }
 
     #[test]
     fn pipeline_resizes_oversized_jpeg() {
-        // Build a small over-dimension JPEG with jpeg-encoder: 9999x2 sums to
-        // one over the cap. The output's own headers are what must show the
-        // resize — a copy-through is a perfectly valid JPEG, so magic bytes
-        // and a non-empty buffer used to pass for nothing.
-        let (w, h) = (9999u16, 2u16);
+        // Build a small over-dimension JPEG with jpeg-encoder: 9500x501 sums to
+        // one over the cap while staying under 20:1.
+        let (w, h) = (9500u16, 501u16);
         let rgb = vec![90u8; (w as usize) * (h as usize) * 3];
         let mut bytes = Vec::new();
         {
@@ -751,7 +1080,9 @@ mod tests {
                 );
                 assert_ne!((nw, nh), (w as u32, h as u32), "output was not resized");
             }
-            PhotoPrep::UseFallback => panic!("over-dimension JPEG should have been resized"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("over-dimension JPEG should have been resized")
+            }
         }
     }
 
@@ -798,13 +1129,15 @@ mod tests {
                 assert!(out.starts_with(&[0xFF, 0xD8]), "must transcode to JPEG");
                 assert!(out.len() as u64 <= MAX_UPLOAD_BYTES);
             }
-            PhotoPrep::UseFallback => panic!("PNG over the byte cap must transcode to JPEG"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("PNG over the byte cap must transcode to JPEG")
+            }
         }
     }
 
     #[test]
     fn pipeline_handles_indexed_png_with_trns_transparency() {
-        let (w, h) = (9999u32, 2u32);
+        let (w, h) = (9500u32, 501u32);
         let mut bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -834,13 +1167,15 @@ mod tests {
                 assert_eq!(depth, png::BitDepth::Eight);
                 assert_eq!(color, png::ColorType::Rgb);
             }
-            PhotoPrep::UseFallback => panic!("Indexed+tRNS PNG should have been processed"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("Indexed+tRNS PNG should have been processed")
+            }
         }
     }
 
     #[test]
     fn pipeline_handles_sub_8bit_grayscale_png() {
-        let (w, h) = (9999u32, 2u32);
+        let (w, h) = (9500u32, 501u32);
         let mut bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -861,7 +1196,226 @@ mod tests {
                 assert_eq!(depth, png::BitDepth::Eight);
                 assert_eq!(color, png::ColorType::Grayscale);
             }
-            PhotoPrep::UseFallback => panic!("1-bit grayscale PNG should have been processed"),
+            PhotoPrep::SendAsDocument(_) | PhotoPrep::UseFallback => {
+                panic!("1-bit grayscale PNG should have been processed")
+            }
         }
+    }
+
+    fn build_exif_app1(little_endian: bool, orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        if little_endian {
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42u16.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+            tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+            tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+            tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+            tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+            tiff.extend_from_slice(&orientation.to_le_bytes());
+            tiff.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            tiff.extend_from_slice(b"MM");
+            tiff.extend_from_slice(&42u16.to_be_bytes());
+            tiff.extend_from_slice(&8u32.to_be_bytes());
+            tiff.extend_from_slice(&1u16.to_be_bytes());
+            tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+            tiff.extend_from_slice(&3u16.to_be_bytes());
+            tiff.extend_from_slice(&1u32.to_be_bytes());
+            tiff.extend_from_slice(&orientation.to_be_bytes());
+            tiff.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        app1
+    }
+
+    fn inject_app1_into_jpeg(jpeg: &[u8], app1: &[u8]) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn parses_jpeg_exif_orientation_le_be_and_malformed() {
+        let rgb = vec![128u8; 8 * 8 * 3];
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(&rgb, 8, 8, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        assert_eq!(parse_jpeg_exif_orientation(&jpeg), 1);
+
+        let le6 = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 6));
+        assert_eq!(parse_jpeg_exif_orientation(&le6), 6);
+
+        let be8 = inject_app1_into_jpeg(&jpeg, &build_exif_app1(false, 8));
+        assert_eq!(parse_jpeg_exif_orientation(&be8), 8);
+
+        assert_eq!(parse_jpeg_exif_orientation(b"\xFF\xD8\xFF\xE1\x00\x04"), 1);
+        assert_eq!(parse_jpeg_exif_orientation(b"not a jpeg"), 1);
+    }
+
+    #[test]
+    fn exif_orientation_transforms_pixels_and_rotates_prepared_jpeg() {
+        // 2x3 RGB grid with distinct pixel markers (0..6):
+        // row 0: p0, p1
+        // row 1: p2, p3
+        // row 2: p4, p5
+        let src: Vec<u8> = (0..6u8)
+            .flat_map(|i| [i * 10, i * 10 + 1, i * 10 + 2])
+            .collect();
+        let px = |buf: &[u8], w: usize, x: usize, y: usize| -> u8 { buf[(y * w + x) * 3] / 10 };
+
+        // Orientation 6 (rotate 90 CW): 2x3 -> 3x2, old bottom-left (0,2)=p4 moves to (0,0), old (0,0)=p0 moves to (2,0)
+        let (rot6, w6, h6) = apply_exif_orientation_rgb(src.clone(), 2, 3, 6);
+        assert_eq!((w6, h6), (3, 2));
+        assert_eq!(px(&rot6, 3, 0, 0), 4);
+        assert_eq!(px(&rot6, 3, 2, 0), 0);
+        assert_eq!(px(&rot6, 3, 2, 1), 1);
+
+        // Orientation 8 (rotate 270 CW): 2x3 -> 3x2, old (1,0)=p1 moves to (0,0)
+        let (rot8, w8, h8) = apply_exif_orientation_rgb(src.clone(), 2, 3, 8);
+        assert_eq!((w8, h8), (3, 2));
+        assert_eq!(px(&rot8, 3, 0, 0), 1);
+        assert_eq!(px(&rot8, 3, 2, 1), 4);
+
+        // Orientation 3 (180 deg): 2x3 -> 2x3, old (1,2)=p5 moves to (0,0)
+        let (rot3, w3, h3) = apply_exif_orientation_rgb(src.clone(), 2, 3, 3);
+        assert_eq!((w3, h3), (2, 3));
+        assert_eq!(px(&rot3, 2, 0, 0), 5);
+
+        // End-to-end: 6000x5000 JPEG (>10000 dim sum) with Orientation=6 swaps stored orientation
+        let (w, h) = (6000u16, 4500u16);
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(
+                &vec![100u8; w as usize * h as usize * 3],
+                w,
+                h,
+                jpeg_encoder::ColorType::Rgb,
+            )
+            .unwrap();
+        let rotated_jpeg = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 6));
+        let mut file = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &rotated_jpeg).unwrap();
+        match prepare_photo(file, &rotated_jpeg).unwrap() {
+            PhotoPrep::Upload(out_file) => {
+                let out = std::fs::read(out_file.path()).unwrap();
+                let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
+                dec.decode_headers().unwrap();
+                let info = dec.info().unwrap();
+                // After 90 deg rotation, height > width (approx 4500:6000 scaled to sum<=9900).
+                assert!(
+                    info.height > info.width,
+                    "expected portrait after rot6, got {}x{}",
+                    info.width,
+                    info.height
+                );
+                assert!((info.width as u32) + (info.height as u32) <= PHOTO_MAX_DIMENSION_SUM);
+            }
+            other => panic!("expected Upload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn webp_decodes_transcodes_resizes_and_routes_extreme_ratios() {
+        // 1. Static RGBA WebP (transparent) transcodes to JPEG with white composite
+        let (w, h) = (32u32, 24u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[200, 40, 20, 128]);
+        }
+        let mut webp_bytes = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_bytes)
+            .encode(&rgba, w, h, image_webp::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(
+            prepare_budget_bytes(&webp_bytes),
+            processing_peak_bytes(webp_bytes.len() as u64, (w * h * 4) as u64)
+        );
+        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &webp_bytes).unwrap();
+        match prepare_photo(file, &webp_bytes).unwrap() {
+            PhotoPrep::Upload(out_file) => {
+                let out = std::fs::read(out_file.path()).unwrap();
+                assert!(
+                    out.starts_with(&[0xFF, 0xD8]),
+                    "static WebP must transcode to JPEG"
+                );
+            }
+            other => panic!("expected JPEG Upload for static WebP, got {other:?}"),
+        }
+
+        // 2. Oversized WebP (9500x501) downscales and transcodes to JPEG
+        let (ow, oh) = (9500u32, 501u32);
+        let mut big_webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut big_webp)
+            .encode(
+                &vec![90u8; (ow * oh * 3) as usize],
+                ow,
+                oh,
+                image_webp::ColorType::Rgb8,
+            )
+            .unwrap();
+        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &big_webp).unwrap();
+        match prepare_photo(file, &big_webp).unwrap() {
+            PhotoPrep::Upload(out_file) => {
+                let out = std::fs::read(out_file.path()).unwrap();
+                let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
+                dec.decode_headers().unwrap();
+                let info = dec.info().unwrap();
+                assert!((info.width as u32) + (info.height as u32) <= PHOTO_MAX_DIMENSION_SUM);
+            }
+            other => panic!("expected resized JPEG Upload for big WebP, got {other:?}"),
+        }
+
+        // 3. Extreme >20:1 WebP routes directly to SendAsDocument
+        let (ew, eh) = (100u32, 2100u32);
+        let mut tall_webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut tall_webp)
+            .encode(
+                &vec![90u8; (ew * eh * 3) as usize],
+                ew,
+                eh,
+                image_webp::ColorType::Rgb8,
+            )
+            .unwrap();
+        assert_eq!(prepare_budget_bytes(&tall_webp), tall_webp.len() as u64);
+        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
+        std::io::Write::write_all(file.as_file_mut(), &tall_webp).unwrap();
+        assert!(matches!(
+            prepare_photo(file, &tall_webp).unwrap(),
+            PhotoPrep::SendAsDocument(_)
+        ));
+    }
+
+    #[test]
+    fn jpeg_quality_ladder_and_downscale_fit_under_tight_cap() {
+        let (w, h) = (512u32, 512u32);
+        let mut rng = 0x5555_6666_7777_8888u64;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for _ in 0..(w * h * 3) {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rgb.push((rng >> 56) as u8);
+        }
+        let pix = PixBuf::Rgb(rgb);
+        let q90_len = encode_jpeg(&pix, w, h).unwrap().len() as u64;
+        // Tight cap well below Q90 forces stepped quality + secondary downscale.
+        let tight_cap = q90_len / 4;
+        let fitted = encode_jpeg_under_cap(pix, w, h, tight_cap)
+            .unwrap()
+            .expect("quality/downscale ladder must fit image under tight cap");
+        assert!(fitted.len() as u64 <= tight_cap);
+        assert!(fitted.starts_with(&[0xFF, 0xD8]));
     }
 }

@@ -9,6 +9,7 @@ use super::{
 use crate::media_sender::MediaSender;
 use crate::photo::{self, PhotoPrep};
 use std::sync::LazyLock;
+use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InputFile, InputMedia, MessageId};
 use tempfile::NamedTempFile;
@@ -204,12 +205,19 @@ fn media_from_url(
     media_from(item, input_file_for(url)?, caption)
 }
 
+/// Either an item ready for `sendMediaGroup` / `sendAnimation`, or a file
+/// that must go out via `sendDocument` (e.g. a >20:1 aspect-ratio photo).
+pub(super) enum PreparedMedia {
+    GroupItem(Box<InputMedia>),
+    Document(std::path::PathBuf),
+}
+
 /// One item prepared for the upload fallback: the ready-to-send media plus
 /// the temp file that must stay on disk until the group request completes.
 pub(super) struct PreparedItem {
     /// Original position in the batch (concurrent prep completes out of order).
     pub(super) index: usize,
-    pub(super) media: InputMedia,
+    pub(super) media: PreparedMedia,
     pub(super) keep_alive: Option<NamedTempFile>,
 }
 
@@ -251,7 +259,15 @@ async fn prepare_photo_temp(
                 .map_err(|message| FallbackError::Permanent { message })?;
             Ok(Some(PreparedItem {
                 index,
-                media,
+                media: PreparedMedia::GroupItem(Box::new(media)),
+                keep_alive: Some(upload),
+            }))
+        }
+        PhotoPrep::SendAsDocument(upload) => {
+            let path = upload.path().to_path_buf();
+            Ok(Some(PreparedItem {
+                index,
+                media: PreparedMedia::Document(path),
                 keep_alive: Some(upload),
             }))
         }
@@ -277,7 +293,7 @@ where
             .map_err(|message| FallbackError::Permanent { message })?;
         return Ok(PreparedItem {
             index,
-            media,
+            media: PreparedMedia::GroupItem(Box::new(media)),
             keep_alive: None,
         });
     }
@@ -303,7 +319,7 @@ where
         .map_err(|message| FallbackError::Permanent { message })?;
     Ok(PreparedItem {
         index,
-        media,
+        media: PreparedMedia::GroupItem(Box::new(media)),
         keep_alive: Some(file),
     })
 }
@@ -359,7 +375,7 @@ pub(super) async fn prepare_upload_item(
             .map_err(|message| FallbackError::Permanent { message })?;
         return Ok(PreparedItem {
             index,
-            media,
+            media: PreparedMedia::GroupItem(Box::new(media)),
             keep_alive: None,
         });
     }
@@ -395,7 +411,7 @@ pub(super) async fn prepare_upload_item(
                     .map_err(|message| FallbackError::Permanent { message })?;
                 Ok(PreparedItem {
                     index,
-                    media,
+                    media: PreparedMedia::GroupItem(Box::new(media)),
                     keep_alive: Some(file),
                 })
             }
@@ -442,7 +458,7 @@ pub(super) async fn send_batch_via_upload(
             prepare_upload_item(item, i, item_caption.as_deref()).await
         });
     }
-    let mut prepared: Vec<Option<InputMedia>> = (0..batch.len()).map(|_| None).collect();
+    let mut prepared: Vec<Option<PreparedMedia>> = (0..batch.len()).map(|_| None).collect();
     let mut keep_alive: Vec<NamedTempFile> = Vec::new();
     while let Some(joined) = set.join_next().await {
         let item = match joined {
@@ -467,19 +483,61 @@ pub(super) async fn send_batch_via_upload(
         }
         prepared[index] = Some(media);
     }
-    let items: Vec<InputMedia> = prepared
+    let ordered: Vec<PreparedMedia> = prepared
         .into_iter()
         .map(|m| m.expect("every upload item was prepared"))
         .collect();
-    // `keep_alive` holds the temp files until the group request completes.
-    let result = sender
-        .send_media_group(ChatId(chat_id), MessageId(reply_to as i32), items)
-        .await;
+    let result = deliver_prepared_batch(sender, chat_id, reply_to, ordered, caption).await;
     drop(keep_alive);
     match result {
         Ok(messages) => Ok(messages),
         Err(e) => Err(classify_to_send_error(&e, task, "upload failed")),
     }
+}
+
+/// Sends a prepared upload batch, splitting any >20:1 document items out of
+/// `sendMediaGroup` while keeping the caption on `sent[0]` so
+/// `edit_before_forward` targets the captioned message.
+async fn deliver_prepared_batch(
+    sender: &dyn MediaSender,
+    chat_id: i64,
+    reply_to: i64,
+    ordered: Vec<PreparedMedia>,
+    caption: Option<&str>,
+) -> Result<Vec<Message>, RequestError> {
+    let first_is_doc = matches!(ordered.first(), Some(PreparedMedia::Document(_)));
+    let mut group_items = Vec::new();
+    let mut doc_paths = Vec::new();
+    for item in ordered {
+        match item {
+            PreparedMedia::GroupItem(media) => group_items.push(*media),
+            PreparedMedia::Document(path) => doc_paths.push(path),
+        }
+    }
+
+    let chat = ChatId(chat_id);
+    let reply = MessageId(reply_to as i32);
+    let mut sent = Vec::with_capacity(group_items.len() + doc_paths.len());
+    let mut docs = doc_paths.into_iter();
+
+    if first_is_doc && let Some(first_doc) = docs.next() {
+        sent.push(
+            sender
+                .send_document(chat, reply, caption, InputFile::file(first_doc))
+                .await?,
+        );
+    }
+    if !group_items.is_empty() {
+        sent.extend(sender.send_media_group(chat, reply, group_items).await?);
+    }
+    for doc_path in docs {
+        sent.push(
+            sender
+                .send_document(chat, reply, None, InputFile::file(doc_path))
+                .await?,
+        );
+    }
+    Ok(sent)
 }
 
 #[cfg(test)]
@@ -594,7 +652,10 @@ mod download_class_tests {
             prepared.keep_alive.is_some(),
             "pximg.net fallback must upload a local temp file, not hand URL to Telegram"
         );
-        let json = serde_json::to_value(&prepared.media).unwrap();
+        let PreparedMedia::GroupItem(ref media) = prepared.media else {
+            panic!("expected GroupItem for normal pximg photo");
+        };
+        let json = serde_json::to_value(media.as_ref()).unwrap();
         assert!(
             !json["media"].as_str().unwrap_or("").starts_with("http"),
             "uploaded fallback must not serialize as remote URL: {json}"
@@ -616,8 +677,11 @@ mod download_class_tests {
         .await
         .unwrap();
         assert!(tw_prepared.keep_alive.is_none());
-        let tw_json = serde_json::to_value(&tw_prepared.media).unwrap();
-        assert_eq!(tw_json["media"], "https://pbs.twimg.com/media/1.jpg");
+        assert!(matches!(
+            tw_prepared.media,
+            PreparedMedia::GroupItem(ref m)
+                if serde_json::to_value(m.as_ref()).unwrap()["media"] == "https://pbs.twimg.com/media/1.jpg"
+        ));
 
         // 3. Fallback download returning MediaTooLarge must map to Permanent,
         //    never escaping as FallbackError::MediaTooLarge.
@@ -634,5 +698,78 @@ mod download_class_tests {
             Ok(_) => panic!("expected Permanent error"),
         };
         assert!(matches!(err, FallbackError::Permanent { .. }));
+    }
+
+    #[tokio::test]
+    async fn deliver_prepared_batch_routes_extreme_photos_via_send_document() {
+        use crate::media_sender::test_support::{MockSender, Outcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("doc1.png");
+        let p2 = dir.path().join("pic.jpg");
+        std::fs::write(&p1, b"png").unwrap();
+        std::fs::write(&p2, b"jpg").unwrap();
+
+        // Single >20:1 document item uses send_document with caption (no send_media_group).
+        let sender = MockSender::scripted(vec![Outcome::DocumentOk], || {
+            teloxide::RequestError::Io(std::io::Error::other("unused").into())
+        });
+        let sent = deliver_prepared_batch(
+            &sender,
+            1,
+            2,
+            vec![PreparedMedia::Document(p1.clone())],
+            Some("hello cap"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sender.calls(), vec!["send_document"]);
+        assert_eq!(sender.captions(), vec!["hello cap"]);
+
+        // Mixed [Document, GroupItem]: Document sent first with caption, then group without duplicate caption.
+        let group_photo = media_from(
+            &MediaItemPayload::Photo {
+                media: MediaRef::Source("https://a/b.jpg".into()),
+                has_spoiler: false,
+                fallback_url: None,
+            },
+            InputFile::file(p2.clone()),
+            None,
+        )
+        .unwrap();
+        let sender = MockSender::scripted(vec![Outcome::DocumentOk, Outcome::GroupOk], || {
+            teloxide::RequestError::Io(std::io::Error::other("unused").into())
+        });
+        deliver_prepared_batch(
+            &sender,
+            1,
+            2,
+            vec![
+                PreparedMedia::Document(p1.clone()),
+                PreparedMedia::GroupItem(Box::new(group_photo)),
+            ],
+            Some("first cap"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sender.calls(), vec!["send_document", "send_media_group"]);
+        assert_eq!(sender.captions(), vec!["first cap"]);
+
+        // Document send error propagates.
+        let err_sender = MockSender::scripted(vec![Outcome::DocumentErr], || {
+            teloxide::RequestError::Api(teloxide::ApiError::Unknown("Bad Request".into()))
+        });
+        assert!(
+            deliver_prepared_batch(
+                &err_sender,
+                1,
+                2,
+                vec![PreparedMedia::Document(p1)],
+                Some("cap"),
+            )
+            .await
+            .is_err()
+        );
     }
 }

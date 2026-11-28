@@ -15,6 +15,8 @@ pub(crate) enum Outcome {
     GroupErr,
     AnimationOk,
     AnimationErr,
+    DocumentOk,
+    DocumentErr,
     CopyOk,
     CopyErr,
     /// An error from `send_message` (replies are fire-and-forget, so an
@@ -117,7 +119,9 @@ pub(crate) mod fake_api {
         match method {
             "CopyMessages" => serde_json::json!([{ "message_id": 11 }]),
             "SendMediaGroup" => serde_json::json!([minimal_message()]),
-            "SendMessage" | "SendAnimation" | "EditMessageCaption" => minimal_message(),
+            "SendMessage" | "SendAnimation" | "SendDocument" | "EditMessageCaption" => {
+                minimal_message()
+            }
             _ => serde_json::Value::Bool(true),
         }
     }
@@ -430,6 +434,25 @@ impl MediaSender for MockSender {
                 Outcome::AnimationOk => Ok(mock_message(MockSender::SENT_ID)),
                 Outcome::AnimationErr => Err(self.error()),
                 other => panic!("unexpected outcome {other:?} for send_animation"),
+            }
+        })
+    }
+
+    fn send_document<'a>(
+        &'a self,
+        _chat_id: ChatId,
+        _reply_to: MessageId,
+        caption: Option<&'a str>,
+        _file: InputFile,
+    ) -> BoxFuture<'a, Result<Message, RequestError>> {
+        Box::pin(async move {
+            if let Some(caption) = caption {
+                self.captions.lock().push(caption.to_string());
+            }
+            match self.next("send_document") {
+                Outcome::DocumentOk => Ok(mock_message(MockSender::SENT_ID)),
+                Outcome::DocumentErr => Err(self.error()),
+                other => panic!("unexpected outcome {other:?} for send_document"),
             }
         })
     }

@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InputMedia, MessageId};
-use upload::{PreparedItem, prepare_upload_item, send_batch_via_upload};
+use upload::{PreparedItem, PreparedMedia, prepare_upload_item, send_batch_via_upload};
 
 // The crate-facing API of this module lives in its submodules; re-export the
 // parts other modules use so call sites stay `send::x`.
@@ -570,7 +570,8 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
             }
         }
     }
-    if fresh_send {
+    let expected_items: usize = media_batches.iter().map(Vec::len).sum();
+    if fresh_send && cached_media.len() == expected_items {
         cache_sent_task(ctx, task, cached_media).await;
     }
     Ok(sent)
@@ -643,7 +644,10 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
                     let PreparedItem {
                         media, keep_alive, ..
                     } = prepared;
-                    let InputMedia::Animation(animation) = media else {
+                    let PreparedMedia::GroupItem(boxed) = media else {
+                        unreachable!("an Animation payload prepares to InputMedia::Animation")
+                    };
+                    let InputMedia::Animation(animation) = *boxed else {
                         unreachable!("an Animation payload prepares to InputMedia::Animation")
                     };
                     // Hold the temp file until the request completes.
