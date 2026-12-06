@@ -104,6 +104,14 @@ impl Site for BilibiliSite {
         &PATTERN
     }
 
+    fn status_label(&self) -> String {
+        format!(
+            "{}{}",
+            if self.enabled() { "on" } else { "off" },
+            if cookie_configured() { "+cookie" } else { "" }
+        )
+    }
+
     fn cache_key(&self, url: &str) -> Option<String> {
         cache_key(url)
     }
@@ -781,13 +789,13 @@ mod tests {
         assert!(caption.ends_with(": 新歌上线"), "{caption}");
         assert_eq!(
             fetched.render_fields(),
-            Some((
-                "索尼音乐中国",
-                "https://space.bilibili.com/486906719",
-                "",
-                "新歌上线",
-                "音乐"
-            ))
+            Some(crate::site::CaptionFields {
+                author: "索尼音乐中国",
+                author_url: "https://space.bilibili.com/486906719",
+                title: "",
+                content: "新歌上线",
+                tags: "音乐",
+            })
         );
     }
 
@@ -951,7 +959,7 @@ mod tests {
             fetched.caption
         );
         assert_eq!(
-            fetched.render_fields().unwrap().2,
+            fetched.render_fields().unwrap().title,
             "GTX760游戏性能测试，二手显卡尚能战否？"
         );
         assert_eq!(fetched.content, "");
@@ -1035,7 +1043,7 @@ mod tests {
             "{}",
             fetched.caption
         );
-        let (_, _, _, content, _) = fetched.render_fields().unwrap();
+        let content = fetched.render_fields().unwrap().content;
         assert_eq!(content, "&lt;b&gt;\"x\" &amp; y&lt;/b&gt;");
     }
 

@@ -17,6 +17,14 @@ impl Site for TwitterSite {
         &PATTERN
     }
 
+    fn status_label(&self) -> String {
+        format!(
+            "{}{}",
+            if self.enabled() { "on" } else { "off" },
+            if super::auth::enabled() { "+auth" } else { "" }
+        )
+    }
+
     fn cache_key(&self, url: &str) -> Option<String> {
         cache_key(url)
     }

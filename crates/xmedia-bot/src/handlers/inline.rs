@@ -256,7 +256,7 @@ async fn answer_inline_query(
             let caption = x_media::site::truncate_caption(&fetched.caption);
             let text = fetched
                 .render_fields()
-                .map(|(_, _, title, content, _)| x_media::site::compose_text(title, content))
+                .map(|f| x_media::site::compose_text(f.title, f.content))
                 .unwrap_or_default();
             let caption = crate::send::quote_long_caption(
                 &caption,

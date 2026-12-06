@@ -5,10 +5,24 @@ use super::urls::{PostSend, url_media};
 use super::{log_key, reply};
 use crate::ctx::AppContext;
 use crate::state::ChatData;
+use std::sync::{Arc, LazyLock};
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, Message, Recipient};
 use teloxide::utils::command::{BotCommands, ParseError};
+use x_media::site::{CaptionFields, FORMAT_PLACEHOLDERS};
+
+/// A small admission gate for `/test` and `/debug`, which run directly in
+/// dispatcher handlers instead of the URL worker pool.
+static COMMAND_FETCH_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+
+async fn acquire_command_fetch_slot() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::clone(&COMMAND_FETCH_SLOTS)
+        .acquire_owned()
+        .await
+        .expect("command fetch gate closed")
+}
 
 #[derive(BotCommands, Clone)]
 #[command(
@@ -92,10 +106,6 @@ fn parse_single_arg(s: String) -> Result<(String,), ParseError> {
 fn parse_arg_remainder(s: String) -> Result<(String,), ParseError> {
     Ok((s.trim().to_string(),))
 }
-
-/// Placeholders `/set_format` accepts, mirroring what
-/// `x_media::site::caption_from_fields` substitutes.
-const FORMAT_PLACEHOLDERS: [&str; 6] = ["url", "author", "author_url", "title", "content", "tags"];
 
 const CHAT_STATE_READ_ERROR: &str = "Couldn't read chat settings; try again.";
 
@@ -711,7 +721,7 @@ pub(crate) async fn execute_command(
             {
                 return Ok(());
             }
-            let _command_fetch = x_media::site::acquire_command_fetch_slot().await;
+            let _command_fetch = acquire_command_fetch_slot().await;
             log::info!("test: sending [key={}]", log_key(url));
             url_media(
                 ctx,
@@ -745,7 +755,7 @@ pub(crate) async fn execute_command(
             {
                 return Ok(());
             }
-            let _command_fetch = x_media::site::acquire_command_fetch_slot().await;
+            let _command_fetch = acquire_command_fetch_slot().await;
             log::info!("debug: parsing [key={}]", log_key(url));
             match x_media::site::fetch(url).await {
                 Ok(None) => {
@@ -910,10 +920,7 @@ async fn build_status_report(ctx: &AppContext<'_>) -> String {
     let live_edits = ctx.chat_store.live_edit_count().await;
     let (chat_buckets, user_buckets) = crate::rate_limit::bucket_counts();
     let inline_states = super::inline_state_count();
-    let sites = x_media::site::site_statuses();
-    let twitter_auth = x_media::site::twitter_auth_enabled();
-    let bilibili_cookie = x_media::site::bilibili_cookie_configured();
-    let pixiv_configured = x_media::site::pixiv_configured();
+    let sites = x_media::site::site_status_labels();
     let tel = crate::telemetry::snapshot();
 
     let mut lines = vec![
@@ -932,29 +939,7 @@ async fn build_status_report(ctx: &AppContext<'_>) -> String {
 
     let site_summary: Vec<String> = sites
         .into_iter()
-        .map(|(id, enabled)| match id {
-            "twitter" => format!(
-                "twitter({}{})",
-                if enabled { "on" } else { "off" },
-                if twitter_auth { "+auth" } else { "" }
-            ),
-            "pixiv" => format!(
-                "pixiv({})",
-                if !pixiv_configured {
-                    "unconfigured"
-                } else if enabled {
-                    "on"
-                } else {
-                    "disabled"
-                }
-            ),
-            "bilibili" => format!(
-                "bilibili({}{})",
-                if enabled { "on" } else { "off" },
-                if bilibili_cookie { "+cookie" } else { "" }
-            ),
-            other => format!("{other}({})", if enabled { "on" } else { "off" }),
-        })
+        .map(|(id, label)| format!("{id}({label})"))
         .collect();
     lines.push(format!("Sites: {}", site_summary.join(", ")));
     lines.push(format!(
@@ -1035,19 +1020,17 @@ fn preview_caption(
     format: &str,
     built_in: &str,
     url: &str,
-    fields: Option<(&str, &str, &str, &str, &str)>,
+    fields: Option<CaptionFields<'_>>,
     quote_chars: usize,
 ) -> String {
     let caption = match fields {
         // Same call the send paths make through `Fetched::caption_with`: an
         // empty format falls back to the built-in caption.
-        Some((author, author_url, title, content, tags)) => x_media::site::caption_from_fields(
-            format, built_in, url, author, author_url, title, content, tags,
-        ),
+        Some(fields) => x_media::site::caption_from_fields(format, built_in, url, fields),
         None => x_media::site::truncate_caption(built_in),
     };
     let text = fields
-        .map(|(_, _, title, content, _)| x_media::site::compose_text(title, content))
+        .map(|f| x_media::site::compose_text(f.title, f.content))
         .unwrap_or_default();
     crate::send::quote_long_caption(&caption, &text, quote_chars).into_owned()
 }
@@ -1068,7 +1051,7 @@ fn debug_report(
     source_url: &str,
     title: &str,
     content: &str,
-    render: Option<(&str, &str, &str, &str, &str)>,
+    render: Option<CaptionFields<'_>>,
     sensitive: bool,
     caption: &str,
     media: &[x_media::media::Media],
@@ -1089,16 +1072,16 @@ fn debug_report(
     ));
     lines.push(format!("title: {}", html_escape::encode_text(title)));
     lines.push(format!("content: {}", html_escape::encode_text(content)));
-    if let Some((author, author_url, _title, _content, tags)) = render {
+    if let Some(fields) = render {
         // The render fields are already pre-escaped for HTML captions; embed
         // them as-is so the report renders them exactly like the final
         // caption. `author_url` is raw and gets escaped here.
-        lines.push(format!("author: {author}"));
+        lines.push(format!("author: {}", fields.author));
         lines.push(format!(
             "author_url: {}",
-            html_escape::encode_text(author_url)
+            html_escape::encode_text(fields.author_url)
         ));
-        lines.push(format!("tags: {tags}"));
+        lines.push(format!("tags: {}", fields.tags));
     }
     lines.push(format!("sensitive: {sensitive}"));
     // The caption is wrapped in a <blockquote> so the report (an HTML
@@ -1149,6 +1132,7 @@ mod tests {
     use teloxide::Bot;
     use teloxide::types::Message;
     use x_media::media::Media;
+    use x_media::site::CaptionFields;
 
     /// A private message from `user_id`, as the dispatcher would hand it over.
     fn message_from(user_id: i64, text: &str) -> Message {
@@ -1318,13 +1302,13 @@ mod tests {
             "https://x.com/u/status/1",
             "My title",
             "My content",
-            Some((
-                "Author",
-                "https://x.com/u",
-                "My title",
-                "My content",
-                "tag1 tag2",
-            )),
+            Some(CaptionFields {
+                author: "Author",
+                author_url: "https://x.com/u",
+                title: "My title",
+                content: "My content",
+                tags: "tag1 tag2",
+            }),
             false,
             "<a href=\"https://x.com/u\">Author</a> · My title",
             &media,
@@ -1366,13 +1350,13 @@ mod tests {
             "https://x.com/u/status/1",
             "A & B <C>",
             "body & <more>",
-            Some((
-                "A &amp; B",
-                "https://x.com/u",
-                "A &amp; B &lt;C&gt;",
-                "body &amp; &lt;more&gt;",
-                "#a &amp; #b",
-            )),
+            Some(CaptionFields {
+                author: "A &amp; B",
+                author_url: "https://x.com/u",
+                title: "A &amp; B &lt;C&gt;",
+                content: "body &amp; &lt;more&gt;",
+                tags: "#a &amp; #b",
+            }),
             false,
             "<a href=\"https://x.com/u\">A &amp; B</a>: C &lt;D&gt; &amp; E",
             &[],
@@ -1787,13 +1771,13 @@ mod tests {
 
     #[test]
     fn preview_caption_applies_the_chat_format_and_the_long_post_quote() {
-        let fields = Some((
-            "Author",
-            "https://x.com/u",
-            "Pinned title",
-            "Pinned body",
-            "#tag",
-        ));
+        let fields = Some(CaptionFields {
+            author: "Author",
+            author_url: "https://x.com/u",
+            title: "Pinned title",
+            content: "Pinned body",
+            tags: "#tag",
+        });
 
         // No format override → the site's built-in caption, untouched.
         assert_eq!(
@@ -1832,7 +1816,13 @@ mod tests {
 
         // A long post's text is quoted exactly like the send paths quote it.
         let long = "正".repeat(300);
-        let fields = Some(("Author", "https://x.com/u", "", long.as_str(), ""));
+        let fields = Some(CaptionFields {
+            author: "Author",
+            author_url: "https://x.com/u",
+            title: "",
+            content: long.as_str(),
+            tags: "",
+        });
         let quoted = preview_caption(
             "",
             "https://x.com/u/status/1\n<a href=\"https://x.com/u\">Author</a>: 正…",

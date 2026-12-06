@@ -157,20 +157,18 @@ fn thumbnail_for(_media: &Media) -> Option<String> {
 /// and persists the entry. `None` for a post that carries no render data
 /// (nothing to rebuild a caption format from later).
 pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> Option<CachedPost> {
-    fetched
-        .render_fields()
-        .map(|(author, author_url, title, content, tags)| CachedPost {
-            url: fetched.source_url.clone(),
-            caption: fetched.caption.clone(),
-            title: title.to_string(),
-            content: content.to_string(),
-            author: author.to_string(),
-            author_url: author_url.to_string(),
-            tags: tags.to_string(),
-            sensitive: fetched.sensitive,
-            media: vec![],
-            alias_keys: fetched.alias_cache_keys().to_vec(),
-        })
+    fetched.render_fields().map(|fields| CachedPost {
+        url: fetched.source_url.clone(),
+        caption: fetched.caption.clone(),
+        title: fields.title.to_string(),
+        content: fields.content.to_string(),
+        author: fields.author.to_string(),
+        author_url: fields.author_url.to_string(),
+        tags: fields.tags.to_string(),
+        sensitive: fetched.sensitive,
+        media: vec![],
+        alias_keys: fetched.alias_cache_keys().to_vec(),
+    })
 }
 
 pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
@@ -607,11 +605,13 @@ async fn url_media_inner(
             &format,
             &cached.caption,
             &cached.url,
-            &cached.author,
-            &cached.author_url,
-            &cached.title,
-            &cached.content,
-            &cached.tags,
+            x_media::site::CaptionFields {
+                author: &cached.author,
+                author_url: &cached.author_url,
+                title: &cached.title,
+                content: &cached.content,
+                tags: &cached.tags,
+            },
         );
         let items: Vec<MediaItemPayload> = cached
             .media
@@ -682,7 +682,7 @@ async fn url_media_inner(
                 // message through the same caption the media path would attach.
                 let text = fetched
                     .render_fields()
-                    .map(|(_, _, title, content, _)| x_media::site::compose_text(title, content))
+                    .map(|f| x_media::site::compose_text(f.title, f.content))
                     .unwrap_or_default();
                 let caption = fetched.caption_with(&format);
                 let caption =
@@ -700,7 +700,7 @@ async fn url_media_inner(
             if items.is_empty() {
                 let text = fetched
                     .render_fields()
-                    .map(|(_, _, title, content, _)| x_media::site::compose_text(title, content))
+                    .map(|f| x_media::site::compose_text(f.title, f.content))
                     .unwrap_or_default();
                 let caption = fetched.caption_with(&format);
                 let caption =

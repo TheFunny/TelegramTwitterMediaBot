@@ -29,6 +29,17 @@ impl Site for PixivSite {
         enabled()
     }
 
+    fn status_label(&self) -> String {
+        if !super::api::is_configured() {
+            "unconfigured"
+        } else if self.enabled() {
+            "on"
+        } else {
+            "disabled"
+        }
+        .to_string()
+    }
+
     fn cache_key(&self, url: &str) -> Option<String> {
         cache_key(url)
     }
@@ -386,7 +397,7 @@ mod tests {
         // it and is available through `{content}`.
         assert!(!fetched.caption.contains("一行说明"), "{}", fetched.caption);
         assert_eq!(
-            fetched.render_fields().unwrap().3,
+            fetched.render_fields().unwrap().content,
             "一行说明\n二行 链接 &amp; 结尾"
         );
         assert!(
