@@ -177,9 +177,11 @@ fn classify_download_error(err: FetchError) -> FallbackError {
         } => FallbackError::Retryable {
             delay_seconds: retry_after_secs as f64,
         },
-        FetchError::Http(_) | FetchError::Transient(_) => FallbackError::Retryable {
-            delay_seconds: retry_delay_seconds(0),
-        },
+        FetchError::Http(_) | FetchError::Transient(_) | FetchError::RiskControl { .. } => {
+            FallbackError::Retryable {
+                delay_seconds: retry_delay_seconds(0),
+            }
+        }
         FetchError::TooLarge => FallbackError::MediaTooLarge,
         e => FallbackError::Permanent {
             message: format!("download failed: {e}"),

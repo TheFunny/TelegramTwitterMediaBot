@@ -314,7 +314,10 @@ fn risk_control(code: &str) -> FetchError {
     if !RISK_CONTROL_LOGGED.swap(true, Ordering::Relaxed) {
         log::warn!("bilibili risk control ({code}); set BILIBILI_COOKIE if this persists");
     }
-    FetchError::Transient(format!("bilibili risk control ({code})"))
+    FetchError::RiskControl {
+        site: "bilibili",
+        code: code.to_string(),
+    }
 }
 
 static RISK_CONTROL_LOGGED: AtomicBool = AtomicBool::new(false);

@@ -110,8 +110,7 @@ pub(crate) fn classify_alert(site: &str, err: &x_media::site::FetchError) -> Opt
     use x_media::site::FetchError;
     match (site, err) {
         ("twitter", FetchError::Blocked) => Some(AlertKind::TwitterAuth),
-        ("bilibili", FetchError::Blocked) => Some(AlertKind::BilibiliRiskControl),
-        ("bilibili", FetchError::Transient(msg)) if msg.contains("risk control") => {
+        ("bilibili", FetchError::Blocked | FetchError::RiskControl { .. }) => {
             Some(AlertKind::BilibiliRiskControl)
         }
         _ => None,
@@ -287,8 +286,11 @@ mod tests {
             "{second}"
         );
 
-        // Bilibili -352 / -412 risk control uses the transient error path too.
-        let risk = FetchError::Transient("bilibili risk control (-352)".into());
+        // Bilibili -352 / -412 risk control uses the structured RiskControl variant.
+        let risk = FetchError::RiskControl {
+            site: "bilibili",
+            code: "-352".into(),
+        };
         assert!(
             tracker
                 .note_failure("bilibili", &risk, 200, false, false)

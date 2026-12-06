@@ -520,7 +520,10 @@ fn fetch_error_message(err: &x_media::site::FetchError) -> String {
         FetchError::Disabled { site } => {
             format!("{} support is disabled on this bot.", site_title(site))
         }
-        FetchError::RateLimited { .. } | FetchError::Transient(_) | FetchError::Http(_) => {
+        FetchError::RateLimited { .. }
+        | FetchError::RiskControl { .. }
+        | FetchError::Transient(_)
+        | FetchError::Http(_) => {
             "The source site is unavailable right now (tried 3 times). Try again later.".to_string()
         }
         FetchError::MediaPrep(_) => concat!(
@@ -1403,7 +1406,10 @@ mod tests {
         let ctx = stores.ctx(&sender);
 
         let mut tracker = crate::telemetry::AlertTracker::default();
-        let err = x_media::site::FetchError::Transient("bilibili risk control (-352)".into());
+        let err = x_media::site::FetchError::RiskControl {
+            site: "bilibili",
+            code: "-352".into(),
+        };
         for i in 0..2 {
             assert!(
                 tracker

@@ -110,7 +110,10 @@ pub fn cache_key(url: &str) -> Option<String> {
 /// API/auth errors, unparseable bodies and missing auth are not retried.
 pub fn is_retryable(err: &FetchError) -> bool {
     match err {
-        FetchError::Http(_) | FetchError::Transient(_) | FetchError::RateLimited { .. } => true,
+        FetchError::Http(_)
+        | FetchError::Transient(_)
+        | FetchError::RiskControl { .. }
+        | FetchError::RateLimited { .. } => true,
         FetchError::Pixiv(e) => pixiv_error_is_retryable(e),
         _ => false,
     }

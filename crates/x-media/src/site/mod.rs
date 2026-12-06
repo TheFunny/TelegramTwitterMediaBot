@@ -219,7 +219,10 @@ pub trait Site: Send + Sync {
     fn is_retryable(&self, err: &FetchError) -> bool {
         matches!(
             err,
-            FetchError::Http(_) | FetchError::Transient(_) | FetchError::RateLimited { .. }
+            FetchError::Http(_)
+                | FetchError::Transient(_)
+                | FetchError::RiskControl { .. }
+                | FetchError::RateLimited { .. }
         )
     }
     /// Extra headers for downloading this site's media (hotlink protection,

@@ -52,6 +52,11 @@ pub enum FetchError {
     /// these.
     #[error("transient: {0}")]
     Transient(String),
+    /// A retryable anti-bot / risk-control rejection (e.g. bilibili `-352` or
+    /// `412`). Separate from [`Self::Transient`] so callers such as telemetry
+    /// alerts can match it structurally instead of parsing error strings.
+    #[error("{site} risk control ({code})")]
+    RiskControl { site: &'static str, code: String },
     /// The source answered 429 *with* a `Retry-After` and named its own
     /// delay: [`super::fetch`] sleeps at least that long instead of guessing
     /// one (capped by [`MAX_RETRY_AFTER_SECS`] — the header is server-supplied
