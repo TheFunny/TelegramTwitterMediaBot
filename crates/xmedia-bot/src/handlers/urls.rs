@@ -145,13 +145,6 @@ fn dedupe_urls(urls: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Telegram Bot API only accepts multipart file uploads (`attach://...`) for
-/// `InputMediaVideo.thumbnail`, not remote HTTP(S) URLs; remote thumbnails are
-/// therefore omitted here so Telegram generates its own video preview cleanly.
-fn thumbnail_for(_media: &Media) -> Option<String> {
-    None
-}
-
 /// The link-cache snapshot of a freshly fetched post: its caption and raw
 /// render fields, with no media yet — the send fills in the Telegram file ids
 /// and persists the entry. `None` for a post that carries no render data
@@ -194,7 +187,10 @@ pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaIt
         Media::Video { .. } => MediaItemPayload::Video {
             media: media_ref,
             has_spoiler: sensitive,
-            thumbnail: thumbnail_for(media),
+            // Telegram Bot API only accepts multipart uploads (`attach://...`)
+            // for `InputMediaVideo.thumbnail`, not remote HTTP(S) URLs; omit it
+            // so Telegram generates its own preview cleanly.
+            thumbnail: None,
             fallback_url,
         },
         // Single animations route to SendAnimation in Task::from_items; when
@@ -333,33 +329,44 @@ pub(crate) enum PostSend {
     Suppressed,
 }
 
-/// Builds the send task from ready-made items, sharing the payload shape
-/// between the fresh-fetch, link-cache and `/test` paths.
-#[allow(clippy::too_many_arguments)]
-fn build_send_task(
-    chat_data: &ChatData,
+/// Delivery target for one URL pipeline invocation.
+#[derive(Clone, Copy)]
+struct SendTarget {
     chat_id: i64,
     reply_to_message_id: i64,
+    post_send: PostSend,
+}
+
+impl SendTarget {
+    fn reply_to(self) -> MessageId {
+        MessageId(self.reply_to_message_id as i32)
+    }
+}
+
+/// Builds the send task from ready-made items, sharing the payload shape
+/// between the fresh-fetch, link-cache and `/test` paths.
+fn build_send_task(
+    chat_data: &ChatData,
+    target: SendTarget,
     source_url: String,
     caption: String,
     items: Vec<MediaItemPayload>,
     cache_data: Option<CachedPost>,
-    post_send: PostSend,
 ) -> Task {
     // Notification ids stay set in both modes: a queued retry that
     // dead-letters should still tell the chat.
-    let (edit_before_forward, forward_channel_id) = match post_send {
+    let (edit_before_forward, forward_channel_id) = match target.post_send {
         PostSend::FromChat => (chat_data.edit_before_forward, chat_data.forward_channel_id),
         PostSend::Suppressed => (false, None),
     };
     Task::from_items(
         Delivery {
-            chat_id,
-            reply_to_message_id,
+            chat_id: target.chat_id,
+            reply_to_message_id: target.reply_to_message_id,
             edit_before_forward,
             forward_channel_id,
-            notify_chat_id: Some(chat_id),
-            notify_message_id: Some(reply_to_message_id),
+            notify_chat_id: Some(target.chat_id),
+            notify_message_id: Some(target.reply_to_message_id),
         },
         source_url,
         caption,
@@ -389,11 +396,16 @@ pub(crate) async fn url_media(
     // Shared with the pipeline: once the media types are known the indicator
     // switches from "typing" to "sending photo/video".
     let hint = parking_lot::Mutex::new(ActionHint::Typing);
+    let target = SendTarget {
+        chat_id,
+        reply_to_message_id,
+        post_send,
+    };
     run_with_chat_action(
         ctx.sender,
         chat_id,
         &hint,
-        url_media_inner(ctx, chat_id, reply_to_message_id, url, post_send, &hint),
+        url_media_inner(ctx, target, url, &hint),
     )
     .await;
 }
@@ -569,78 +581,139 @@ async fn settings_or_report(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn send_cached_post(
+    ctx: &AppContext<'_>,
+    target: SendTarget,
+    key: &str,
+    url: &str,
+    cached: CachedPost,
+    hint: &parking_lot::Mutex<ActionHint>,
+    started: std::time::Instant,
+) {
+    log::debug!("link cache hit for {key}");
+    let reply_to = target.reply_to();
+    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to).await else {
+        return;
+    };
+    // Cache keys are prefixed with the site id ("twitter:…"), matching the
+    // value a fresh fetch would read from Fetched::site_id.
+    let site = key.split(':').next().unwrap_or("");
+    let format = chat_data.format_for(site);
+    let caption = x_media::site::caption_from_fields(
+        &format,
+        &cached.caption,
+        &cached.url,
+        x_media::site::CaptionFields {
+            author: &cached.author,
+            author_url: &cached.author_url,
+            title: &cached.title,
+            content: &cached.content,
+            tags: &cached.tags,
+        },
+    );
+    let items: Vec<MediaItemPayload> = cached
+        .media
+        .iter()
+        .map(|m| cached_media_payload(m, cached.sensitive))
+        .collect();
+    *hint.lock() = ActionHint::for_items(&items);
+    let task = build_send_task(
+        &chat_data,
+        target,
+        cached.url.clone(),
+        caption,
+        items,
+        Some(cached),
+    );
+    dispatch_send(ctx, target.chat_id, reply_to, &task, url, started).await;
+}
+
+async fn send_fetched_post(
+    ctx: &AppContext<'_>,
+    target: SendTarget,
+    url: &str,
+    fetched: &x_media::site::Fetched,
+    hint: &parking_lot::Mutex<ActionHint>,
+    started: std::time::Instant,
+) {
+    crate::telemetry::note_fetch_success(fetched.site_id);
+    let reply_to = target.reply_to();
+    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to).await else {
+        return;
+    };
+    let format = chat_data.format_for(fetched.site_id);
+    let caption = fetched.caption_with(&format);
+    let items: Vec<MediaItemPayload> = fetched
+        .media
+        .iter()
+        .filter_map(|media| media_to_payload(media, fetched.sensitive))
+        .collect();
+    if items.is_empty() {
+        // A post with no sendable media is still a post: send its text through
+        // the same caption pipeline the media path would attach.
+        let text = fetched
+            .render_fields()
+            .map(|f| x_media::site::compose_text(f.title, f.content))
+            .unwrap_or_default();
+        let caption =
+            send::quote_long_caption(&caption, &text, ctx.config.caption_quote_text_chars);
+        send::send_text_post(
+            ctx,
+            target.chat_id,
+            target.reply_to_message_id,
+            caption.into_owned(),
+        )
+        .await;
+        return;
+    }
+    let cache_data = cached_snapshot(fetched);
+    *hint.lock() = ActionHint::for_items(&items);
+    let task = build_send_task(
+        &chat_data,
+        target,
+        fetched.source_url.clone(),
+        caption,
+        items,
+        cache_data,
+    );
+    // Hand the keep-alive temp dir (ugoira / bsky remux MP4) to the retry
+    // registry so queued retries can still read the local file after `fetched`
+    // drops. Shared (`Arc`), so concurrent duplicates hold their own ref.
+    if let Some(dir) = fetched.keep_alive() {
+        send::KEEP_ALIVE.lock().push(dir);
+    }
+    dispatch_send(ctx, target.chat_id, reply_to, &task, url, started).await;
+}
+
 async fn url_media_inner(
     ctx: &AppContext<'_>,
-    chat_id: i64,
-    reply_to_message_id: i64,
+    target: SendTarget,
     url: &str,
-    post_send: PostSend,
     hint: &parking_lot::Mutex<ActionHint>,
 ) {
-    let reply_to = MessageId(reply_to_message_id as i32);
+    let reply_to = target.reply_to();
     // Whole-link timer for the result lines: fetch (ugoira encode, HLS remux
     // included) + cache lookup + upload — the wait the user actually had.
     let started = std::time::Instant::now();
+    let cache_key = x_media::site::cache_key(url);
 
     // Link cache: a post sent before is re-sent from Telegram file ids —
     // no source-site request, no download, no upload. Keyed by the
     // normalized post id so x.com / fxtwitter / /photo/N variants collide.
-    if let Some(key) = x_media::site::cache_key(url)
-        && let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await
+    if let Some(key) = cache_key.as_deref()
+        && let Some(cached) = ctx.link_cache.get(key, ctx.config.link_cache_ttl).await
     {
-        log::debug!("link cache hit for {key}");
-        let Some(chat_data) = settings_or_report(ctx, chat_id, reply_to).await else {
-            return;
-        };
-        // Cache keys are prefixed with the site id ("twitter:…"), matching
-        // the value a fresh fetch would read from Fetched::site_id. The key
-        // came out of cache_key, so its prefix is a registered id by
-        // construction — splitting it off is the whole lookup.
-        let site = key.split(':').next().unwrap_or("");
-        let format = chat_data.format_for(site);
-        // One call for both: `caption_from_fields` returns the truncated
-        // built-in caption itself when the chat has no format for this site.
-        let caption = x_media::site::caption_from_fields(
-            &format,
-            &cached.caption,
-            &cached.url,
-            x_media::site::CaptionFields {
-                author: &cached.author,
-                author_url: &cached.author_url,
-                title: &cached.title,
-                content: &cached.content,
-                tags: &cached.tags,
-            },
-        );
-        let items: Vec<MediaItemPayload> = cached
-            .media
-            .iter()
-            .map(|m| cached_media_payload(m, cached.sensitive))
-            .collect();
-        // The indicator switches to "sending photo/video" once the kinds are
-        // known; `items` is moved into the task below.
-        *hint.lock() = ActionHint::for_items(&items);
-        let task = build_send_task(
-            &chat_data,
-            chat_id,
-            reply_to_message_id,
-            cached.url.clone(),
-            caption,
-            items,
-            Some(cached),
-            post_send,
-        );
-        dispatch_send(ctx, chat_id, reply_to, &task, url, started).await;
+        send_cached_post(ctx, target, key, url, cached, hint, started).await;
         return;
     }
 
-    log::debug!("fetching [key={}]", log_key(url));
+    let key_label = cache_key.as_deref().unwrap_or("<unsupported>");
+    log::debug!("fetching [key={key_label}]");
     log::trace!("fetching {}", super::log_escape(url));
     // One fetch per post at a time: a concurrent duplicate of this link waits
     // for *this* fetch instead of running its own.
-    let outcome = match x_media::site::cache_key(url) {
-        Some(key) => shared_fetch(&IN_FLIGHT_FETCHES, &key, || x_media::site::fetch(url)).await,
+    let outcome = match cache_key.as_deref() {
+        Some(key) => shared_fetch(&IN_FLIGHT_FETCHES, key, || x_media::site::fetch(url)).await,
         // A URL no site claims (reached only through `/test`): nothing to key
         // the sharing on, and the dispatcher answers without a request.
         None => std::sync::Arc::new(x_media::site::fetch(url).await),
@@ -648,86 +721,25 @@ async fn url_media_inner(
     match &*outcome {
         // Unsupported links are ignored silently (Python parity).
         Ok(None) => {
-            // The URL itself is user data, so only `trace` names the link;
-            // `debug` just records that the message was looked at.
             log::debug!("no site pattern matches the link; ignoring");
             log::trace!("no site pattern matches {}", super::log_escape(url));
         }
-        // Retries exhausted: notify the user (Rust-only requirement 3).
+        // Retries exhausted: notify the user.
         Err(e) => {
             let err_text = e.to_string();
-            let site = x_media::site::cache_key(url)
-                .and_then(|k| k.split(':').next().map(str::to_string))
-                .unwrap_or_else(|| "unknown".into());
-            crate::telemetry::record_fetch_error(&site, &err_text);
-            if let Some(alert) = crate::telemetry::note_fetch_failure(&site, e) {
+            let site = cache_key
+                .as_deref()
+                .and_then(|k| k.split(':').next())
+                .unwrap_or("unknown");
+            crate::telemetry::record_fetch_error(site, &err_text);
+            if let Some(alert) = crate::telemetry::note_fetch_failure(site, e) {
                 notify_admins_alert(ctx, &alert).await;
             }
-            log::error!(
-                "fetch [key={}]: {}",
-                log_key(url),
-                super::log_escape(&err_text)
-            );
-            let _ = reply(ctx.sender, chat_id, reply_to, fetch_error_message(e)).await;
+            log::error!("fetch [key={key_label}]: {}", super::log_escape(&err_text));
+            let _ = reply(ctx.sender, target.chat_id, reply_to, fetch_error_message(e)).await;
         }
         Ok(Some(fetched)) => {
-            crate::telemetry::note_fetch_success(fetched.site_id);
-            let Some(chat_data) = settings_or_report(ctx, chat_id, reply_to).await else {
-                return;
-            };
-            // Per-site caption format override (empty -> built-in caption).
-            let format = chat_data.format_for(fetched.site_id);
-            if fetched.media.is_empty() {
-                // A post with no media is still a post: its text goes out as a
-                // message through the same caption the media path would attach.
-                let text = fetched
-                    .render_fields()
-                    .map(|f| x_media::site::compose_text(f.title, f.content))
-                    .unwrap_or_default();
-                let caption = fetched.caption_with(&format);
-                let caption =
-                    send::quote_long_caption(&caption, &text, ctx.config.caption_quote_text_chars);
-                send::send_text_post(ctx, chat_id, reply_to.0 as i64, caption.into_owned()).await;
-                return;
-            }
-            let caption = fetched.caption_with(&format);
-            let cache_data = cached_snapshot(fetched);
-            let items: Vec<MediaItemPayload> = fetched
-                .media
-                .iter()
-                .filter_map(|media| media_to_payload(media, fetched.sensitive))
-                .collect();
-            if items.is_empty() {
-                let text = fetched
-                    .render_fields()
-                    .map(|f| x_media::site::compose_text(f.title, f.content))
-                    .unwrap_or_default();
-                let caption = fetched.caption_with(&format);
-                let caption =
-                    send::quote_long_caption(&caption, &text, ctx.config.caption_quote_text_chars);
-                send::send_text_post(ctx, chat_id, reply_to.0 as i64, caption.into_owned()).await;
-                return;
-            }
-            *hint.lock() = ActionHint::for_items(&items);
-            let task = build_send_task(
-                &chat_data,
-                chat_id,
-                reply_to_message_id,
-                fetched.source_url.clone(),
-                caption,
-                items,
-                cache_data,
-                post_send,
-            );
-            // Hand the keep-alive temp dir (ugoira / bsky remux MP4) to the
-            // retry registry: a queued retry runs after this function returns
-            // and the fetch's own TempDir is dropped, so without this the
-            // local file would be gone by the time the retry sends it. Shared
-            // (Arc), so a second send of the same post holds its own reference.
-            if let Some(dir) = fetched.keep_alive() {
-                send::KEEP_ALIVE.lock().push(dir);
-            }
-            dispatch_send(ctx, chat_id, reply_to, &task, url, started).await;
+            send_fetched_post(ctx, target, url, fetched, hint, started).await;
         }
     }
 }
@@ -1162,13 +1174,15 @@ mod tests {
 
         let with_chat = build_send_task(
             &chat,
-            1,
-            2,
+            SendTarget {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                post_send: PostSend::FromChat,
+            },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
             None,
-            PostSend::FromChat,
         );
         let Task::SendMediaSequence { meta, .. } = with_chat else {
             panic!("expected a media sequence task");
@@ -1178,13 +1192,15 @@ mod tests {
 
         let suppressed = build_send_task(
             &chat,
-            1,
-            2,
+            SendTarget {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                post_send: PostSend::Suppressed,
+            },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
             None,
-            PostSend::Suppressed,
         );
         let Task::SendMediaSequence { meta, .. } = suppressed else {
             panic!("expected a media sequence task");
@@ -1360,13 +1376,15 @@ mod tests {
 
         let task = build_send_task(
             &ChatData::default(),
-            1,
-            2,
+            SendTarget {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                post_send: PostSend::FromChat,
+            },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![payload],
             None,
-            PostSend::FromChat,
         );
         assert!(
             matches!(task, Task::SendAnimation { .. }),
