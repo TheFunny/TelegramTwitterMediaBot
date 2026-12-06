@@ -6,7 +6,7 @@ A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misske
 
 ## Features
 
-- **Multi-site media fetching**: Images, videos, and GIFs; automatically transcodes Pixiv ugoira and Bluesky HLS videos to MP4; sends Bilibili dynamic images/GIFs (cover image for embedded videos)
+- **Multi-site media fetching**: Images, videos, and GIFs; automatically transcodes Pixiv ugoira, Bluesky HLS, and Misskey WebM videos to MP4; sends Bilibili dynamic images/GIFs (cover image for embedded videos)
 - **Smart formatting & handling**: Splits media into batches of 10 and auto-compresses oversized photos; delivers text-only posts as HTML messages and collapses long post bodies into expandable blockquotes
 - **Inline mode & caching**: Supports `@bot <link>` inline queries (skips uncached media requiring a Referer or local transcoding); caches Telegram `file_id`s locally to re-send repeat links without re-fetching
 - **Forwarding & templates**: Bind a forward channel, edit captions before forwarding with reusable templates, and customize per-site caption formats
@@ -39,7 +39,7 @@ cargo run -p xmedia-bot
 
 ### Webhook Deployment
 
-`docker-compose.yml` bundles `nginx-proxy` + `acme-companion` and reads all instance values from `.env`. Telegram only accepts ports `443 / 80 / 88 / 8443`, and `WEBHOOK_SECRET_TOKEN` is required when `WEBHOOK=true`.
+`docker-compose.yml` bundles `nginx-proxy` + `acme-companion` and reads all instance values from `.env`. Telegram only accepts ports `443 / 80 / 88 / 8443`; `WEBHOOK_SECRET_TOKEN` is required when `WEBHOOK=true`, and a `/health` endpoint is exposed for health checks.
 
 - **With a domain**: Point a DNS A record to your server, set `VIRTUAL_HOST`, `WEBHOOK_URL`, and `ACME_HOST` in `.env`, and uncomment `ACME_HOST` in `docker-compose.yml` for automatic certificate issuance and renewal.
 
@@ -83,7 +83,8 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv refresh token; Pixiv is disabled when unset |
 | `TWITTER_AUTH_TOKEN` | — | Logged-in x.com `auth_token` cookie, used only for NSFW tweets |
 | `BILIBILI_COOKIE` | — | Full Bilibili cookie string (`SESSDATA=…; bili_jct=…`), needed only if egress IP stays risk-controlled (`-352`/412) |
-| `BOT_ADMIN` | — | Comma-separated admin chat IDs for start/stop notices and admin commands |
+| `BOT_ADMIN` | — | Comma-separated admin chat IDs for start/stop notices, auth/risk-control alerts, and admin commands |
+| `ALLOWED_USERS` / `ALLOWED_CHATS` | — | Optional comma-separated user/chat ID allowlists; open to all when both are unset, and admins are always allowed |
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | Edit-before-forward prompt expiry in seconds |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | Link cache expiry in seconds (7 days) |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | Collapse post body into a blockquote at or above this character count (`0` disables) |
@@ -118,9 +119,11 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `/test <link>` | Send media without forwarding or opening an edit prompt |
 | `/debug <link>` | Parse a link and preview metadata and caption without sending media |
 | `/clear_cache [link]` | Clear link cache (admin only; omit link to clear all) |
+| `/status` | Show runtime status: uptime, DB/queue/site states, and recent errors (admin only) |
+| `/recheck_pixiv` | Re-validate token and re-enable Pixiv (admin only) |
 | `/bot_dict` | Dump raw chat state for debugging (admin only) |
 
-> Link processing works in private chats only (groups get a hint to use private chat or inline mode; channels stay silent). Commands work in any chat.
+> Link processing works in private chats only (groups get a hint to use private chat or inline mode; channels stay silent). Commands work in any chat (modifying settings in groups requires group admin permission).
 
 ## Notes
 

@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **多平台媒体抓取**：支持图片、视频与 GIF；Pixiv ugoira 动图与 Bluesky HLS 视频自动转码为 MP4；Bilibili 动态支持图片/动图（内嵌视频发送封面）
+- **多平台媒体抓取**：支持图片、视频与 GIF；Pixiv ugoira 动图、Bluesky HLS 与 Misskey WebM 视频自动转码为 MP4；Bilibili 动态支持图片/动图（内嵌视频发送封面）
 - **智能排版与处理**：多图按每批 10 张发送，超限图片自动压缩；纯文字帖以 HTML 文本发送，长正文自动收起为可折叠引用块
 - **内联模式与缓存**：支持 `@bot <链接>` 内联发送（需 Referer 或本地转码的媒体在未缓存时跳过）；发送成功后缓存 Telegram `file_id`，重复链接直接本地重发
 - **频道转发与模板**：支持绑定转发频道、转发前编辑 caption、套用自定义模板，以及按站点自定义 caption 格式
@@ -39,7 +39,7 @@ cargo run -p xmedia-bot
 
 ### Webhook 部署
 
-`docker-compose.yml` 内置 `nginx-proxy` + `acme-companion`，实例配置统一写在 `.env` 中，Telegram 仅支持 `443 / 80 / 88 / 8443` 端口，开启 `WEBHOOK=true` 时须设置 `WEBHOOK_SECRET_TOKEN`。
+`docker-compose.yml` 内置 `nginx-proxy` + `acme-companion`，实例配置统一写在 `.env` 中，Telegram 仅支持 `443 / 80 / 88 / 8443` 端口，开启 `WEBHOOK=true` 时须设置 `WEBHOOK_SECRET_TOKEN`，并同时暴露 `/health` 健康检查接口。
 
 - **域名部署**：将 DNS A 记录指向服务器；在 `.env` 设置 `VIRTUAL_HOST`、`WEBHOOK_URL` 与 `ACME_HOST`，并取消 `docker-compose.yml` 中 `ACME_HOST` 行注释即可自动签发和续期证书。
 
@@ -83,7 +83,8 @@ cargo run -p xmedia-bot
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv 刷新令牌；未设置则禁用 Pixiv |
 | `TWITTER_AUTH_TOKEN` | — | x.com 登录态 Cookie `auth_token`，仅用于获取 NSFW 推文 |
 | `BILIBILI_COOKIE` | — | B 站完整 Cookie 串（`SESSDATA=…; bili_jct=…`），仅出口 IP 持续风控（`-352`/412）时需要 |
-| `BOT_ADMIN` | — | 管理员聊天 ID（逗号分隔），用于接收启停通知与管理员命令 |
+| `BOT_ADMIN` | — | 管理员聊天 ID（逗号分隔），用于接收启停通知、风控/鉴权告警与管理员命令 |
+| `ALLOWED_USERS` / `ALLOWED_CHATS` | — | 允许使用机器人的用户 ID / 聊天 ID 白名单（逗号分隔）；两者均未设置时不限制，管理员始终不受限制 |
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | 转发前编辑提示的过期时间（秒） |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | 链接缓存过期时间（秒，默认 7 天） |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | 正文达到该字符数时用可折叠引用块展示，`0` 关闭 |
@@ -118,9 +119,11 @@ cargo run -p xmedia-bot
 | `/test <链接>` | 发送媒体但不触发频道转发或编辑提示 |
 | `/debug <链接>` | 仅解析链接并返回元数据与 caption 预览，不发送媒体 |
 | `/clear_cache [链接]` | 清空链接缓存（仅管理员；省略链接清空全部） |
+| `/status` | 查看运行状态：运行时长、DB/队列/站点状态与近期错误（仅管理员） |
+| `/recheck_pixiv` | 重新校验令牌并重新启用 Pixiv（仅管理员） |
 | `/bot_dict` | 查看当前聊天状态（调试用，仅管理员） |
 
-> 链接解析仅在私聊生效（群聊会提示使用私聊或内联模式，频道静默）；命令在任意聊天可用。
+> 链接解析仅在私聊生效（群聊会提示使用私聊或内联模式，频道静默）；命令在任意聊天可用（群聊中修改配置需群管理员权限）。
 
 ## 备注
 
