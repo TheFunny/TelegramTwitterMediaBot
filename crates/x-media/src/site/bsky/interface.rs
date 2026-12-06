@@ -28,6 +28,10 @@ impl Site for BskySite {
     fn fetch_inline_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
         Box::pin(async move { fetch_inline_from_url(url).await })
     }
+
+    fn media_host_suffixes(&self) -> &'static [&'static str] {
+        &["bsky.app"]
+    }
 }
 
 pub static PATTERN: LazyLock<Regex> = LazyLock::new(|| {

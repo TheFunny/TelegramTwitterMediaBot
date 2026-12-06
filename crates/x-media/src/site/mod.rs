@@ -228,6 +228,10 @@ pub trait Site: Send + Sync {
     fn media_headers(&self, _url: &str) -> Option<Vec<(&'static str, String)>> {
         None
     }
+    /// Allowed CDN domain suffixes for downloading this site's media (exact
+    /// host or subdomain match). Keeps downloads inside known site CDNs
+    /// without hardcoding site knowledge in `download.rs`.
+    fn media_host_suffixes(&self) -> &'static [&'static str];
     /// Whether an inline cache-miss query can fetch URLs Telegram can serve
     /// directly without site headers or local transcoding.
     fn supports_inline_fetch(&self) -> bool {

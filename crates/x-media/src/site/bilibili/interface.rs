@@ -119,6 +119,10 @@ impl Site for BilibiliSite {
     fn fetch_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
         Box::pin(async move { fetch_from_url(url).await })
     }
+
+    fn media_host_suffixes(&self) -> &'static [&'static str] {
+        &["hdslb.com", "bilivideo.com", "bilivideo.cn"]
+    }
 }
 
 /// Every supported link form, with the dynamic id in group 1: the direct

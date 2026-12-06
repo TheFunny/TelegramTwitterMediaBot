@@ -56,6 +56,10 @@ impl Site for PixivSite {
         media_headers(url)
     }
 
+    fn media_host_suffixes(&self) -> &'static [&'static str] {
+        &["pximg.net"]
+    }
+
     fn supports_inline_fetch(&self) -> bool {
         false
     }

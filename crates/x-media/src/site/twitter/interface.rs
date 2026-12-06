@@ -32,6 +32,10 @@ impl Site for TwitterSite {
     fn fetch_from_url<'a>(&'a self, url: &'a str) -> SiteFuture<'a, Fetched> {
         Box::pin(async move { fetch_from_url(url).await })
     }
+
+    fn media_host_suffixes(&self) -> &'static [&'static str] {
+        &["twimg.com"]
+    }
 }
 
 pub static PATTERN: LazyLock<Regex> = LazyLock::new(|| {

@@ -4,8 +4,9 @@
 //! body in memory ([`download_media_limited`]) and a large one written as it
 //! arrives ([`download_media_to_file`]).
 //!
-//! Site-specific headers come from each adapter's `Site::media_headers`; no
-//! code here knows about a particular site.
+//! Site-specific headers and CDN host suffixes come from each adapter's
+//! `Site::media_headers` and `Site::media_host_suffixes`; no code here knows
+//! about a particular site.
 
 use super::{FetchError, SITES};
 use std::sync::LazyLock;
@@ -177,27 +178,24 @@ fn is_local_name(name: &str) -> bool {
     name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
 }
 
-/// Media is fetched only from the CDN families used by the site adapters.
-/// IP literals are rejected as well: a public IP is not a member of that
-/// allowlist, and accepting one would turn the bot into a generic proxy.
+fn host_matches_suffix(name: &str, suffix: &str) -> bool {
+    name == suffix
+        || name
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Media is fetched only from the CDN families declared by the registered site
+/// adapters ([`super::Site::media_host_suffixes`]). IP literals are rejected as
+/// well: a public IP is not a member of that allowlist, and accepting one would
+/// turn the bot into a generic proxy.
 fn media_host_allowed(name: &str) -> bool {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name == "misskey.io"
-        || name.ends_with(".misskey.io")
-        || name == "misskeyusercontent.jp"
-        || name.ends_with(".misskeyusercontent.jp")
-        || name == "bsky.app"
-        || name.ends_with(".bsky.app")
-        || name == "twimg.com"
-        || name.ends_with(".twimg.com")
-        || name == "pximg.net"
-        || name.ends_with(".pximg.net")
-        || name == "hdslb.com"
-        || name.ends_with(".hdslb.com")
-        || name == "bilivideo.com"
-        || name.ends_with(".bilivideo.com")
-        || name == "bilivideo.cn"
-        || name.ends_with(".bilivideo.cn")
+    SITES.iter().any(|site| {
+        site.media_host_suffixes()
+            .iter()
+            .any(|suffix| host_matches_suffix(&name, suffix))
+    })
 }
 
 fn media_url_allowed(url: &url::Url) -> bool {
@@ -345,6 +343,7 @@ mod tests {
             "https://prompt.localhost/x",
             "https://printer.local/x",
             "https://example.com/a",
+            "https://evilpximg.net/a",
             "https://evil.pximg.net.attacker.example/a",
             "https://evil.bilivideo.com.attacker.example/a",
             "file:///etc/passwd",
