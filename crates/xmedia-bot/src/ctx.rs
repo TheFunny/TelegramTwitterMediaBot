@@ -40,6 +40,24 @@ impl<'a> AppContext<'a> {
             config: &CONFIG,
         }
     }
+
+    /// Broadcasts a plain text notification to every configured admin id.
+    pub async fn notify_admins(&self, text: &str) {
+        for &admin_id in &self.config.admin_ids {
+            if let Err(err) = self
+                .sender
+                .send_message(
+                    teloxide::types::ChatId(admin_id),
+                    text.to_string(),
+                    None,
+                    None,
+                )
+                .await
+            {
+                log::warn!("failed to send admin notice to {admin_id}: {err}");
+            }
+        }
+    }
 }
 
 /// The URL/queue workers' context: `'static` because `tokio::spawn`ed closures

@@ -301,7 +301,7 @@ impl Task {
                 continue;
             }
             let media = item_url(item);
-            if !media.starts_with("http://") && !media.starts_with("https://") {
+            if !is_http_url(media) {
                 out.push(std::path::PathBuf::from(media));
             }
         }
@@ -331,10 +331,16 @@ fn kind_of_item(item: &MediaItemPayload) -> CachedMediaKind {
     }
 }
 
+/// Returns true when `value` is an `http://` or `https://` URL (as opposed to
+/// a local filesystem path).
+pub(crate) fn is_http_url(value: &str) -> bool {
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
 /// A cache entry may replay a remote source URL. Local temp paths disappear
 /// when the task settles and must never be persisted as a source.
 pub(super) fn replayable_cache_url(media: &str) -> String {
-    if media.starts_with("http://") || media.starts_with("https://") {
+    if is_http_url(media) {
         media.to_string()
     } else {
         String::new()

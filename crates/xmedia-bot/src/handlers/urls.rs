@@ -169,14 +169,14 @@ pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaIt
     // Only adapter-produced temp files may be non-HTTP. A bare path from an
     // upstream JSON field must never reach InputFile::file().
     let is_local_temp = x_media::is_own_temp_file(std::path::Path::new(url));
-    if !url.starts_with("http://") && !url.starts_with("https://") && !is_local_temp {
+    if !crate::send::is_http_url(url) && !is_local_temp {
         log::warn!("dropping media with a non-URL upstream path");
         return None;
     }
     let media_ref = MediaRef::Source(url.to_string());
     let fallback_url = media
         .smaller_url()
-        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .filter(|url| crate::send::is_http_url(url))
         .map(str::to_string);
     Some(match media {
         Media::Illustration { .. } => MediaItemPayload::Photo {
@@ -547,18 +547,6 @@ fn site_title(site: &str) -> String {
     }
 }
 
-async fn notify_admins_alert(ctx: &AppContext<'_>, alert: &str) {
-    for &admin_id in &ctx.config.admin_ids {
-        if let Err(err) = ctx
-            .sender
-            .send_message(ChatId(admin_id), alert.to_string(), None, None)
-            .await
-        {
-            log::warn!("failed to send admin alert to {admin_id}: {err}");
-        }
-    }
-}
-
 /// The chat's settings, or `None` after telling the user the send was dropped
 /// because they could not be read. Falling back to defaults silently dropped
 /// the chat's channel forward / edit-before-forward, and wrote those defaults
@@ -736,7 +724,7 @@ async fn url_media_inner(
                 .unwrap_or("unknown");
             crate::telemetry::record_fetch_error(site, &err_text);
             if let Some(alert) = crate::telemetry::note_fetch_failure(site, e) {
-                notify_admins_alert(ctx, &alert).await;
+                ctx.notify_admins(&alert).await;
             }
             log::error!("fetch [key={key_label}]: {}", super::log_escape(&err_text));
             let _ = reply(ctx.sender, target.chat_id, reply_to, fetch_error_message(e)).await;
@@ -1420,7 +1408,7 @@ mod tests {
         let alert = tracker
             .note_failure("bilibili", &err, 1_003, false, false)
             .expect("3rd failure produces admin alert");
-        notify_admins_alert(&ctx, &alert).await;
+        ctx.notify_admins(&alert).await;
 
         assert_eq!(sender.messages().len(), 2);
         assert!(

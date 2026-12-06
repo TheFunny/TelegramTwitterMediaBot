@@ -83,12 +83,12 @@ pub async fn start_url_workers() {
 /// `(running, queued_jobs)` for `/status` and `/health`.
 pub fn status() -> (bool, usize) {
     let running = !URL_STOP.load(std::sync::atomic::Ordering::Relaxed);
-    let queued = URL_JOBS
-        .lock()
-        .as_ref()
-        .map(|tx| tx.max_capacity().saturating_sub(tx.capacity()))
-        .unwrap_or(0);
-    (running && URL_JOBS.lock().is_some(), queued)
+    let jobs = URL_JOBS.lock();
+    let (has_channel, queued) = match jobs.as_ref() {
+        Some(tx) => (true, tx.max_capacity().saturating_sub(tx.capacity())),
+        None => (false, 0),
+    };
+    (running && has_channel, queued)
 }
 
 /// Stops the URL workers: sets the stop flag, drops the job channel (so

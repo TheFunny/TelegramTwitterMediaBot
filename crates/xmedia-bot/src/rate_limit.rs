@@ -158,6 +158,13 @@ pub async fn acquire_global(n: f64) {
     GLOBAL_LIMITER.acquire(n).await;
 }
 
+/// Waits for `n` messages' worth of both the per-chat bucket and the bot-wide
+/// budget.
+pub async fn acquire_chat_and_global(chat_id: i64, n: f64) {
+    limiter_for(chat_id).acquire(n).await;
+    acquire_global(n).await;
+}
+
 /// Per-user fetch buckets, created on first uncached fetch.
 static USER_FETCH_LIMITERS: LazyLock<Mutex<HashMap<i64, Arc<TokenBucket>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

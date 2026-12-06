@@ -104,9 +104,7 @@ fn sweep_temp_dir(dir: &std::path::Path, older_than: Duration) -> usize {
     removed
 }
 
-#[tokio::main]
-async fn main() {
-    dotenv().ok();
+fn init_logging() {
     // Without RUST_LOG nothing at all was logged (env_logger falls back to
     // `error`), so a deployment that forgot the variable looked like a bot
     // with no logs; and at `debug` the HTTP client's own lines (hyper_util,
@@ -122,33 +120,9 @@ async fn main() {
     pretty_env_logger::formatted_timed_builder()
         .parse_filters(&filter)
         .init();
-    log::info!("Starting bot");
+}
 
-    // Temp media (downloaded files, ugoira/remux dirs) is cleaned up by
-    // `TempDir`/`NamedTempFile` on drop — which a killed process never runs.
-    // Without this sweep every hard restart left its downloads behind (up to
-    // hundreds of MB each) and nothing could tell them apart from a live
-    // process's files or from anything else in the OS temp dir. See
-    // [`sweep_temp_dir`] for why the age gate makes that safe.
-    let orphans = sweep_temp_dir(&std::env::temp_dir(), ORPHAN_TEMP_AGE);
-    if orphans > 0 {
-        log::info!("swept {orphans} orphaned temp file(s) from a previous run");
-    }
-
-    let bot = Bot::from_env();
-    // Force the queue workers' shared Bot to initialize now so a missing
-    // token fails at startup, not on the first queued task.
-    let _ = &*send::BOT;
-
-    // Register the command list with Telegram (client `/` menu).
-    if let Err(e) = handlers::register_commands(&bot).await {
-        log::warn!("failed to register commands: {e}");
-    }
-    match bot.get_me().await {
-        Ok(me) => handlers::set_bot_username(me.username().to_string()),
-        Err(e) => log::warn!("failed to fetch bot username: {e}"),
-    }
-
+fn log_effective_config() {
     // The effective tunables, so an operator can see what the process actually
     // resolved (a mistyped DATA_DIR or a forgotten TTL override is otherwise
     // invisible until it bites). The proxy URL is never printed — it may embed
@@ -177,47 +151,31 @@ async fn main() {
             CONFIG.allowed_chats.len()
         );
     }
+}
 
-    // Site login validation before startup repair so invalid credentials
-    // disable failing sites before any queued task is re-fetched.
+/// Site login validation before startup repair so invalid credentials disable
+/// failing sites before any queued task is re-fetched.
+async fn validate_sites(ctx: &crate::ctx::AppContext<'_>) {
     let failures = site::validate_all().await;
     if failures.is_empty() {
         log::info!("site logins validated");
-    } else {
-        for (site_id, message) in &failures {
-            log::error!("{site_id} login failed: {message}");
-            for &admin in &CONFIG.admin_ids {
-                let _ = bot
-                    .send_message(ChatId(admin), format!("{site_id} login failed: {message}"))
-                    .await;
-            }
-        }
+        return;
     }
-
-    // Background tasks: URL workers + periodic sweep + non-blocking queue
-    // bootstrap (repairs lost local media concurrently with bounded timeouts
-    // before starting queue workers, so webhook port binding is never delayed).
-    handlers::start_url_workers().await;
-    log::info!("url workers started");
-
-    log::info!(
-        "edit-expiry sweep: every {}s, ttl {}",
-        SWEEP_INTERVAL.as_secs(),
-        CONFIG.edit_message_ttl.as_secs()
-    );
-    let (stop_tx, stop_rx) = watch::channel(false);
-    {
-        let bot = bot.clone();
-        let sweep_stop = stop_rx.clone();
-        tokio::spawn(async move {
-            periodic_sweep(crate::ctx::AppContext::from_statics(&bot), sweep_stop).await;
-        });
+    for (site_id, message) in &failures {
+        let notice = format!("{site_id} login failed: {message}");
+        log::error!("{notice}");
+        ctx.notify_admins(&notice).await;
     }
-    let mut bootstrap_stop = stop_rx.clone();
-    let queue_bootstrap = tokio::spawn(async move {
+}
+
+/// Non-blocking queue bootstrap: repairs lost local media concurrently with
+/// bounded timeouts before starting queue workers, so webhook port binding is
+/// never delayed.
+fn spawn_queue_bootstrap(mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let repair_result = tokio::select! {
             biased;
-            _ = bootstrap_stop.changed() => return,
+            _ = stop.changed() => return,
             res = handlers::repair_lost_local_media(&CONTEXT) => res,
         };
         match repair_result {
@@ -230,7 +188,7 @@ async fn main() {
                 return;
             }
         }
-        if *bootstrap_stop.borrow() {
+        if *stop.borrow() {
             return;
         }
         TASK_QUEUE
@@ -241,8 +199,10 @@ async fn main() {
             .await;
         QUEUE_STATE.store(QUEUE_STATE_READY, Ordering::Relaxed);
         log::info!("task queue worker started");
-    });
+    })
+}
 
+async fn run_dispatcher(bot: &Bot) {
     let handler = dptree::entry()
         .branch(Update::filter_message().branch(endpoint(handlers::message_handler)))
         .branch(Update::filter_inline_query().branch(endpoint(handlers::inline_query_handler)))
@@ -315,22 +275,26 @@ async fn main() {
             )
             .await;
     }
+}
 
-    // Graceful stop (Ctrl+C / SIGTERM): stop the queue first so no new
-    // persistent task is leased while the URL workers drain. The two drains
-    // share the bounded shutdown budget; URL work may legitimately outlive it,
-    // but the queue must not be left running until process exit.
+/// Graceful stop (Ctrl+C / SIGTERM): stop the queue first so no new persistent
+/// task is leased while the URL workers drain. The two drains share the bounded
+/// shutdown budget; URL work may legitimately outlive it, but the queue must
+/// not be left running until process exit.
+async fn graceful_shutdown(
+    ctx: &crate::ctx::AppContext<'_>,
+    stop_tx: watch::Sender<bool>,
+    queue_bootstrap: tokio::task::JoinHandle<()>,
+) {
     log::info!("Stopping bot");
-    const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     let shutdown = async {
         QUEUE_STATE.store(QUEUE_STATE_STOPPED, Ordering::Relaxed);
         let _ = stop_tx.send(true);
         let _ = queue_bootstrap.await;
         TASK_QUEUE.stop().await;
         handlers::stop_url_workers().await;
-        for &admin in &CONFIG.admin_ids {
-            let _ = bot.send_message(ChatId(admin), "Shutting down...").await;
-        }
+        ctx.notify_admins("Shutting down...").await;
     };
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown)
         .await
@@ -340,6 +304,63 @@ async fn main() {
     } else {
         log::info!("Bot stopped");
     }
+}
+
+#[tokio::main]
+async fn main() {
+    dotenv().ok();
+    init_logging();
+    log::info!("Starting bot");
+
+    // Temp media (downloaded files, ugoira/remux dirs) is cleaned up by
+    // `TempDir`/`NamedTempFile` on drop — which a killed process never runs.
+    // Without this sweep every hard restart left its downloads behind (up to
+    // hundreds of MB each) and nothing could tell them apart from a live
+    // process's files or from anything else in the OS temp dir. See
+    // [`sweep_temp_dir`] for why the age gate makes that safe.
+    let orphans = sweep_temp_dir(&std::env::temp_dir(), ORPHAN_TEMP_AGE);
+    if orphans > 0 {
+        log::info!("swept {orphans} orphaned temp file(s) from a previous run");
+    }
+
+    let bot = Bot::from_env();
+    // Force the queue workers' shared Bot to initialize now so a missing
+    // token fails at startup, not on the first queued task.
+    let _ = &*send::BOT;
+    let ctx = crate::ctx::AppContext::from_statics(&bot);
+
+    // Register the command list with Telegram (client `/` menu).
+    if let Err(e) = handlers::register_commands(&bot).await {
+        log::warn!("failed to register commands: {e}");
+    }
+    match bot.get_me().await {
+        Ok(me) => handlers::set_bot_username(me.username().to_string()),
+        Err(e) => log::warn!("failed to fetch bot username: {e}"),
+    }
+
+    log_effective_config();
+    validate_sites(&ctx).await;
+
+    handlers::start_url_workers().await;
+    log::info!("url workers started");
+
+    log::info!(
+        "edit-expiry sweep: every {}s, ttl {}",
+        SWEEP_INTERVAL.as_secs(),
+        CONFIG.edit_message_ttl.as_secs()
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    {
+        let bot = bot.clone();
+        let sweep_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            periodic_sweep(crate::ctx::AppContext::from_statics(&bot), sweep_stop).await;
+        });
+    }
+    let queue_bootstrap = spawn_queue_bootstrap(stop_rx);
+
+    run_dispatcher(&bot).await;
+    graceful_shutdown(&ctx, stop_tx, queue_bootstrap).await;
 }
 
 /// How often [`periodic_sweep`] runs.

@@ -2,7 +2,7 @@
 //! URL / local path), the per-kind `InputMedia` builders and the media-group
 //! assembly with its caption rule.
 
-use super::{MediaItemPayload, MediaRef};
+use super::{MediaItemPayload, MediaRef, is_http_url};
 use teloxide::types::{
     InputFile, InputMedia, InputMediaAnimation, InputMediaPhoto, InputMediaVideo, ParseMode,
 };
@@ -18,7 +18,7 @@ pub(super) fn item_url(item: &MediaItemPayload) -> &str {
 /// Remote http(s) URLs are handed to Telegram to fetch; everything else
 /// (e.g. a locally encoded ugoira MP4) is uploaded directly.
 pub(super) fn input_file_for(media: &str) -> Result<InputFile, String> {
-    if media.starts_with("http://") || media.starts_with("https://") {
+    if is_http_url(media) {
         let url = url::Url::parse(media).map_err(|e| format!("invalid media URL: {e}"))?;
         Ok(InputFile::url(url))
     } else if !std::path::Path::new(media).exists() {
@@ -88,9 +88,7 @@ pub(super) fn media_from(
     // attached because Telegram Bot API rejects remote HTTP(S) URLs on
     // `InputMediaVideo.thumbnail`.
     match (item.thumbnail_url(), media) {
-        (Some(thumb), InputMedia::Video(video))
-            if !thumb.starts_with("http://") && !thumb.starts_with("https://") =>
-        {
+        (Some(thumb), InputMedia::Video(video)) if !is_http_url(thumb) => {
             Ok(InputMedia::Video(video.thumbnail(input_file_for(thumb)?)))
         }
         (_, media) => Ok(media),

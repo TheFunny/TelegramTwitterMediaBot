@@ -362,7 +362,7 @@ pub(super) async fn prepare_upload_item(
     // or shrink — upload the file directly. The send is a multipart upload,
     // so the only remaining failure is an upload-cap error, which is
     // permanent (a video cannot be re-encoded here).
-    if !media_url.starts_with("http://") && !media_url.starts_with("https://") {
+    if !super::is_http_url(media_url) {
         let path = std::path::Path::new(media_url);
         let size = tokio::fs::metadata(path)
             .await
