@@ -454,8 +454,7 @@ impl Post {
     }
 
     pub fn from_json(raw_json: &str, id: String) -> Result<Self, FetchError> {
-        let json: serde_json::Value = serde_json::from_str(raw_json).map_err(FetchError::Json)?;
-        let json: model::Info = serde_json::from_value(json).map_err(FetchError::Json)?;
+        let json: model::Info = serde_json::from_str(raw_json).map_err(FetchError::Json)?;
         match json.thread {
             model::Thread::Post { post } => {
                 let text = post.record.text;
