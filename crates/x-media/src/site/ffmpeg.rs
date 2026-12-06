@@ -1,10 +1,12 @@
-//! Shared `ffmpeg` availability probe, bounded execution, and duration probing
-//! used by the pixiv ugoira encoder, bsky HLS remuxer, and misskey WebM
-//! transcoder.
+//! Shared `ffmpeg` availability probe, bounded execution, concat path
+//! escaping, duration probing, and 50 MiB bitrate fitting used by the pixiv
+//! ugoira encoder, bsky HLS remuxer, and misskey WebM transcoder.
 
+use std::path::Path;
+use std::process::{Child, ExitStatus};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether a usable `ffmpeg` binary is on PATH (probed once). Shared by the
 /// pixiv ugoira encoder, the bsky HLS remuxer, and the misskey WebM transcoder.
@@ -24,6 +26,60 @@ static FFMPEG_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 /// above 50 MB). Local encodes/remuxes target staying within this cap.
 pub(crate) const MAX_TELEGRAM_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Video filter ensuring even pixel dimensions required by `libx264`/`yuv420p`.
+pub(crate) const EVEN_DIMENSIONS_VF: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+
+/// Escapes a filesystem path for single-quoted entries in an `ffmpeg` concat
+/// demuxer list (`file '...'`).
+pub(crate) fn escape_concat_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "'\\''")
+}
+
+/// Computes a target video bitrate (kbps) to fit `duration_secs` within
+/// `target_bytes` after reserving `audio_kbps`, clamped to `[min_kbps, max_kbps]`.
+pub(crate) fn target_video_bitrate_kbps(
+    duration_secs: f64,
+    target_bytes: u64,
+    audio_kbps: f64,
+    min_kbps: u64,
+    max_kbps: u64,
+) -> u64 {
+    let duration = duration_secs.max(0.1);
+    let total_kbps = (target_bytes as f64 * 8.0) / duration / 1000.0;
+    ((total_kbps - audio_kbps).floor().max(0.0) as u64).clamp(min_kbps, max_kbps)
+}
+
+/// Returns `(-b:v, -maxrate, -bufsize)` values for a target bitrate in kbps.
+pub(crate) fn bitrate_args(kbps: u64) -> [String; 3] {
+    [
+        format!("{kbps}k"),
+        format!("{}k", kbps * 5 / 4),
+        format!("{}k", kbps * 2),
+    ]
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("ffmpeg wait failed: {e}"))?
+        {
+            Some(status) => return Ok(status),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ffmpeg exceeded {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(poll_interval),
+        }
+    }
+}
+
 /// Runs `ffmpeg` with stdout/stderr discarded and enforces a hard `timeout`.
 pub(crate) fn run_ffmpeg(args: &[&str], timeout: Duration) -> Result<(), String> {
     let mut child = std::process::Command::new("ffmpeg")
@@ -32,32 +88,17 @@ pub(crate) fn run_ffmpeg(args: &[&str], timeout: Duration) -> Result<(), String>
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child
-            .try_wait()
-            .map_err(|e| format!("ffmpeg wait failed: {e}"))?
-        {
-            Some(status) => {
-                if !status.success() {
-                    return Err(format!("ffmpeg exited with {status}"));
-                }
-                return Ok(());
-            }
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("ffmpeg exceeded {}s", timeout.as_secs()));
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
+    let status = wait_child_with_timeout(&mut child, timeout, Duration::from_millis(50))?;
+    if !status.success() {
+        return Err(format!("ffmpeg exited with {status}"));
     }
+    Ok(())
 }
 
 /// Probes the media duration (seconds) using `ffmpeg -nostdin -i <path>`.
 /// `Dockerfile` ships only `ffmpeg` (not `ffprobe`), so we parse `Duration:`
 /// from `ffmpeg`'s stderr directly.
-pub(crate) fn probe_duration_secs_ffmpeg(path: &std::path::Path) -> Option<f64> {
+pub(crate) fn probe_duration_secs_ffmpeg(path: &Path) -> Option<f64> {
     use std::io::Read;
     let mut child = std::process::Command::new("ffmpeg")
         .args(["-nostdin", "-i", &path.to_string_lossy()])
@@ -66,18 +107,12 @@ pub(crate) fn probe_duration_secs_ffmpeg(path: &std::path::Path) -> Option<f64> 
         .spawn()
         .ok()?;
     let stderr = child.stderr.take()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        match child.try_wait().ok()? {
-            Some(_) => break,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
+    wait_child_with_timeout(
+        &mut child,
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+    )
+    .ok()?;
     let mut buf = Vec::new();
     stderr.take(65_536).read_to_end(&mut buf).ok()?;
     parse_ffmpeg_duration_secs(&String::from_utf8_lossy(&buf))
@@ -129,5 +164,30 @@ mod tests {
 
         assert_eq!(parse_ffmpeg_duration_secs("  Duration: N/A"), None);
         assert_eq!(parse_ffmpeg_duration_secs("  Duration: 00:00:00.00"), None);
+    }
+
+    #[test]
+    fn escapes_single_quotes_in_concat_paths() {
+        assert_eq!(
+            escape_concat_path(Path::new("/tmp/a'b/seg.ts")),
+            "/tmp/a'\\''b/seg.ts"
+        );
+    }
+
+    #[test]
+    fn bitrate_calculation_respects_bounds_and_audio_reserve() {
+        assert_eq!(
+            target_video_bitrate_kbps(100.0, 44 * 1024 * 1024, 96.0, 150, 15_000),
+            3594
+        );
+        assert_eq!(
+            target_video_bitrate_kbps(0.01, 45 * 1024 * 1024, 0.0, 200, 20_000),
+            20_000
+        );
+        assert_eq!(
+            target_video_bitrate_kbps(100_000.0, 44 * 1024 * 1024, 96.0, 150, 15_000),
+            150
+        );
+        assert_eq!(bitrate_args(1000), ["1000k", "1250k", "2000k"]);
     }
 }

@@ -309,6 +309,25 @@ pub async fn download_media_to_file(
     Ok(total)
 }
 
+/// Streams `url` directly into a newly created temp file carrying
+/// [`crate::TEMP_FILE_PREFIX`] and `suffix`, returning the temp file handle
+/// once the transfer completes within `max_bytes`.
+pub(crate) async fn download_to_temp_file(
+    url: &str,
+    suffix: &str,
+    max_bytes: u64,
+) -> Result<tempfile::NamedTempFile, FetchError> {
+    let file = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .suffix(suffix)
+        .tempfile()
+        .map_err(FetchError::Io)?;
+    let mut out = tokio::fs::File::from_std(file.as_file().try_clone().map_err(FetchError::Io)?);
+    download_media_to_file(url, max_bytes, &mut out).await?;
+    drop(out);
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

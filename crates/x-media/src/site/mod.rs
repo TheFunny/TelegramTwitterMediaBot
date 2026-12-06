@@ -25,11 +25,12 @@ pub use caption::{
     CaptionFields, FORMAT_PLACEHOLDERS, MAX_CAPTION_CHARS, caption, caption_from_fields,
     compose_text, truncate_caption, truncate_html,
 };
-pub(crate) use download::{CLIENT, DOWNLOAD_TOTAL_TIMEOUT};
+pub(crate) use download::{CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file};
 pub use download::{download_media_limited, download_media_to_file};
 pub use error::{FetchError, MAX_RETRY_AFTER_SECS, status_error};
 pub(crate) use ffmpeg::{
-    MAX_TELEGRAM_VIDEO_BYTES, ffmpeg_missing, probe_duration_secs_ffmpeg, run_ffmpeg,
+    EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, escape_concat_path, ffmpeg_missing,
+    probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
 };
 pub use pixiv::PixivError;
 

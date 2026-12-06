@@ -85,7 +85,7 @@ fn transcode_webm_ffmpeg(
         "-i",
         &in_str,
         "-vf",
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        crate::site::EVEN_DIMENSIONS_VF,
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -114,21 +114,9 @@ async fn transcode_webm_to_mp4(
     out_dir: &std::path::Path,
     idx: usize,
 ) -> Result<std::path::PathBuf, String> {
-    let in_file = tempfile::Builder::new()
-        .prefix(crate::TEMP_FILE_PREFIX)
-        .suffix(".webm")
-        .tempfile()
-        .map_err(|e| format!("temp webm failed: {e}"))?;
-    let mut in_out = tokio::fs::File::from_std(
-        in_file
-            .as_file()
-            .try_clone()
-            .map_err(|e| format!("temp webm clone failed: {e}"))?,
-    );
-    crate::site::download_media_to_file(url, 100 * 1024 * 1024, &mut in_out)
+    let in_file = crate::site::download_to_temp_file(url, ".webm", 100 * 1024 * 1024)
         .await
         .map_err(|e| format!("misskey webm download: {e}"))?;
-    drop(in_out);
 
     let output = out_dir.join(format!("webm_{idx}.mp4"));
     let out_clone = output.clone();
@@ -139,11 +127,14 @@ async fn transcode_webm_to_mp4(
         }
         let fit_size = match crate::site::probe_duration_secs_ffmpeg(in_file.path()) {
             Some(duration) if duration > 0.0 => {
-                let video_kbps = ((((44 * 1024 * 1024) as f64 * 8.0 / duration) / 1000.0) - 96.0)
-                    .clamp(150.0, 15_000.0) as u64;
-                let bv = format!("{video_kbps}k");
-                let maxrate = format!("{}k", video_kbps * 5 / 4);
-                let bufsize = format!("{}k", video_kbps * 2);
+                let video_kbps = crate::site::target_video_bitrate_kbps(
+                    duration,
+                    44 * 1024 * 1024,
+                    96.0,
+                    150,
+                    15_000,
+                );
+                let [bv, maxrate, bufsize] = crate::site::bitrate_args(video_kbps);
                 transcode_webm_ffmpeg(
                     in_file.path(),
                     &out_clone,

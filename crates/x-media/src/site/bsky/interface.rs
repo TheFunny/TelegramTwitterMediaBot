@@ -66,26 +66,26 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     // cannot fetch; remux it to a single MP4 (mirrors the pixiv ugoira
     // encode path — the temp file stays alive via `_keep_alive`). On any
     // failure the video item is dropped and the post degrades to its text.
+    if !fetched.media.iter().any(is_hls_media) {
+        return Ok(fetched);
+    }
+    let out_dir = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .tempdir()
+        .map_err(|e| FetchError::MediaPrep(format!("bsky video tempdir: {e}")))?;
     let mut media = Vec::with_capacity(fetched.media.len());
-    // The remux warnings below name the post, not the CDN URL they were
-    // working on: the media URL is derived from what the user pasted, and
-    // `warn` is a level operators share.
     let key = cache_key(url).unwrap_or_else(|| "?".into());
-    // A failed remux is remembered: if it leaves the post with no media at
-    // all, returning `Ok` would read as "this post has no media". It is
-    // reported as `FetchError::MediaPrep` rather than a transient failure —
-    // the download legs already got their own retry in place ([`fetch_hls`]),
-    // and the fetch loop's retry would only download every segment again to
-    // fail the same way.
+    let mut any_remuxed = false;
     let mut remux_failure: Option<String> = None;
-    for item in fetched.media {
+    for (idx, item) in fetched.media.into_iter().enumerate() {
         if !is_hls_media(&item) {
             media.push(item);
             continue;
         }
         let url = item.url().to_string();
-        match resolve_bsky_video(&url).await {
-            Ok(Some((mp4_path, keep_alive))) => {
+        match resolve_bsky_video(&url, out_dir.path(), idx).await {
+            Ok(Some(mp4_path)) => {
+                any_remuxed = true;
                 let thumbnail_url = match &item {
                     Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
                     _ => String::new(),
@@ -95,7 +95,6 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
                     thumbnail_url,
                     fallback_url: None,
                 });
-                fetched._keep_alive = Some(std::sync::Arc::new(keep_alive));
             }
             // No ffmpeg: a deployment gap, not a bad moment — retrying it
             // would only waste the fetch budget, so the post degrades (and an
@@ -113,6 +112,9 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         return Err(FetchError::MediaPrep(format!(
             "bsky video remux failed: {reason}"
         )));
+    }
+    if any_remuxed {
+        fetched._keep_alive = Some(std::sync::Arc::new(out_dir));
     }
     fetched.media = media;
     Ok(fetched)
@@ -214,7 +216,7 @@ fn concat_list(files: &mut [(usize, std::path::PathBuf)]) -> String {
     files.sort_by_key(|(i, _)| *i);
     files
         .iter()
-        .map(|(_, path)| format!("file '{}'\n", path.to_string_lossy()))
+        .map(|(_, path)| format!("file '{}'\n", crate::site::escape_concat_path(path)))
         .collect()
 }
 
@@ -255,7 +257,9 @@ async fn fetch_hls(url: &str, cap: u64) -> Result<bytes::Bytes, String> {
 /// a plain `-f concat -c copy` remux is valid.
 async fn resolve_bsky_video(
     playlist_url: &str,
-) -> Result<Option<(std::path::PathBuf, tempfile::TempDir)>, String> {
+    out_dir: &std::path::Path,
+    idx: usize,
+) -> Result<Option<std::path::PathBuf>, String> {
     if crate::site::ffmpeg_missing() {
         return Ok(None);
     }
@@ -320,10 +324,6 @@ async fn resolve_bsky_video(
             .prefix(crate::TEMP_FILE_PREFIX)
             .tempdir()
             .map_err(|e| e.to_string())?;
-        let out_dir = tempfile::Builder::new()
-            .prefix(crate::TEMP_FILE_PREFIX)
-            .tempdir()
-            .map_err(|e| e.to_string())?;
         // Segments are fetched concurrently under a small bound, and written with
         // `tokio::fs` (a multi-megabyte `std::fs::write` blocks the executor
         // thread). Serially, a several-hundred-segment video made the user wait
@@ -372,7 +372,7 @@ async fn resolve_bsky_video(
             .await
             .map_err(|e| e.to_string())?;
 
-        let output = out_dir.path().join("video.mp4");
+        let output = out_dir.join(format!("video_{idx}.mp4"));
         let list_str = list_path.to_string_lossy().into_owned();
         let output_str = output.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
@@ -401,7 +401,7 @@ async fn resolve_bsky_video(
             .map_err(|e| format!("bsky mp4 metadata: {e}"))?
             .len();
         if out_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-            return Ok(Some((output, out_dir)));
+            return Ok(Some(output));
         }
         log::debug!(
             "bsky variant (bandwidth={bandwidth}) remuxed to {out_size} bytes (> 50 MiB); trying lower"

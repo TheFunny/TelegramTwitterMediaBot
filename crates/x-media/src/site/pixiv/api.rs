@@ -93,10 +93,6 @@ fn map_detail_error(err: PixivError) -> FetchError {
     }
 }
 
-fn escape_concat_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\''")
-}
-
 const TARGET_UGOIRA_BYTES: u64 = 45 * 1024 * 1024;
 
 fn ugoira_duration_secs(frames: &[UgoiraFrameModel]) -> f64 {
@@ -108,8 +104,7 @@ fn ugoira_duration_secs(frames: &[UgoiraFrameModel]) -> f64 {
 }
 
 fn target_ugoira_bitrate_kbps(duration_secs: f64, target_bytes: u64) -> u64 {
-    let duration = duration_secs.max(0.1);
-    (((target_bytes as f64 * 8.0) / duration / 1000.0).floor() as u64).clamp(200, 20_000)
+    crate::site::target_video_bitrate_kbps(duration_secs, target_bytes, 0.0, 200, 20_000)
 }
 
 fn encode_ugoira_with_bitrate(
@@ -119,9 +114,7 @@ fn encode_ugoira_with_bitrate(
     output_str: &str,
     timeout: Duration,
 ) -> Result<u64, String> {
-    let bitrate_arg = format!("{kbps}k");
-    let maxrate_arg = format!("{}k", kbps * 5 / 4);
-    let bufsize_arg = format!("{}k", kbps * 2);
+    let [bitrate_arg, maxrate_arg, bufsize_arg] = crate::site::bitrate_args(kbps);
     crate::site::run_ffmpeg(
         &[
             "-y",
@@ -181,7 +174,7 @@ fn build_ugoira_concat_list(
             fallback_order.get(idx)
         }
         .ok_or_else(|| format!("missing ugoira frame {idx} ({})", frame.file))?;
-        let escaped = escape_concat_path(path);
+        let escaped = crate::site::escape_concat_path(path);
         let duration_secs = frame.delay.max(1) as f64 / 1000.0;
         out.push_str(&format!("file '{escaped}'\nduration {duration_secs:.6}\n"));
         last_escaped = Some(escaped);
@@ -389,23 +382,7 @@ impl PixivAPI {
         // Stream the frame zip to a temp file instead of buffering it in
         // memory: ugoira zips can be hundreds of MB, and the old
         // download_media_limited path spiked RAM up to the size cap.
-        let zip_file = tempfile::Builder::new()
-            .prefix(crate::TEMP_FILE_PREFIX)
-            .suffix(".zip")
-            .tempfile()
-            .map_err(|e| PixivError::Api(format!("temp zip failed: {e}")))?;
-        // Stream through a tokio handle: a sync write per chunk would stall
-        // an executor thread for the whole (up to 512 MiB) download. The
-        // clone shares the file offset with `zip_file`, so the extraction
-        // below reads what was written, and dropping it after the download
-        // hands every byte to the OS.
-        let mut zip_out = tokio::fs::File::from_std(
-            zip_file
-                .as_file()
-                .try_clone()
-                .map_err(|e| PixivError::Api(format!("temp zip clone failed: {e}")))?,
-        );
-        crate::site::download_media_to_file(&zip_url, 512 * 1024 * 1024, &mut zip_out)
+        let zip_file = crate::site::download_to_temp_file(&zip_url, ".zip", 512 * 1024 * 1024)
             .await
             .map_err(|e| match e {
                 FetchError::Http(e) => PixivError::Http(e),
@@ -421,7 +398,6 @@ impl PixivAPI {
                 }
                 other => PixivError::Api(format!("frame zip download failed: {other}")),
             })?;
-        drop(zip_out);
         let frames = metadata.frames;
         let result =
             tokio::task::spawn_blocking(move || -> Result<(String, tempfile::TempDir), String> {
@@ -511,7 +487,7 @@ impl PixivAPI {
                         "-i",
                         &list_str,
                         "-vf",
-                        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        crate::site::EVEN_DIMENSIONS_VF,
                         "-c:v",
                         "libx264",
                         "-pix_fmt",
@@ -532,7 +508,7 @@ impl PixivAPI {
                     let fit_str = fit_output.to_string_lossy().into_owned();
                     let fit_size = encode_ugoira_with_bitrate(
                         &list_str,
-                        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        crate::site::EVEN_DIMENSIONS_VF,
                         kbps,
                         &fit_str,
                         timeout,
