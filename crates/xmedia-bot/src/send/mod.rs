@@ -111,40 +111,39 @@ impl MediaItemPayload {
     }
 }
 
+/// Common delivery and caching metadata shared by [`Task::SendMediaSequence`]
+/// and [`Task::SendAnimation`]. Flattened on the wire (`#[serde(flatten)]`) so
+/// existing SQLite task rows keep the exact same JSON schema.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SendMeta {
+    pub chat_id: i64,
+    pub reply_to_message_id: i64,
+    pub caption: String,
+    pub source_url: String,
+    pub edit_before_forward: bool,
+    pub forward_channel_id: Option<i64>,
+    pub notify_chat_id: Option<i64>,
+    pub notify_message_id: Option<i64>,
+    /// Raw render data captured on a cache miss; the send fills in the
+    /// Telegram file ids and persists the entry (see `link_cache`).
+    #[serde(default)]
+    pub cache_data: Option<CachedPost>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Task {
     SendMediaSequence {
-        chat_id: i64,
-        reply_to_message_id: i64,
-        caption: String,
+        #[serde(flatten)]
+        meta: SendMeta,
         media_batches: Vec<Vec<MediaItemPayload>>,
         batch_index: usize,
         sent_message_ids: Vec<i64>,
-        source_url: String,
-        edit_before_forward: bool,
-        forward_channel_id: Option<i64>,
-        notify_chat_id: Option<i64>,
-        notify_message_id: Option<i64>,
-        /// Raw render data captured on a cache miss; the send fills in the
-        /// Telegram file ids and persists the entry (see `link_cache`).
-        #[serde(default)]
-        cache_data: Option<CachedPost>,
     },
     SendAnimation {
-        chat_id: i64,
-        reply_to_message_id: i64,
-        caption: String,
+        #[serde(flatten)]
+        meta: SendMeta,
         animation: MediaItemPayload,
-        source_url: String,
-        edit_before_forward: bool,
-        forward_channel_id: Option<i64>,
-        notify_chat_id: Option<i64>,
-        notify_message_id: Option<i64>,
-        /// Raw render data captured on a cache miss; the send fills in the
-        /// Telegram file id and persists the entry (see `link_cache`).
-        #[serde(default)]
-        cache_data: Option<CachedPost>,
     },
     ForwardMessages {
         from_chat_id: i64,
@@ -182,26 +181,21 @@ impl Task {
         items: Vec<MediaItemPayload>,
         cache_data: Option<CachedPost>,
     ) -> Task {
-        let Delivery {
-            chat_id,
-            reply_to_message_id,
-            edit_before_forward,
-            forward_channel_id,
-            notify_chat_id,
-            notify_message_id,
-        } = delivery;
+        let meta = SendMeta {
+            chat_id: delivery.chat_id,
+            reply_to_message_id: delivery.reply_to_message_id,
+            caption,
+            source_url,
+            edit_before_forward: delivery.edit_before_forward,
+            forward_channel_id: delivery.forward_channel_id,
+            notify_chat_id: delivery.notify_chat_id,
+            notify_message_id: delivery.notify_message_id,
+            cache_data,
+        };
         if items.len() == 1 && matches!(items[0], MediaItemPayload::Animation { .. }) {
             Task::SendAnimation {
-                chat_id,
-                reply_to_message_id,
-                caption,
+                meta,
                 animation: items.into_iter().next().unwrap(),
-                source_url,
-                edit_before_forward,
-                forward_channel_id,
-                notify_chat_id,
-                notify_message_id,
-                cache_data,
             }
         } else {
             // Telegram's sendMediaGroup only accepts photo/video/audio/document,
@@ -220,41 +214,42 @@ impl Task {
                 })
                 .collect();
             Task::SendMediaSequence {
-                chat_id,
-                reply_to_message_id,
-                caption,
+                meta,
                 // Photos first so a mixed photo+video group starts with a photo
                 // (Telegram's sendMediaGroup rule); order within each kind is kept.
                 media_batches: chunk_media_items(photos_first(items)),
                 // A fresh delivery: nothing of this payload has been sent.
                 batch_index: 0,
                 sent_message_ids: vec![],
-                source_url,
-                edit_before_forward,
-                forward_channel_id,
-                notify_chat_id,
-                notify_message_id,
-                cache_data,
             }
         }
+    }
+
+    pub(crate) fn send_meta(&self) -> Option<&SendMeta> {
+        match self {
+            Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => Some(meta),
+            Task::ForwardMessages { .. } => None,
+        }
+    }
+
+    pub(crate) fn delivery(&self) -> Option<Delivery> {
+        let meta = self.send_meta()?;
+        Some(Delivery {
+            chat_id: meta.chat_id,
+            reply_to_message_id: meta.reply_to_message_id,
+            edit_before_forward: meta.edit_before_forward,
+            forward_channel_id: meta.forward_channel_id,
+            notify_chat_id: meta.notify_chat_id,
+            notify_message_id: meta.notify_message_id,
+        })
     }
 
     fn cache_data(&self) -> Option<&CachedPost> {
-        match self {
-            Task::SendMediaSequence { cache_data, .. } | Task::SendAnimation { cache_data, .. } => {
-                cache_data.as_ref()
-            }
-            Task::ForwardMessages { .. } => None,
-        }
+        self.send_meta().and_then(|m| m.cache_data.as_ref())
     }
 
     pub(crate) fn source_url(&self) -> Option<&str> {
-        match self {
-            Task::SendMediaSequence { source_url, .. } | Task::SendAnimation { source_url, .. } => {
-                Some(source_url)
-            }
-            Task::ForwardMessages { .. } => None,
-        }
+        self.send_meta().map(|m| m.source_url.as_str())
     }
 
     /// True when the media payloads are Telegram file ids from the link cache
@@ -267,29 +262,17 @@ impl Task {
     /// The chat this task delivers media to (`None` for a channel copy, which
     /// names two chats instead).
     pub(crate) fn chat_id(&self) -> Option<i64> {
-        match self {
-            Task::SendMediaSequence { chat_id, .. } | Task::SendAnimation { chat_id, .. } => {
-                Some(*chat_id)
-            }
-            Task::ForwardMessages { .. } => None,
-        }
+        self.send_meta().map(|m| m.chat_id)
     }
 
     /// Where a failure notice for this task goes (both `None` for a copy with
     /// nothing to notify).
     pub(crate) fn notify_target(&self) -> (Option<i64>, Option<i64>) {
         match self {
-            Task::SendMediaSequence {
-                notify_chat_id,
-                notify_message_id,
-                ..
+            Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => {
+                (meta.notify_chat_id, meta.notify_message_id)
             }
-            | Task::SendAnimation {
-                notify_chat_id,
-                notify_message_id,
-                ..
-            }
-            | Task::ForwardMessages {
+            Task::ForwardMessages {
                 notify_chat_id,
                 notify_message_id,
                 ..
@@ -483,19 +466,17 @@ pub(crate) fn quote_long_caption<'a>(
 /// failure returns a [`SendError`] whose task carries the resumed state.
 pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
     let Task::SendMediaSequence {
-        chat_id,
-        reply_to_message_id,
-        caption,
+        meta,
         media_batches,
         batch_index,
         sent_message_ids,
-        ..
     } = task
     else {
         unreachable!("send_media_sequence requires a SendMediaSequence task")
     };
-    let chat_id = *chat_id;
-    let reply_to = *reply_to_message_id;
+    let chat_id = meta.chat_id;
+    let reply_to = meta.reply_to_message_id;
+    let caption = &meta.caption;
     // A long post is quoted so the message reads as a card rather than a wall
     // of text; the text comes from the same cache snapshot as the caption.
     let text = task_text(task);
@@ -579,18 +560,12 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
 
 /// Sends a lone animation (gif), URL first with the download fallback.
 pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
-    let Task::SendAnimation {
-        chat_id,
-        reply_to_message_id,
-        caption,
-        animation,
-        ..
-    } = task
-    else {
+    let Task::SendAnimation { meta, animation } = task else {
         unreachable!("send_animation requires a SendAnimation task")
     };
-    let chat_id = *chat_id;
-    let reply_to = *reply_to_message_id;
+    let chat_id = meta.chat_id;
+    let reply_to = meta.reply_to_message_id;
+    let caption = &meta.caption;
     // Same long-post quoting as the media-group path (see
     // `quote_long_caption`); both sends below share this string.
     let text = task_text(task);
@@ -1154,9 +1129,17 @@ mod tests {
     #[test]
     fn task_serde_round_trip_preserves_resume_state() {
         let task = Task::SendMediaSequence {
-            chat_id: 111,
-            reply_to_message_id: 222,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 111,
+                reply_to_message_id: 222,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: true,
+                forward_channel_id: Some(333),
+                notify_chat_id: Some(111),
+                notify_message_id: Some(222),
+                cache_data: None,
+            },
             media_batches: vec![
                 vec![MediaItemPayload::Photo {
                     media: MediaRef::Source("https://a/b.jpg".into()),
@@ -1172,28 +1155,24 @@ mod tests {
             ],
             batch_index: 1,
             sent_message_ids: vec![11, 12],
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: true,
-            forward_channel_id: Some(333),
-            notify_chat_id: Some(111),
-            notify_message_id: Some(222),
-            cache_data: None,
         };
         let json = serde_json::to_value(&task).unwrap();
         assert_eq!(json["type"], "send_media_sequence");
+        // Flattened wire format: top-level keys stay identical to legacy rows.
+        assert_eq!(json["chat_id"], 111);
+        assert_eq!(json["forward_channel_id"], 333);
         assert_eq!(json["batch_index"], 1);
         let decoded: Task = serde_json::from_value(json).unwrap();
         match decoded {
             Task::SendMediaSequence {
+                meta,
                 batch_index,
                 sent_message_ids,
-                forward_channel_id,
                 media_batches,
-                ..
             } => {
                 assert_eq!(batch_index, 1);
                 assert_eq!(sent_message_ids, vec![11, 12]);
-                assert_eq!(forward_channel_id, Some(333));
+                assert_eq!(meta.forward_channel_id, Some(333));
                 assert_eq!(media_batches.len(), 2);
                 assert!(matches!(
                     media_batches[0][0],
@@ -1242,31 +1221,33 @@ mod tests {
     /// snapshot as `content`, which is where the quote threshold reads it.
     fn sequence_task_with(media: &str, caption: &str, text: Option<&str>) -> Task {
         Task::SendMediaSequence {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: caption.into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: caption.into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                // The snapshot splits the post's text into title/content the way a
+                // real fetch does; the quote threshold joins them again.
+                cache_data: text.map(|text| CachedPost {
+                    url: "https://x.com/u/status/1".into(),
+                    caption: caption.into(),
+                    title: String::new(),
+                    content: text.into(),
+                    author: "me".into(),
+                    author_url: "https://x.com/u".into(),
+                    tags: String::new(),
+                    sensitive: false,
+                    media: vec![],
+                    alias_keys: vec![],
+                }),
+            },
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: false,
-            forward_channel_id: None,
-            notify_chat_id: Some(1),
-            notify_message_id: Some(2),
-            // The snapshot splits the post's text into title/content the way a
-            // real fetch does; the quote threshold joins them again.
-            cache_data: text.map(|text| CachedPost {
-                url: "https://x.com/u/status/1".into(),
-                caption: caption.into(),
-                title: String::new(),
-                content: text.into(),
-                author: "me".into(),
-                author_url: "https://x.com/u".into(),
-                tags: String::new(),
-                sensitive: false,
-                media: vec![],
-                alias_keys: vec![],
-            }),
         }
     }
 
@@ -1409,19 +1390,21 @@ mod tests {
             media_fetch_error,
         );
         let task = Task::SendAnimation {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+            },
             animation: MediaItemPayload::Animation {
                 media: MediaRef::Source(file.to_string_lossy().into_owned()),
                 has_spoiler: false,
             },
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: false,
-            forward_channel_id: None,
-            notify_chat_id: Some(1),
-            notify_message_id: Some(2),
-            cache_data: None,
         };
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
@@ -1449,8 +1432,8 @@ mod tests {
         let ctx = stores.ctx(&bot);
         // A chat of its own: the limiter buckets are process-wide.
         let mut task = sequence_task("https://cdn.example/1.jpg");
-        if let Task::SendMediaSequence { chat_id, .. } = &mut task {
-            *chat_id = 987_654;
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.chat_id = 987_654;
         }
         let bucket = crate::rate_limit::limiter_for(987_654);
         let before = bucket.tokens();
@@ -1574,15 +1557,10 @@ mod tests {
         let file = dir.path().join("ugoira.mp4");
         std::fs::write(&file, b"not-a-real-mp4").unwrap();
         let mut task = sequence_task(file.to_str().unwrap());
-        if let Task::SendMediaSequence {
-            notify_chat_id,
-            notify_message_id,
-            ..
-        } = &mut task
-        {
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
             // No chat to notify → no Bot is built by the notify path.
-            *notify_chat_id = None;
-            *notify_message_id = None;
+            meta.notify_chat_id = None;
+            meta.notify_message_id = None;
         }
         let dir_path = dir.path().to_path_buf();
         KEEP_ALIVE.lock().push(std::sync::Arc::new(dir));
@@ -1642,12 +1620,8 @@ mod tests {
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut task = sent_task(None, false);
-        if let Task::SendMediaSequence {
-            edit_before_forward,
-            ..
-        } = &mut task
-        {
-            *edit_before_forward = true;
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.edit_before_forward = true;
         }
 
         post_send_actions(&ctx, &task, vec![10, 11]).await;
@@ -1744,8 +1718,8 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let mut task = sent_task(Some(2), false);
         if let Task::SendMediaSequence {
+            meta,
             media_batches,
-            edit_before_forward,
             ..
         } = &mut task
         {
@@ -1756,7 +1730,7 @@ mod tests {
                 photo_item("https://p/1.jpg", false, false),
                 photo_item("https://p/2.jpg", false, false),
             ]];
-            *edit_before_forward = true;
+            meta.edit_before_forward = true;
         }
         let payload = serde_json::to_value(&task).unwrap();
         let pool = crate::db::open_store(stores.db_path()).unwrap();
@@ -1805,18 +1779,20 @@ mod tests {
     /// `post_send_actions` branches on.
     fn sent_task(forward_channel_id: Option<i64>, notify: bool) -> Task {
         Task::SendMediaSequence {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id,
+                notify_chat_id: notify.then_some(1),
+                notify_message_id: notify.then_some(2),
+                cache_data: None,
+            },
             media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: false,
-            forward_channel_id,
-            notify_chat_id: notify.then_some(1),
-            notify_message_id: notify.then_some(2),
-            cache_data: None,
         }
     }
 
@@ -1824,18 +1800,20 @@ mod tests {
     /// hold a link-cache entry).
     fn cached_sequence_task() -> Task {
         Task::SendMediaSequence {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: None,
+                notify_message_id: None,
+                cache_data: Some(cached_photo()),
+            },
             media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
             batch_index: 0,
             sent_message_ids: vec![],
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: false,
-            forward_channel_id: None,
-            notify_chat_id: None,
-            notify_message_id: None,
-            cache_data: Some(cached_photo()),
         }
     }
 
@@ -1850,8 +1828,8 @@ mod tests {
         degraded.media[0].file_id.clear();
         stores.link_cache().put("twitter:1", &degraded).await;
         let mut task = cached_sequence_task();
-        if let Task::SendMediaSequence { cache_data, .. } = &mut task {
-            *cache_data = Some(degraded.clone());
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.cache_data = Some(degraded.clone());
         }
 
         cache_sent_task(
@@ -1911,18 +1889,20 @@ mod tests {
         post.media[0].file_id.clear();
         post.alias_keys = vec!["bsky:did:plc:abc123/3abc".into()];
         let task = Task::SendMediaSequence {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: post.url.clone(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: None,
+                notify_message_id: None,
+                cache_data: Some(post),
+            },
             media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
-            source_url: post.url.clone(),
-            edit_before_forward: false,
-            forward_channel_id: None,
-            notify_chat_id: None,
-            notify_message_id: None,
-            cache_data: Some(post),
         };
         let sent_media = vec![CachedMedia {
             kind: CachedMediaKind::Photo,
@@ -1939,8 +1919,8 @@ mod tests {
         assert_eq!(alias_hit.media[0].file_id, "bsky-file-id");
 
         let mut cached_task = task.clone();
-        if let Task::SendMediaSequence { cache_data, .. } = &mut cached_task {
-            *cache_data = Some(alias_hit);
+        if let Task::SendMediaSequence { meta, .. } = &mut cached_task {
+            meta.cache_data = Some(alias_hit);
         }
         // First permanent failure degrades both canonical and alias keys; second removes both.
         settle_task(&ctx, &cached_task, Settled::Failed).await;

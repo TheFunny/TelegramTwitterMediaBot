@@ -8,7 +8,7 @@ use super::log_key;
 use super::urls::{cached_snapshot, media_to_payload};
 use crate::ctx::AppContext;
 use crate::link_cache::CachedPost;
-use crate::send::{self, Delivery, MediaItemPayload, Task};
+use crate::send::{self, MediaItemPayload, Task};
 
 // ── Startup repair: queued retries whose local media did not survive ───────
 
@@ -50,41 +50,8 @@ fn needs_refetch(task: &Task) -> bool {
 /// reply, forward/edit settings, notify targets): the retry that was queued must
 /// still deliver the same way, whoever asked for it.
 fn apply_refresh(task: &Task, fresh: &Refetched) -> Option<Task> {
-    let chat_id = task.chat_id()?;
-    let (edit_before_forward, forward_channel_id) = match task {
-        Task::SendMediaSequence {
-            edit_before_forward,
-            forward_channel_id,
-            ..
-        }
-        | Task::SendAnimation {
-            edit_before_forward,
-            forward_channel_id,
-            ..
-        } => (*edit_before_forward, *forward_channel_id),
-        Task::ForwardMessages { .. } => return None,
-    };
-    let reply_to_message_id = match task {
-        Task::SendMediaSequence {
-            reply_to_message_id,
-            ..
-        }
-        | Task::SendAnimation {
-            reply_to_message_id,
-            ..
-        } => *reply_to_message_id,
-        Task::ForwardMessages { .. } => return None,
-    };
-    let (notify_chat_id, notify_message_id) = task.notify_target();
     Some(Task::from_items(
-        Delivery {
-            chat_id,
-            reply_to_message_id,
-            edit_before_forward,
-            forward_channel_id,
-            notify_chat_id,
-            notify_message_id,
-        },
+        task.delivery()?,
         task.source_url()?.to_string(),
         fresh.caption.clone(),
         fresh.items.clone(),
@@ -282,22 +249,24 @@ mod tests {
     use super::*;
     use crate::ctx::test_support::{TestStores, permanent_error, photo_item};
     use crate::media_sender::test_support::{MockSender, Outcome};
-    use crate::send::MediaRef;
+    use crate::send::{MediaRef, SendMeta};
 
     fn queued_task(media: &str, batch_index: usize, sent: Vec<i64>) -> Task {
         Task::SendMediaSequence {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            caption: "cap".into(),
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: true,
+                forward_channel_id: Some(2),
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+            },
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index,
             sent_message_ids: sent,
-            source_url: "https://x.com/u/status/1".into(),
-            edit_before_forward: true,
-            forward_channel_id: Some(2),
-            notify_chat_id: Some(1),
-            notify_message_id: Some(2),
-            cache_data: None,
         }
     }
 
@@ -353,27 +322,22 @@ mod tests {
         };
         match apply_refresh(&task, &fresh).expect("a repairable task") {
             Task::SendMediaSequence {
-                chat_id,
-                reply_to_message_id,
-                caption,
+                meta,
                 media_batches,
                 batch_index,
                 sent_message_ids,
-                source_url,
-                edit_before_forward,
-                forward_channel_id,
-                notify_chat_id,
-                notify_message_id,
-                ..
             } => {
                 // Same delivery: chat, reply, forward/edit settings, notify.
-                assert_eq!((chat_id, reply_to_message_id), (1, 2));
-                assert!(edit_before_forward);
-                assert_eq!(forward_channel_id, Some(2));
-                assert_eq!((notify_chat_id, notify_message_id), (Some(1), Some(2)));
-                assert_eq!(source_url, "https://x.com/u/status/1");
+                assert_eq!((meta.chat_id, meta.reply_to_message_id), (1, 2));
+                assert!(meta.edit_before_forward);
+                assert_eq!(meta.forward_channel_id, Some(2));
+                assert_eq!(
+                    (meta.notify_chat_id, meta.notify_message_id),
+                    (Some(1), Some(2))
+                );
+                assert_eq!(meta.source_url, "https://x.com/u/status/1");
                 // Fresh media, and nothing of it counted as sent yet.
-                assert_eq!(caption, "fresh caption");
+                assert_eq!(meta.caption, "fresh caption");
                 assert!(
                     matches!(
                         media_batches[0][0].media_ref(),
@@ -416,8 +380,9 @@ mod tests {
         let sender = MockSender::scripted(vec![], permanent_error);
         let ctx = stores.ctx(&sender);
         let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
-        if let Task::SendMediaSequence { source_url, .. } = &mut task {
-            *source_url = "https://bsky.app/profile/fu-futa.bsky.social/post/3laoveufjv224".into();
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.source_url =
+                "https://bsky.app/profile/fu-futa.bsky.social/post/3laoveufjv224".into();
         }
         stores
             .task_queue()
@@ -430,11 +395,10 @@ mod tests {
         let updated: Task = serde_json::from_value(stores.queued_payload().await).unwrap();
         match updated {
             Task::SendMediaSequence {
+                meta,
                 media_batches,
                 batch_index,
                 sent_message_ids,
-                caption,
-                ..
             } => {
                 let media: Vec<&str> = media_batches
                     .iter()
@@ -449,7 +413,7 @@ mod tests {
                     "the retry must be uploadable from URLs again: {media:?}"
                 );
                 assert_eq!((batch_index, sent_message_ids.len()), (0, 0));
-                assert!(!caption.is_empty());
+                assert!(!meta.caption.is_empty());
             }
             other => panic!("expected a repaired media sequence, got {other:?}"),
         }
@@ -463,8 +427,8 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
         let ctx = stores.ctx(&sender);
         let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
-        if let Task::SendMediaSequence { source_url, .. } = &mut task {
-            *source_url = "https://example.invalid/post/1".into();
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.source_url = "https://example.invalid/post/1".into();
         }
         stores
             .task_queue()
@@ -492,8 +456,8 @@ mod tests {
         let ctx = stores.ctx(&sender);
         for i in 1..=6 {
             let mut task = queued_task(&format!("/nonexistent-{i}.mp4"), 0, vec![]);
-            if let Task::SendMediaSequence { source_url, .. } = &mut task {
-                *source_url = format!("https://example.invalid/post/{i}");
+            if let Task::SendMediaSequence { meta, .. } = &mut task {
+                meta.source_url = format!("https://example.invalid/post/{i}");
             }
             stores
                 .task_queue()

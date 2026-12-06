@@ -257,45 +257,16 @@ pub(crate) async fn notify_failure(
 /// After a successful send: either open the edit-before-forward prompt or
 /// forward to the configured channel (with retry/queue handling).
 pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message_ids: Vec<i64>) {
-    let (
-        chat_id,
-        reply_to,
-        source_url,
-        edit_before_forward,
-        forward_channel_id,
-        notify_chat_id,
-        notify_message_id,
-    ) = match task {
-        Task::SendMediaSequence {
-            chat_id,
-            reply_to_message_id,
-            source_url,
-            edit_before_forward,
-            forward_channel_id,
-            notify_chat_id,
-            notify_message_id,
-            ..
-        }
-        | Task::SendAnimation {
-            chat_id,
-            reply_to_message_id,
-            source_url,
-            edit_before_forward,
-            forward_channel_id,
-            notify_chat_id,
-            notify_message_id,
-            ..
-        } => (
-            *chat_id,
-            *reply_to_message_id,
-            source_url.clone(),
-            *edit_before_forward,
-            *forward_channel_id,
-            *notify_chat_id,
-            *notify_message_id,
-        ),
-        Task::ForwardMessages { .. } => return,
+    let Some(meta) = task.send_meta() else {
+        return;
     };
+    let chat_id = meta.chat_id;
+    let reply_to = meta.reply_to_message_id;
+    let source_url = &meta.source_url;
+    let edit_before_forward = meta.edit_before_forward;
+    let forward_channel_id = meta.forward_channel_id;
+    let notify_chat_id = meta.notify_chat_id;
+    let notify_message_id = meta.notify_message_id;
 
     if edit_before_forward {
         let templates = ctx.chat_store.get(chat_id).await.template;
@@ -336,7 +307,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 log::info!(
                     "edit-before-forward prompt {prompt_id} opened for {} message(s) [key={}] chat={chat_id}",
                     message_ids.len(),
-                    log_key(&source_url)
+                    log_key(source_url)
                 );
                 let source_url = source_url.clone();
                 let saved = match ctx
@@ -396,7 +367,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
         log::info!(
             "forwarding {} message(s) to channel {channel_id} from chat {chat_id} [key={}]",
             message_ids.len(),
-            log_key(&source_url)
+            log_key(source_url)
         );
         let forward_task = Task::ForwardMessages {
             from_chat_id: chat_id,
@@ -457,6 +428,27 @@ pub(crate) async fn enqueue_retry(
     true
 }
 
+impl From<SendError> for QueueError {
+    fn from(err: SendError) -> Self {
+        match err {
+            SendError::Retryable {
+                delay_seconds,
+                task,
+            } => QueueError::Retryable {
+                delay_seconds,
+                payload: serde_json::to_value(task).expect("task serializes"),
+            },
+            // The queue dead-letters this payload into `dead_letter_notify`,
+            // which settles the task — settling inside `handle_task` too would
+            // release a shared keep-alive directory twice.
+            SendError::Permanent { message, task } => QueueError::Permanent {
+                message,
+                payload: serde_json::to_value(task).expect("task serializes"),
+            },
+        }
+    }
+}
+
 /// Queue entry point: parses the stored task and dispatches.
 pub(crate) async fn handle_task(
     ctx: &AppContext<'_>,
@@ -473,28 +465,7 @@ pub(crate) async fn handle_task(
     };
     match task {
         Task::SendMediaSequence { .. } | Task::SendAnimation { .. } => {
-            let message_ids = match send_media_or_animation(ctx, &task).await {
-                Ok(ids) => ids,
-                Err(SendError::Retryable {
-                    delay_seconds,
-                    task,
-                }) => {
-                    return Err(QueueError::Retryable {
-                        delay_seconds,
-                        payload: serde_json::to_value(task).expect("task serializes"),
-                    });
-                }
-                Err(SendError::Permanent { message, task }) => {
-                    // The queue dead-letters this payload into
-                    // `dead_letter_notify`, which settles the task — settling
-                    // here as well would release a shared keep-alive
-                    // directory twice.
-                    return Err(QueueError::Permanent {
-                        message,
-                        payload: serde_json::to_value(task).expect("task serializes"),
-                    });
-                }
-            };
+            let message_ids = send_media_or_animation(ctx, &task).await?;
             // A task only reaches the queue after a failed send, so this
             // successful run is the first time post_send_actions can fire —
             // the fresh attempt failed before it ever got here. Run it
@@ -526,24 +497,7 @@ pub(crate) async fn handle_task(
                 log::warn!("queue: row re-leased before the forward; leaving it to the new holder");
                 return Ok(());
             }
-            match forward_messages(ctx, &task).await {
-                Ok(()) => Ok(()),
-                Err(SendError::Retryable {
-                    delay_seconds,
-                    task,
-                }) => Err(QueueError::Retryable {
-                    delay_seconds,
-                    payload: serde_json::to_value(task).expect("task serializes"),
-                }),
-                Err(SendError::Permanent { message, task }) => {
-                    // Settled by `dead_letter_notify`, which the queue invokes
-                    // for this payload.
-                    Err(QueueError::Permanent {
-                        message,
-                        payload: serde_json::to_value(task).expect("task serializes"),
-                    })
-                }
-            }
+            forward_messages(ctx, &task).await.map_err(QueueError::from)
         }
     }
 }

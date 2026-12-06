@@ -1170,16 +1170,11 @@ mod tests {
             None,
             PostSend::FromChat,
         );
-        let Task::SendMediaSequence {
-            edit_before_forward,
-            forward_channel_id,
-            ..
-        } = with_chat
-        else {
+        let Task::SendMediaSequence { meta, .. } = with_chat else {
             panic!("expected a media sequence task");
         };
-        assert!(edit_before_forward);
-        assert_eq!(forward_channel_id, Some(2));
+        assert!(meta.edit_before_forward);
+        assert_eq!(meta.forward_channel_id, Some(2));
 
         let suppressed = build_send_task(
             &chat,
@@ -1191,19 +1186,16 @@ mod tests {
             None,
             PostSend::Suppressed,
         );
-        let Task::SendMediaSequence {
-            edit_before_forward,
-            forward_channel_id,
-            notify_chat_id,
-            ..
-        } = suppressed
-        else {
+        let Task::SendMediaSequence { meta, .. } = suppressed else {
             panic!("expected a media sequence task");
         };
-        assert!(!edit_before_forward, "`/test` must not open an edit prompt");
-        assert_eq!(forward_channel_id, None, "`/test` must not forward");
+        assert!(
+            !meta.edit_before_forward,
+            "`/test` must not open an edit prompt"
+        );
+        assert_eq!(meta.forward_channel_id, None, "`/test` must not forward");
         // Dead-letter notification still reaches the chat that asked.
-        assert_eq!(notify_chat_id, Some(1));
+        assert_eq!(meta.notify_chat_id, Some(1));
     }
 
     #[test]
