@@ -17,7 +17,8 @@ use x_media::site::FORMAT_PLACEHOLDERS;
 const MAX_SETTINGS_TEMPLATE_NAMES: usize = 30;
 /// Telegram's callback data limit is 64 bytes. Reserve the `template|` prefix
 /// so a name can always be carried by a prompt button.
-const MAX_TEMPLATE_NAME_BYTES: usize = 64 - "template|".len();
+const MAX_TEMPLATE_NAME_BYTES: usize =
+    crate::send::MAX_CALLBACK_DATA_BYTES - crate::send::CALLBACK_TEMPLATE_PREFIX.len();
 /// Keep the persisted map bounded well below the prompt keyboard's 60-button
 /// cap so every stored template remains usable in a prompt.
 const MAX_TEMPLATES: usize = 50;

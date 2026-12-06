@@ -200,8 +200,14 @@ fn coarsest_unit(ttl: std::time::Duration) -> String {
 pub(super) const TEMPLATE_BUTTONS_PER_ROW: usize = 3;
 /// Hard cap on template buttons; the prompt text names the ones not shown.
 pub(super) const MAX_TEMPLATE_BUTTONS: usize = 60;
-const MAX_CALLBACK_DATA_BYTES: usize = 64;
-const TEMPLATE_CALLBACK_PREFIX: &str = "template|";
+/// Telegram's callback data payload limit (bytes).
+pub(crate) const MAX_CALLBACK_DATA_BYTES: usize = 64;
+/// Callback data for the edit-before-forward prompt's Confirm button.
+pub(crate) const CALLBACK_FORWARD: &str = "forward";
+/// Callback data for the edit-before-forward prompt's Skip button.
+pub(crate) const CALLBACK_SKIP: &str = "skip";
+/// Callback data prefix for template buttons (`"template|<name>"`).
+pub(crate) const CALLBACK_TEMPLATE_PREFIX: &str = "template|";
 
 /// Template buttons ([`TEMPLATE_BUTTONS_PER_ROW`] per row, at most
 /// [`MAX_TEMPLATE_BUTTONS`]), then the confirm/skip pair. Sorted by name: the
@@ -211,7 +217,7 @@ const TEMPLATE_CALLBACK_PREFIX: &str = "template|";
 pub(super) fn build_edit_markup(templates: &HashMap<String, String>) -> InlineKeyboardMarkup {
     let mut names: Vec<&String> = templates
         .keys()
-        .filter(|name| TEMPLATE_CALLBACK_PREFIX.len() + name.len() <= MAX_CALLBACK_DATA_BYTES)
+        .filter(|name| CALLBACK_TEMPLATE_PREFIX.len() + name.len() <= MAX_CALLBACK_DATA_BYTES)
         .collect();
     names.sort();
     let shown = names.len().min(MAX_TEMPLATE_BUTTONS);
@@ -223,15 +229,15 @@ pub(super) fn build_edit_markup(templates: &HashMap<String, String>) -> InlineKe
                 .map(|name| {
                     InlineKeyboardButton::callback(
                         name.as_str(),
-                        format!("{TEMPLATE_CALLBACK_PREFIX}{name}"),
+                        format!("{CALLBACK_TEMPLATE_PREFIX}{name}"),
                     )
                 })
                 .collect(),
         );
     }
     rows.push(vec![
-        InlineKeyboardButton::callback("↩️ Confirm", "forward"),
-        InlineKeyboardButton::callback("🛑 Skip", "skip"),
+        InlineKeyboardButton::callback("↩️ Confirm", CALLBACK_FORWARD),
+        InlineKeyboardButton::callback("🛑 Skip", CALLBACK_SKIP),
     ]);
     InlineKeyboardMarkup::new(rows)
 }
@@ -277,7 +283,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             .iter()
             .flatten()
             .filter(|button| {
-                matches!(&button.kind, InlineKeyboardButtonKind::CallbackData(data) if data.starts_with(TEMPLATE_CALLBACK_PREFIX))
+                matches!(&button.kind, InlineKeyboardButtonKind::CallbackData(data) if data.starts_with(CALLBACK_TEMPLATE_PREFIX))
             })
             .count();
         let hidden = templates.len().saturating_sub(shown);

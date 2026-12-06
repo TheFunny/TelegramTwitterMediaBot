@@ -32,7 +32,8 @@ use upload::{PreparedItem, PreparedMedia, prepare_upload_item, send_batch_via_up
 // The crate-facing API of this module lives in its submodules; re-export the
 // parts other modules use so call sites stay `send::x`.
 pub(crate) use post_send::{
-    EDIT_PROMPT_EXPIRED_TEXT, KEEP_ALIVE, Settled, dead_letter_notify, enqueue_retry, handle_task,
+    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, EDIT_PROMPT_EXPIRED_TEXT,
+    KEEP_ALIVE, MAX_CALLBACK_DATA_BYTES, Settled, dead_letter_notify, enqueue_retry, handle_task,
     notify_failure, post_send_actions, settle_task,
 };
 

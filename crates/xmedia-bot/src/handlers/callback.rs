@@ -7,17 +7,12 @@
 
 use crate::ctx::AppContext;
 use crate::db::unix_now;
-use crate::send::{self, Task};
+use crate::send::{self, CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, Task};
+use crate::state::EditMessage;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{CallbackQuery, CallbackQueryId, MessageId};
 
-/// The `"forward"` button's data.
-const FORWARD: &str = "forward";
-/// The `"skip"` button's data: drop the prompt without forwarding.
-const SKIP: &str = "skip";
-/// Prefix of a template button's data: `"template|<name>"`.
-const TEMPLATE_PREFIX: &str = "template|";
 /// Max wait before sending an interim callback ack on a slow batch forward so
 /// Telegram's button spinner never hangs past its callback window.
 const CALLBACK_ACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
@@ -27,7 +22,7 @@ enum ClaimResult {
     Expired,
     NoChannel,
     Claimed {
-        edit: crate::state::EditMessage,
+        edit: EditMessage,
         channel_id: Option<i64>,
     },
 }
@@ -38,16 +33,16 @@ async fn claim_prompt(
     ctx: &AppContext<'_>,
     chat_id: i64,
     prompt_message_id: i64,
-    ttl_secs: i64,
     require_channel: bool,
 ) -> Result<ClaimResult, ()> {
+    let ttl = ctx.config.edit_message_ttl;
     let (outcome, _) = ctx
         .chat_store
         .update(chat_id, |data| {
             let Some(entry) = data.edit_message.get(&prompt_message_id) else {
                 return ClaimResult::Missing;
             };
-            if entry.created_at + ttl_secs <= unix_now() {
+            if entry.is_expired(unix_now(), ttl) {
                 data.edit_message.remove(&prompt_message_id);
                 return ClaimResult::Expired;
             }
@@ -65,6 +60,36 @@ async fn claim_prompt(
         })
         .await?;
     Ok(outcome)
+}
+
+/// Claims a prompt for Confirm/Skip or answers the callback toast explaining
+/// why it cannot proceed.
+async fn claim_or_answer(
+    ctx: &AppContext<'_>,
+    callback_query_id: &CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    require_channel: bool,
+) -> Option<(EditMessage, Option<i64>)> {
+    let toast = match claim_prompt(ctx, chat_id, prompt_message_id, require_channel).await {
+        Ok(ClaimResult::Claimed { edit, channel_id }) => return Some((edit, channel_id)),
+        Ok(ClaimResult::Missing | ClaimResult::Expired) => {
+            log::debug!(
+                "callback from {chat_id}: no live edit record for prompt {prompt_message_id}"
+            );
+            "Expired"
+        }
+        Ok(ClaimResult::NoChannel) => {
+            log::debug!("forward callback without a forward channel set");
+            "No forward channel set."
+        }
+        Err(()) => "Could not read chat settings. Try again.",
+    };
+    let _ = ctx
+        .sender
+        .answer_callback_query(callback_query_id.clone(), Some(toast.to_string()))
+        .await;
+    None
 }
 
 pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<(), RequestError> {
@@ -104,167 +129,161 @@ async fn handle_callback(
     prompt_message_id: i64,
     data: &str,
 ) {
-    let ttl_secs = ctx.config.edit_message_ttl.as_secs() as i64;
-    if data == SKIP || data == FORWARD {
-        let claimed = match claim_prompt(ctx, chat_id, prompt_message_id, ttl_secs, data == FORWARD)
-            .await
-        {
-            Ok(ClaimResult::Claimed { edit, channel_id }) => (edit, channel_id),
-            Ok(ClaimResult::Missing | ClaimResult::Expired) => {
-                log::debug!(
-                    "callback from {chat_id}: no live edit record for prompt {prompt_message_id}"
-                );
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(callback_query_id, Some("Expired".to_string()))
-                    .await;
-                return;
-            }
-            Ok(ClaimResult::NoChannel) => {
-                log::debug!("forward callback without a forward channel set");
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(
-                        callback_query_id,
-                        Some("No forward channel set.".to_string()),
-                    )
-                    .await;
-                return;
-            }
-            Err(()) => {
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(
-                        callback_query_id,
-                        Some("Could not read chat settings. Try again.".to_string()),
-                    )
-                    .await;
-                return;
-            }
-        };
-        let (edit, channel_id) = claimed;
-        log::debug!(
-            "callback from {chat_id} on prompt {prompt_message_id}: {}",
-            super::log_escape(data)
-        );
-        if data == SKIP {
-            // Skip works with or without a forward channel: it is the explicit
-            // "do not forward this" answer, and the record was already dropped.
-            log::info!("edit-before-forward prompt {prompt_message_id} skipped");
-            let _ = ctx
-                .sender
-                .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-                .await;
+    if data == CALLBACK_SKIP {
+        handle_skip(ctx, callback_query_id, chat_id, prompt_message_id).await;
+    } else if data == CALLBACK_FORWARD {
+        handle_forward(ctx, callback_query_id, chat_id, prompt_message_id).await;
+    } else if let Some(name) = data.strip_prefix(CALLBACK_TEMPLATE_PREFIX) {
+        handle_template(ctx, callback_query_id, chat_id, prompt_message_id, name).await;
+    }
+}
+
+async fn handle_skip(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+) {
+    if claim_or_answer(ctx, &callback_query_id, chat_id, prompt_message_id, false)
+        .await
+        .is_none()
+    {
+        return;
+    }
+    log::debug!("callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_SKIP}");
+    // Skip works with or without a forward channel: it is the explicit
+    // "do not forward this" answer, and the record was already dropped.
+    log::info!("edit-before-forward prompt {prompt_message_id} skipped");
+    let _ = ctx
+        .sender
+        .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
+        .await;
+    let _ = ctx
+        .sender
+        .answer_callback_query(
+            callback_query_id,
+            Some("Skipped — nothing was forwarded.".to_string()),
+        )
+        .await;
+}
+
+async fn handle_forward(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+) {
+    let Some((edit, channel_id)) =
+        claim_or_answer(ctx, &callback_query_id, chat_id, prompt_message_id, true).await
+    else {
+        return;
+    };
+    log::debug!("callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_FORWARD}");
+    let Some(channel_id) = channel_id else {
+        unreachable!("require_channel ensures channel_id is Some");
+    };
+    let forward_task = Task::ForwardMessages {
+        from_chat_id: edit.chat_id,
+        to_chat_id: channel_id,
+        message_ids: edit.forward_message_ids.clone(),
+        forward_offset: 0,
+        notify_chat_id: Some(chat_id),
+        notify_message_id: Some(prompt_message_id),
+    };
+    let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, &forward_task));
+    let mut acked_early = false;
+    let result = tokio::select! {
+        res = &mut forward_fut => res,
+        () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
+            acked_early = true;
             let _ = ctx
                 .sender
                 .answer_callback_query(
-                    callback_query_id,
-                    Some("Skipped — nothing was forwarded.".to_string()),
+                    callback_query_id.clone(),
+                    Some("Forwarding…".to_string()),
                 )
                 .await;
-            return;
+            forward_fut.await
         }
-
-        let Some(channel_id) = channel_id else {
-            unreachable!("require_channel ensures channel_id is Some");
-        };
-        let forward_task = Task::ForwardMessages {
-            from_chat_id: edit.chat_id,
-            to_chat_id: channel_id,
-            message_ids: edit.forward_message_ids.clone(),
-            forward_offset: 0,
-            notify_chat_id: Some(chat_id),
-            notify_message_id: Some(prompt_message_id),
-        };
-        let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, &forward_task));
-        let mut acked_early = false;
-        let result = tokio::select! {
-            res = &mut forward_fut => res,
-            () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
-                acked_early = true;
-                let _ = ctx
-                    .sender
-                    .answer_callback_query(
-                        callback_query_id.clone(),
-                        Some("Forwarding…".to_string()),
-                    )
-                    .await;
-                forward_fut.await
-            }
-        };
-        let (answer, settled, succeeded_cleanly) = match result {
-            Ok(()) => {
-                log::info!(
-                    "forwarded {} message(s) to channel {channel_id}",
-                    edit.forward_message_ids.len()
-                );
-                ("✅ Forwarded".to_string(), true, true)
-            }
-            Err(send::SendError::Retryable {
-                delay_seconds,
-                task,
-            }) => {
-                let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
-                if queued {
-                    log::info!("forward queued for retry in {delay_seconds:.1}s");
-                    ("Forward queued for retry.".to_string(), true, false)
-                } else {
-                    log::error!("forward retry could not be queued");
-                    (
-                        "Forward failed and the retry could not be queued.".to_string(),
-                        true,
-                        false,
-                    )
-                }
-            }
-            Err(send::SendError::Permanent { message, task }) => {
-                log::error!("forward failed permanently: {message}");
-                // `forward_offset` is where the failed batch began, so a
-                // non-zero offset means earlier messages already reached
-                // the channel.
-                let partial = matches!(
-                    *task,
-                    Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
-                );
-                let answer = if partial {
-                    format!("Forward failed partway: {message}")
-                } else {
-                    format!("Forward failed: {message}")
-                };
-                (answer, partial, false)
-            }
-        };
-        if settled {
-            let _ = ctx
-                .sender
-                .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-                .await;
-        } else {
-            // Nothing was copied yet; restore the prompt so the user can retry.
-            let _ = ctx
-                .chat_store
-                .update(chat_id, |data| {
-                    data.edit_message.entry(prompt_message_id).or_insert(edit);
-                })
-                .await;
+    };
+    let (answer, settled, succeeded_cleanly) = match result {
+        Ok(()) => {
+            log::info!(
+                "forwarded {} message(s) to channel {channel_id}",
+                edit.forward_message_ids.len()
+            );
+            ("✅ Forwarded".to_string(), true, true)
         }
-        if !acked_early {
-            let _ = ctx
-                .sender
-                .answer_callback_query(callback_query_id, Some(answer))
-                .await;
-        } else if !succeeded_cleanly {
-            send::notify_failure(
-                ctx.sender,
-                Some(chat_id),
-                (!settled).then_some(prompt_message_id),
-                &answer,
-            )
+        Err(send::SendError::Retryable {
+            delay_seconds,
+            task,
+        }) => {
+            let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
+            if queued {
+                log::info!("forward queued for retry in {delay_seconds:.1}s");
+                ("Forward queued for retry.".to_string(), true, false)
+            } else {
+                log::error!("forward retry could not be queued");
+                (
+                    "Forward failed and the retry could not be queued.".to_string(),
+                    true,
+                    false,
+                )
+            }
+        }
+        Err(send::SendError::Permanent { message, task }) => {
+            log::error!("forward failed permanently: {message}");
+            // `forward_offset` is where the failed batch began, so a non-zero
+            // offset means earlier messages already reached the channel.
+            let partial = matches!(
+                *task,
+                Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
+            );
+            let answer = if partial {
+                format!("Forward failed partway: {message}")
+            } else {
+                format!("Forward failed: {message}")
+            };
+            (answer, partial, false)
+        }
+    };
+    if settled {
+        let _ = ctx
+            .sender
+            .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
             .await;
-        }
-        return;
+    } else {
+        // Nothing was copied yet; restore the prompt so the user can retry.
+        let _ = ctx
+            .chat_store
+            .update(chat_id, |data| {
+                data.edit_message.entry(prompt_message_id).or_insert(edit);
+            })
+            .await;
     }
+    if !acked_early {
+        let _ = ctx
+            .sender
+            .answer_callback_query(callback_query_id, Some(answer))
+            .await;
+    } else if !succeeded_cleanly {
+        send::notify_failure(
+            ctx.sender,
+            Some(chat_id),
+            (!settled).then_some(prompt_message_id),
+            &answer,
+        )
+        .await;
+    }
+}
 
+async fn handle_template(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    name: &str,
+) {
     let chat_data = ctx.chat_store.get(chat_id).await;
     let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
         log::debug!("callback from {chat_id}: no edit record for prompt {prompt_message_id}");
@@ -275,7 +294,7 @@ async fn handle_callback(
         return;
     };
     // Lazy expiry: a stale record (past the TTL, not yet swept) is dropped.
-    if edit.created_at + ttl_secs <= unix_now() {
+    if edit.is_expired(unix_now(), ctx.config.edit_message_ttl) {
         let _ = ctx
             .chat_store
             .update(chat_id, |data| {
@@ -290,57 +309,54 @@ async fn handle_callback(
     }
 
     log::debug!(
-        "callback from {chat_id} on prompt {prompt_message_id}: {}",
-        super::log_escape(data)
+        "callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_TEMPLATE_PREFIX}{}",
+        super::log_escape(name)
     );
 
-    if let Some(name) = data.strip_prefix(TEMPLATE_PREFIX) {
-        let mut answer = None;
-        if let Some(template_html) = chat_data.template.get(name).cloned()
-            && let Some(first_forward_id) = edit.forward_message_ids.first().copied()
+    let mut answer = None;
+    if let Some(template_html) = chat_data.template.get(name).cloned()
+        && let Some(first_forward_id) = edit.forward_message_ids.first().copied()
+    {
+        // Raw template including the [] placeholder (Python parity).
+        match super::apply_caption_edit(
+            ctx.sender,
+            ChatId(chat_id),
+            MessageId(first_forward_id as i32),
+            template_html,
+        )
+        .await
         {
-            // Raw template including the [] placeholder (Python parity).
-            match super::apply_caption_edit(
-                ctx.sender,
-                ChatId(chat_id),
-                MessageId(first_forward_id as i32),
-                template_html,
-            )
-            .await
-            {
-                super::EditOutcome::Applied => {
-                    let _ = ctx
-                        .chat_store
-                        .update(chat_id, |data| {
-                            if let Some(entry) = data.edit_message.get_mut(&prompt_message_id) {
-                                entry.template = name.to_string();
-                            }
-                        })
-                        .await;
-                    log::info!(
-                        "template '{}' applied to prompt {prompt_message_id}",
-                        super::log_escape(name)
-                    );
-                }
-                // Nothing was applied, so nothing is recorded either: the
-                // prompt keeps rendering through whatever it used before, and
-                // the toast says why (a silently "successful" press left the
-                // caption unchanged).
-                super::EditOutcome::Failed(reason) => {
-                    log::error!(
-                        "template '{}' could not be applied: {}",
-                        super::log_escape(name),
-                        super::log_escape(&reason)
-                    );
-                    answer = Some(format!("Could not apply the template: {reason}"));
-                }
+            super::EditOutcome::Applied => {
+                let _ = ctx
+                    .chat_store
+                    .update(chat_id, |data| {
+                        if let Some(entry) = data.edit_message.get_mut(&prompt_message_id) {
+                            entry.template = name.to_string();
+                        }
+                    })
+                    .await;
+                log::info!(
+                    "template '{}' applied to prompt {prompt_message_id}",
+                    super::log_escape(name)
+                );
+            }
+            // Nothing was applied, so nothing is recorded either: the prompt
+            // keeps rendering through whatever it used before, and the toast
+            // says why.
+            super::EditOutcome::Failed(reason) => {
+                log::error!(
+                    "template '{}' could not be applied: {}",
+                    super::log_escape(name),
+                    super::log_escape(&reason)
+                );
+                answer = Some(format!("Could not apply the template: {reason}"));
             }
         }
-        let _ = ctx
-            .sender
-            .answer_callback_query(callback_query_id, answer)
-            .await;
     }
+    let _ = ctx
+        .sender
+        .answer_callback_query(callback_query_id, answer)
+        .await;
 }
 
 #[cfg(test)]

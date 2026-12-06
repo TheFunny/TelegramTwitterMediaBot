@@ -183,7 +183,7 @@ async fn edit_message_handler(
     // Lazy expiry, the same rule a button press gets: a record past the TTL
     // (not yet swept) is dropped and the reply falls through to the normal
     // message flow instead of rewriting a caption from a dead prompt.
-    if edit.created_at + ctx.config.edit_message_ttl.as_secs() as i64 <= crate::db::unix_now() {
+    if edit.is_expired(crate::db::unix_now(), ctx.config.edit_message_ttl) {
         let _ = ctx
             .chat_store
             .update(chat_id, |data| {

@@ -41,6 +41,13 @@ pub struct EditMessage {
     pub created_at: i64,
 }
 
+impl EditMessage {
+    /// True when this prompt has passed its TTL at `now` (unix seconds).
+    pub fn is_expired(&self, now: i64, ttl: Duration) -> bool {
+        self.created_at + ttl.as_secs() as i64 <= now
+    }
+}
+
 pub struct ChatStore {
     /// In-memory cache; the DB is the source of truth on first access.
     cache: Mutex<HashMap<i64, ChatData>>,
@@ -247,7 +254,7 @@ impl ChatStore {
                         || data
                             .edit_message
                             .values()
-                            .any(|entry| entry.created_at + ttl_secs <= now)
+                            .any(|entry| entry.is_expired(now, ttl))
                 })
                 .map(|(chat_id, _)| *chat_id)
                 .collect()
@@ -278,7 +285,7 @@ impl ChatStore {
             let mut data = self.get(chat_id).await;
             let before = data.edit_message.len();
             data.edit_message.retain(|key, entry| {
-                if entry.created_at + ttl_secs > now {
+                if !entry.is_expired(now, ttl) {
                     return true;
                 }
                 removed.push((chat_id, *key));
