@@ -103,7 +103,7 @@ pub(super) async fn handle_clear_cache(
 }
 
 async fn build_status_report(ctx: &AppContext<'_>) -> String {
-    let db_ok = ctx.chat_store.db_healthy().await;
+    let db_ok = ctx.db.health_check().await;
     let queue_state = crate::queue_state_label();
     let (pending, in_progress, done) = ctx.task_queue.counts().await;
     let (workers_running, workers_queued) = crate::handlers::url_worker_status();

@@ -320,14 +320,6 @@ impl ChatStore {
         removed
     }
 
-    pub async fn wal_checkpoint(&self) -> Option<(i64, i64, i64)> {
-        self.pool.wal_checkpoint().await
-    }
-
-    pub async fn db_healthy(&self) -> bool {
-        self.pool.health_check().await
-    }
-
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.lock().len(), self.locks.lock().len())
     }

@@ -382,7 +382,7 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
         if pruned_done > 0 {
             log::debug!("queue: pruned {pruned_done} completed tombstone(s)");
         }
-        if let Some((busy, log_frames, checkpointed)) = ctx.chat_store.wal_checkpoint().await
+        if let Some((busy, log_frames, checkpointed)) = ctx.db.wal_checkpoint().await
             && (log_frames > 0 || checkpointed > 0)
         {
             log::debug!(
@@ -450,7 +450,7 @@ async fn health_handler() -> (
     [(axum::http::header::HeaderName, &'static str); 1],
     String,
 ) {
-    let db_ok = handlers::CHAT_STORE.db_healthy().await;
+    let db_ok = handlers::DB.health_check().await;
     let (workers_running, _) = handlers::url_worker_status();
     let (status, body) = build_health_response(db_ok, workers_running, queue_state_label());
     (

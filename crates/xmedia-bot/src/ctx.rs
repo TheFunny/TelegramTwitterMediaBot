@@ -6,7 +6,8 @@
 //! [`CONTEXT`], which is `'static` for that reason.
 
 use crate::config::Config;
-use crate::handlers::{CHAT_STORE, CONFIG, LINK_CACHE, TASK_QUEUE};
+use crate::db::DbPool;
+use crate::handlers::{CHAT_STORE, CONFIG, DB, LINK_CACHE, TASK_QUEUE};
 use crate::link_cache::LinkCache;
 use crate::media_sender::MediaSender;
 use crate::queue::PersistentTaskQueue;
@@ -16,6 +17,7 @@ use std::sync::LazyLock;
 
 pub struct AppContext<'a> {
     pub sender: &'a dyn MediaSender,
+    pub db: &'a DbPool,
     pub chat_store: &'a ChatStore,
     pub task_queue: &'a PersistentTaskQueue,
     pub link_cache: &'a LinkCache,
@@ -31,6 +33,7 @@ impl<'a> AppContext<'a> {
     pub fn from_statics(sender: &'a dyn MediaSender) -> AppContext<'a> {
         AppContext {
             sender,
+            db: &DB,
             chat_store: &CHAT_STORE,
             task_queue: &TASK_QUEUE,
             link_cache: &LINK_CACHE,
@@ -162,6 +165,7 @@ pub(crate) mod test_support {
         pub(crate) fn ctx<'a>(&'a self, sender: &'a dyn MediaSender) -> AppContext<'a> {
             AppContext {
                 sender,
+                db: &self.pool,
                 chat_store: &self.chat_store,
                 task_queue: &self.task_queue,
                 link_cache: &self.link_cache,
