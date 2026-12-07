@@ -613,7 +613,7 @@ pub async fn fetch(illust_id: u64) -> Result<Illustration, FetchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dotenv::dotenv;
+    use dotenvy::dotenv;
 
     /// An empty `PIXIV_REFRESH_TOKEN` (what compose injects for a blank
     /// `.env` value, and what an unset GitHub secret looks like) must read as

@@ -144,7 +144,7 @@ jobs:
         run: cargo build --release --locked -p xmedia-bot
       # Dependency vulnerability gate: fails the build when a crate in
       # Cargo.lock has an unfixed security advisory. Unmaintained/unsound
-      # *warnings* (dotenv, proc-macro-error2, anyhow transitive) do not fail
+      # *warnings* (chrono, proc-macro-error2 transitive) do not fail
       # the build by default; the advisory DB is cached across runs.
       - name: Audit dependencies
         uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1

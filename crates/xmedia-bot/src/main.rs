@@ -1,4 +1,4 @@
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use std::time::Duration;
 use teloxide::dptree::endpoint;
 use teloxide::prelude::*;
