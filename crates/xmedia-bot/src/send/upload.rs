@@ -174,13 +174,16 @@ fn classify_download_error(err: FetchError) -> FallbackError {
     match err {
         FetchError::RateLimited {
             retry_after_secs, ..
-        } => FallbackError::Retryable {
-            delay_seconds: retry_after_secs as f64,
-        },
-        FetchError::Http(_) | FetchError::Transient(_) | FetchError::RiskControl { .. } => {
+        } => {
+            log::warn!("retryable media download rate limit (delay={retry_after_secs}s): {err}");
             FallbackError::Retryable {
-                delay_seconds: retry_delay_seconds(0),
+                delay_seconds: retry_after_secs as f64,
             }
+        }
+        FetchError::Http(_) | FetchError::Transient(_) | FetchError::RiskControl { .. } => {
+            let delay_seconds = retry_delay_seconds(0);
+            log::warn!("retryable media download error (delay={delay_seconds:.1}s): {err}");
+            FallbackError::Retryable { delay_seconds }
         }
         FetchError::TooLarge => FallbackError::MediaTooLarge,
         e => FallbackError::Permanent {
@@ -487,15 +490,62 @@ pub(super) async fn send_batch_via_upload(
         }
         prepared[index] = Some(media);
     }
-    let ordered: Vec<PreparedMedia> = prepared
+    let ordered: Vec<(usize, PreparedMedia)> = prepared
         .into_iter()
-        .map(|m| m.expect("every upload item was prepared"))
+        .enumerate()
+        .map(|(i, m)| (i, m.expect("every upload item was prepared")))
         .collect();
     let result = deliver_prepared_batch(sender, chat_id, reply_to, ordered, caption).await;
     drop(keep_alive);
     match result {
         Ok(messages) => Ok(messages),
-        Err(e) => Err(classify_to_send_error(&e, task, "upload failed")),
+        Err(partial) => {
+            let mut task = task;
+            advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
+            Err(classify_to_send_error(
+                &partial.error,
+                task,
+                "upload failed",
+            ))
+        }
+    }
+}
+
+/// Failure from [`deliver_prepared_batch`] carrying any messages (and their
+/// positions inside the batch) that already reached Telegram before the error.
+#[derive(Debug)]
+struct PartialDeliveryError {
+    error: RequestError,
+    sent: Vec<Message>,
+    sent_indices: Vec<usize>,
+}
+
+/// Removes already-delivered items from the current batch and records their
+/// message ids on `task` so a queued retry resumes with only the remaining
+/// items instead of re-sending documents/albums that already arrived.
+fn advance_partial_batch(task: &mut Task, sent: &[Message], sent_indices: &[usize]) {
+    if sent_indices.is_empty() {
+        return;
+    }
+    if let Task::SendMediaSequence {
+        media_batches,
+        batch_index,
+        sent_message_ids,
+        ..
+    } = task
+    {
+        sent_message_ids.extend(sent.iter().map(|m| m.id.0 as i64));
+        if let Some(batch) = media_batches.get_mut(*batch_index) {
+            let mut idx = 0usize;
+            batch.retain(|_| {
+                let keep = !sent_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+            if batch.is_empty() {
+                *batch_index += 1;
+            }
+        }
     }
 }
 
@@ -506,40 +556,79 @@ async fn deliver_prepared_batch(
     sender: &dyn MediaSender,
     chat_id: i64,
     reply_to: i64,
-    ordered: Vec<PreparedMedia>,
+    ordered: Vec<(usize, PreparedMedia)>,
     caption: Option<&str>,
-) -> Result<Vec<Message>, RequestError> {
-    let first_is_doc = matches!(ordered.first(), Some(PreparedMedia::Document(_)));
+) -> Result<Vec<Message>, PartialDeliveryError> {
+    let first_is_doc = matches!(ordered.first(), Some((_, PreparedMedia::Document(_))));
     let mut group_items = Vec::new();
+    let mut group_indices = Vec::new();
     let mut doc_paths = Vec::new();
-    for item in ordered {
+    for (index, item) in ordered {
         match item {
-            PreparedMedia::GroupItem(media) => group_items.push(*media),
-            PreparedMedia::Document(path) => doc_paths.push(path),
+            PreparedMedia::GroupItem(media) => {
+                group_items.push(*media);
+                group_indices.push(index);
+            }
+            PreparedMedia::Document(path) => doc_paths.push((index, path)),
         }
     }
 
     let chat = ChatId(chat_id);
     let reply = MessageId(reply_to as i32);
     let mut sent = Vec::with_capacity(group_items.len() + doc_paths.len());
+    let mut sent_indices = Vec::with_capacity(group_items.len() + doc_paths.len());
     let mut docs = doc_paths.into_iter();
 
-    if first_is_doc && let Some(first_doc) = docs.next() {
-        sent.push(
-            sender
-                .send_document(chat, reply, caption, InputFile::file(first_doc))
-                .await?,
-        );
+    if first_is_doc && let Some((index, first_doc)) = docs.next() {
+        match sender
+            .send_document(chat, reply, caption, InputFile::file(first_doc))
+            .await
+        {
+            Ok(message) => {
+                sent.push(message);
+                sent_indices.push(index);
+            }
+            Err(error) => {
+                return Err(PartialDeliveryError {
+                    error,
+                    sent,
+                    sent_indices,
+                });
+            }
+        }
     }
     if !group_items.is_empty() {
-        sent.extend(sender.send_media_group(chat, reply, group_items).await?);
+        match sender.send_media_group(chat, reply, group_items).await {
+            Ok(messages) => {
+                sent.extend(messages);
+                sent_indices.extend(group_indices);
+            }
+            Err(error) => {
+                return Err(PartialDeliveryError {
+                    error,
+                    sent,
+                    sent_indices,
+                });
+            }
+        }
     }
-    for doc_path in docs {
-        sent.push(
-            sender
-                .send_document(chat, reply, None, InputFile::file(doc_path))
-                .await?,
-        );
+    for (index, doc_path) in docs {
+        match sender
+            .send_document(chat, reply, None, InputFile::file(doc_path))
+            .await
+        {
+            Ok(message) => {
+                sent.push(message);
+                sent_indices.push(index);
+            }
+            Err(error) => {
+                return Err(PartialDeliveryError {
+                    error,
+                    sent,
+                    sent_indices,
+                });
+            }
+        }
     }
     Ok(sent)
 }
@@ -722,7 +811,7 @@ mod download_class_tests {
             &sender,
             1,
             2,
-            vec![PreparedMedia::Document(p1.clone())],
+            vec![(0, PreparedMedia::Document(p1.clone()))],
             Some("hello cap"),
         )
         .await
@@ -750,8 +839,8 @@ mod download_class_tests {
             1,
             2,
             vec![
-                PreparedMedia::Document(p1.clone()),
-                PreparedMedia::GroupItem(Box::new(group_photo)),
+                (0, PreparedMedia::Document(p1.clone())),
+                (1, PreparedMedia::GroupItem(Box::new(group_photo))),
             ],
             Some("first cap"),
         )
@@ -760,21 +849,96 @@ mod download_class_tests {
         assert_eq!(sender.calls(), vec!["send_document", "send_media_group"]);
         assert_eq!(sender.captions(), vec!["first cap"]);
 
-        // Document send error propagates.
+        // Document send error propagates with no partial progress.
         let err_sender = MockSender::scripted(vec![Outcome::DocumentErr], || {
             teloxide::RequestError::Api(teloxide::ApiError::Unknown("Bad Request".into()))
         });
-        assert!(
-            deliver_prepared_batch(
-                &err_sender,
-                1,
-                2,
-                vec![PreparedMedia::Document(p1)],
-                Some("cap"),
-            )
-            .await
-            .is_err()
-        );
+        let partial = deliver_prepared_batch(
+            &err_sender,
+            1,
+            2,
+            vec![(0, PreparedMedia::Document(p1.clone()))],
+            Some("cap"),
+        )
+        .await
+        .expect_err("document error propagates");
+        assert!(partial.sent.is_empty());
+        assert!(partial.sent_indices.is_empty());
+
+        // Partial mixed delivery ([Document ok, GroupItem retryable err]):
+        // records the sent document and trims it from the retry task so the
+        // retry only delivers the remaining group item.
+        let group_photo = media_from(
+            &MediaItemPayload::Photo {
+                media: MediaRef::Source("https://a/b.jpg".into()),
+                has_spoiler: false,
+                fallback_url: None,
+            },
+            InputFile::file(p2.clone()),
+            None,
+        )
+        .unwrap();
+        let partial_sender =
+            MockSender::scripted(vec![Outcome::DocumentOk, Outcome::GroupErr], || {
+                teloxide::RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(5))
+            });
+        let partial = deliver_prepared_batch(
+            &partial_sender,
+            1,
+            2,
+            vec![
+                (0, PreparedMedia::Document(p1)),
+                (1, PreparedMedia::GroupItem(Box::new(group_photo))),
+            ],
+            Some("first cap"),
+        )
+        .await
+        .expect_err("second call fails");
+        assert_eq!(partial.sent.len(), 1);
+        assert_eq!(partial.sent_indices, vec![0]);
+
+        let mut task = Task::SendMediaSequence {
+            meta: super::super::SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "first cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+            },
+            media_batches: vec![vec![
+                MediaItemPayload::Photo {
+                    media: MediaRef::Source("https://a/tall.png".into()),
+                    has_spoiler: false,
+                    fallback_url: None,
+                },
+                MediaItemPayload::Photo {
+                    media: MediaRef::Source("https://a/b.jpg".into()),
+                    has_spoiler: false,
+                    fallback_url: None,
+                },
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        };
+        advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
+        match task {
+            Task::SendMediaSequence {
+                media_batches,
+                batch_index,
+                sent_message_ids,
+                ..
+            } => {
+                assert_eq!(batch_index, 0);
+                assert_eq!(sent_message_ids, vec![MockSender::SENT_ID]);
+                assert_eq!(media_batches[0].len(), 1);
+                assert_eq!(item_url(&media_batches[0][0]), "https://a/b.jpg");
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
     }
 
     #[tokio::test]

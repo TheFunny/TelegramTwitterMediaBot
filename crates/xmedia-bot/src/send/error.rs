@@ -5,12 +5,28 @@
 
 use super::upload::FallbackError;
 use super::{Task, retry_delay_seconds};
+use crate::handlers::{log_escape, log_key};
 use teloxide::{ApiError, RequestError};
+
+/// User-facing error when a Telegram request hits our post-connect client
+/// timeout (`SEND_REQUEST_TIMEOUT`): Telegram has no idempotency key and may
+/// still deliver the media after the client disconnects, so we stop instead of
+/// auto-retrying and duplicating messages.
+pub(crate) const POST_CONNECT_TIMEOUT_MESSAGE: &str =
+    "timed out waiting for Telegram (it may still have been delivered)";
 
 /// Telegram's servers failed to fetch a media URL (hotlink protection etc.):
 /// these errors are handled by the download-and-reupload fallback, NOT by a
 /// queue retry (resending the URL cannot succeed).
 pub fn is_media_fetch_failure(e: &ApiError) -> bool {
+    let description = e.to_string().to_lowercase();
+    // Server-side 5xx errors such as `504 Gateway Timeout` also contain
+    // `"timeout"` but are not URL-fetch failures: routing them through the
+    // immediate download-and-reupload fallback would resend a request Telegram
+    // may already have accepted.
+    if is_server_error_text(&description) {
+        return false;
+    }
     const MARKERS: [&str; 7] = [
         "webpage_media_empty",
         "media_empty",
@@ -26,7 +42,6 @@ pub fn is_media_fetch_failure(e: &ApiError) -> bool {
         // case the download-and-reupload fallback exists for.
         "failed to get http url content",
     ];
-    let description = e.to_string().to_lowercase();
     MARKERS.iter().any(|marker| description.contains(marker))
 }
 
@@ -57,14 +72,28 @@ pub enum Classification {
     MediaFetchFailure,
 }
 
+/// Pure decision for `RequestError::Network`: a connect-phase failure (DNS,
+/// refused, connect timeout) never reached Telegram and is safe to retry,
+/// whereas a post-connect timeout fired after the request was already on the
+/// wire and risks duplicating non-idempotent media deliveries if retried.
+pub(super) fn classify_network_error(is_timeout: bool, is_connect: bool) -> Classification {
+    if is_timeout && !is_connect {
+        Classification::Permanent {
+            message: POST_CONNECT_TIMEOUT_MESSAGE.into(),
+        }
+    } else {
+        Classification::Retryable {
+            delay_seconds: retry_delay_seconds(0),
+        }
+    }
+}
+
 pub fn classify_request_error(e: &RequestError) -> Classification {
     match e {
         RequestError::RetryAfter(seconds) => Classification::Retryable {
             delay_seconds: seconds.seconds() as f64,
         },
-        RequestError::Network(_) => Classification::Retryable {
-            delay_seconds: retry_delay_seconds(0),
-        },
+        RequestError::Network(err) => classify_network_error(err.is_timeout(), err.is_connect()),
         // A 5xx from the API — or from a proxy in front of it — is transient.
         // teloxide only sleeps 10s on a server error and then parses whatever
         // body came back, so by the time we see the error the HTTP status is
@@ -124,15 +153,38 @@ pub(crate) fn classify_to_send_error(
     task: Task,
     fetch_failure_label: &str,
 ) -> SendError {
+    let key = task.source_url().map(log_key);
+    let key_suffix = match &key {
+        Some(key) => format!(" for [key={key}]"),
+        None => String::new(),
+    };
+    let (timeout, connect) = match e {
+        RequestError::Network(err) => (err.is_timeout(), err.is_connect()),
+        _ => (false, false),
+    };
     match classify_request_error(e) {
-        Classification::Retryable { delay_seconds } => SendError::Retryable {
-            delay_seconds,
-            task: Box::new(task),
-        },
-        Classification::Permanent { message } => SendError::Permanent {
-            message,
-            task: Box::new(task),
-        },
+        Classification::Retryable { delay_seconds } => {
+            log::warn!(
+                "retryable Telegram request error{key_suffix} (timeout={timeout}, connect={connect}, delay={delay_seconds:.1}s): {}",
+                log_escape(&e.to_string())
+            );
+            SendError::Retryable {
+                delay_seconds,
+                task: Box::new(task),
+            }
+        }
+        Classification::Permanent { message } => {
+            if timeout && !connect {
+                log::warn!(
+                    "post-connect Telegram request timeout{key_suffix}; not retrying to avoid duplicate sends: {}",
+                    log_escape(&e.to_string())
+                );
+            }
+            SendError::Permanent {
+                message,
+                task: Box::new(task),
+            }
+        }
         Classification::MediaFetchFailure => SendError::Permanent {
             message: fetch_failure_label.into(),
             task: Box::new(task),

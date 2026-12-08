@@ -261,10 +261,11 @@ async fn run_dispatcher(bot: &Bot) {
             .await;
     } else {
         log::info!("running in polling mode");
-        // Same listener `dispatch()` builds internally — using
-        // `dispatch_with_listener` just exposes its stop token so SIGTERM can
-        // unwind the dispatcher before the graceful shutdown below.
-        let mut listener = update_listeners::polling_default(bot.clone()).await;
+        // Keep teloxide's default 17 s client strictly for `getUpdates`
+        // long-polling (10 s poll + 7 s buffer, see teloxide#223), separate
+        // from `send::BOT`'s longer timeout used by handlers and queue workers.
+        let polling_bot = Bot::from_env();
+        let mut listener = update_listeners::polling_default(polling_bot).await;
         let stop_token = listener.stop_token();
         spawn_sigterm_handler(stop_token);
 
@@ -323,10 +324,11 @@ async fn main() {
         log::info!("swept {orphans} orphaned temp file(s) from a previous run");
     }
 
-    let bot = Bot::from_env();
-    // Force the queue workers' shared Bot to initialize now so a missing
-    // token fails at startup, not on the first queued task.
-    let _ = &*send::BOT;
+    // Force the shared long-timeout send Bot to initialize now so a missing
+    // token or invalid proxy fails at startup, not on the first queued task.
+    // Reuse it across handlers (`/test`, callbacks, sweep), URL workers and
+    // queue workers; polling creates its own 17 s client in `run_dispatcher`.
+    let bot = send::BOT.clone();
     let ctx = crate::ctx::AppContext::from_statics(&bot);
 
     // Register the command list with Telegram (client `/` menu).

@@ -37,10 +37,37 @@ pub(crate) use post_send::{
     notify_failure, post_send_actions, settle_task,
 };
 
-/// One process-wide Bot for queue workers. Building a fresh Bot (and its HTTP
-/// client) per queue task was pure waste; forced at startup in main so a
-/// missing token fails fast instead of on the first task.
-pub static BOT: LazyLock<Bot> = LazyLock::new(Bot::from_env);
+/// Total HTTP timeout for Bot API send/upload calls (`sendMediaGroup`,
+/// `sendAnimation`, `sendDocument`, `copyMessages`, …). teloxide's default
+/// client uses 17 s (sized for 10 s `getUpdates` long-polling), which is too
+/// short for Telegram to fetch multi-photo/video URLs from Twitter/Pixiv or
+/// accept a 50 MB multipart upload — causing the client to time out and retry
+/// while Telegram still delivers the first request (duplicate media).
+pub(crate) const SEND_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const SEND_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn build_send_client() -> reqwest::Client {
+    let mut builder = teloxide::net::default_reqwest_settings()
+        .connect_timeout(SEND_CONNECT_TIMEOUT)
+        .timeout(SEND_REQUEST_TIMEOUT);
+    // Match `teloxide::net::client_from_env`: honour `TELOXIDE_PROXY`, treating
+    // a blank value as unset (consistent with `Config::load` and `x-media`).
+    if let Some(proxy) = std::env::var("TELOXIDE_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        builder = builder.proxy(reqwest::Proxy::all(&proxy).expect("invalid TELOXIDE_PROXY"));
+    }
+    builder
+        .build()
+        .expect("failed to build Telegram HTTP client")
+}
+
+/// One process-wide Bot for media sends, handlers and queue workers, configured
+/// with [`SEND_REQUEST_TIMEOUT`] instead of teloxide's 17 s polling default.
+/// Forced at startup in main so a missing token or invalid proxy fails fast
+/// instead of on the first task.
+pub static BOT: LazyLock<Bot> = LazyLock::new(|| Bot::from_env_with_client(build_send_client()));
 
 /// Where an item's bytes come from. One `media: String` used to carry both
 /// meanings with a `file_id: bool` beside it to say which — three copies of a
@@ -495,7 +522,10 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
     let fresh_send = *batch_index == 0 && sent.is_empty();
     for idx in *batch_index..media_batches.len() {
         let batch = &media_batches[idx];
-        let caption = if idx == 0 {
+        // Only attach the caption when nothing has been delivered yet: a
+        // mid-batch partial resume in batch 0 already put the caption on
+        // `sent[0]`.
+        let caption = if idx == 0 && sent.is_empty() {
             Some(caption.as_ref())
         } else {
             None
@@ -2087,12 +2117,182 @@ mod tests {
             ),
             other => panic!("expected Video, got {other:?}"),
         }
-        match &built[1] {
-            teloxide::types::InputMedia::Video(v) => assert!(
-                v.thumbnail.is_some(),
-                "local file thumbnail should still be attached"
+        assert!(
+            matches!(
+                &built[1],
+                teloxide::types::InputMedia::Video(v) if v.thumbnail.is_some()
             ),
-            other => panic!("expected Video, got {other:?}"),
+            "local file thumbnail should still be attached"
+        );
+    }
+
+    #[test]
+    fn send_client_timeout_exceeds_teloxide_polling_default() {
+        const { assert!(SEND_REQUEST_TIMEOUT.as_secs() == 120) };
+        const { assert!(SEND_CONNECT_TIMEOUT.as_secs() == 10) };
+        let _client = build_send_client();
+    }
+
+    #[test]
+    fn gateway_timeout_is_not_a_media_fetch_failure() {
+        for description in ["Gateway Timeout", "504 Gateway Timeout"] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(
+                !is_media_fetch_failure(&api),
+                "504 must not trigger immediate reupload fallback: {description}"
+            );
+            assert!(matches!(
+                classify_request_error(&RequestError::Api(api)),
+                Classification::Retryable { .. }
+            ));
         }
+        // Telegram's own URL-fetch timeout still routes to the upload fallback.
+        assert!(is_media_fetch_failure(&ApiError::Unknown(
+            "Bad Request: request timeout".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn gateway_timeout_retries_without_immediate_upload_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("media.jpg");
+        std::fs::write(&file, b"not-a-real-jpeg").unwrap();
+        let sender = MockSender::scripted(vec![Outcome::GroupErr], || {
+            RequestError::Api(ApiError::Unknown("Gateway Timeout".into()))
+        });
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = sequence_task(file.to_str().unwrap());
+
+        assert!(matches!(
+            send_media_sequence(&ctx, &task).await,
+            Err(SendError::Retryable { .. })
+        ));
+        // Only the initial attempt ran — no immediate download-and-reupload.
+        assert_eq!(sender.calls(), vec!["send_media_group"]);
+
+        let anim_sender = MockSender::scripted(vec![Outcome::AnimationErr], || {
+            RequestError::Api(ApiError::Unknown("Gateway Timeout".into()))
+        });
+        let anim_ctx = stores.ctx(&anim_sender);
+        let anim_task = Task::SendAnimation {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+            },
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::Source(file.to_string_lossy().into_owned()),
+                has_spoiler: false,
+            },
+        };
+        assert!(matches!(
+            send_animation(&anim_ctx, &anim_task).await,
+            Err(SendError::Retryable { .. })
+        ));
+        assert_eq!(anim_sender.calls(), vec!["send_animation"]);
+    }
+
+    #[test]
+    fn post_connect_timeout_is_permanent_while_connect_failures_retry() {
+        match error::classify_network_error(true, false) {
+            Classification::Permanent { message } => {
+                assert_eq!(message, error::POST_CONNECT_TIMEOUT_MESSAGE);
+            }
+            _ => panic!("post-connect timeout must not auto-retry"),
+        }
+        assert!(matches!(
+            error::classify_network_error(true, true),
+            Classification::Retryable { .. }
+        ));
+        assert!(matches!(
+            error::classify_network_error(false, true),
+            Classification::Retryable { .. }
+        ));
+        assert!(matches!(
+            error::classify_network_error(false, false),
+            Classification::Retryable { .. }
+        ));
+    }
+
+    /// Real `reqwest::Error` through `classify_request_error`: a hanging server
+    /// after TCP accept trips the total request timeout (`is_timeout && !is_connect`)
+    /// and must not auto-retry (avoiding duplicate deliveries), whereas a
+    /// refused connection never reached Telegram and retries.
+    #[tokio::test]
+    async fn real_reqwest_post_connect_timeout_does_not_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let timeout_err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        hold.abort();
+        assert!(timeout_err.is_timeout());
+        assert!(!timeout_err.is_connect());
+
+        let req_err = RequestError::Network(std::sync::Arc::new(timeout_err));
+        match classify_request_error(&req_err) {
+            Classification::Permanent { message } => {
+                assert_eq!(message, error::POST_CONNECT_TIMEOUT_MESSAGE);
+            }
+            _ => panic!("real post-connect timeout must classify as Permanent"),
+        }
+
+        // Control: a connection-refused error never reached Telegram and retries.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let connect_err = client
+            .get(format!("http://{closed_addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(connect_err.is_connect());
+        let req_err = RequestError::Network(std::sync::Arc::new(connect_err));
+        assert!(matches!(
+            classify_request_error(&req_err),
+            Classification::Retryable { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resumed_batch_zero_with_sent_ids_omits_duplicate_caption() {
+        let sender = MockSender::scripted(vec![Outcome::GroupOk], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let mut task = sequence_task("https://cdn.example/remaining.jpg");
+        if let Task::SendMediaSequence {
+            sent_message_ids, ..
+        } = &mut task
+        {
+            sent_message_ids.push(42);
+        }
+
+        let ids = send_media_sequence(&ctx, &task).await.unwrap();
+        assert_eq!(ids, vec![42]);
+        assert!(
+            sender.captions().is_empty(),
+            "caption was already delivered on sent[0]: {:?}",
+            sender.captions()
+        );
     }
 }
