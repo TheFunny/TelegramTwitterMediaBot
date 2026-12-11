@@ -35,8 +35,8 @@ RUN set -eu; \
     else \
         case "${TARGETARCH:-amd64}" in \
             amd64) \
-                url="https://ffmpeg.martin-riedl.de/download/linux/amd64/1789931100_9.0.2/ffmpeg.zip"; \
-                sha256="fa8ecf4abbd290d98f7d188b8649cc6b391ae209a98452be955a15aab1909d7f"; \
+                url="https://ffmpeg.martin-riedl.de/download/linux/amd64/1795205506_9.1/ffmpeg.zip"; \
+                sha256="707d4fa675932cc310e39e1506ac9224049786119689e345fed1c453a8a0896e"; \
                 ;; \
             arm64) \
                 url="https://ffmpeg.martin-riedl.de/download/linux/arm64/1795204341_9.1/ffmpeg.zip"; \
