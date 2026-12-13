@@ -7,6 +7,7 @@ use super::{SendError, Task, forward_messages, send_animation, send_media_sequen
 use crate::ctx::AppContext;
 use crate::db::{now_f64, unix_now};
 use crate::handlers::log_key;
+use crate::i18n::{Locale, resolve_background_locale};
 use crate::link_cache::{CachedMedia, CachedMediaKind};
 use crate::media_sender::MediaSender;
 use crate::queue::{PersistentTaskQueue, QueueError};
@@ -168,11 +169,11 @@ pub(crate) fn release_keep_alive(task: &Task) {
 /// The edit-before-forward prompt's text. It names both controls and the TTL,
 /// because the buttons alone left users waiting for a forward that never came
 /// (nothing is forwarded until Confirm).
-pub(super) fn edit_prompt_text(ttl: std::time::Duration) -> String {
-    format!(
-        "Reply to edit the caption, or tap a template, then ↩️ Confirm to forward. \
-         Expires in {}. Nothing is forwarded until you confirm.",
-        coarsest_unit(ttl)
+pub(super) fn edit_prompt_text(locale: Locale, ttl: std::time::Duration) -> String {
+    crate::tr!(
+        locale,
+        "edit_before_forward.prompt",
+        ttl = coarsest_unit(locale, ttl)
     )
 }
 
@@ -180,17 +181,20 @@ pub(super) fn edit_prompt_text(ttl: std::time::Duration) -> String {
 /// the prompt in place (see `main`): announcing the expiry with a new message
 /// would wake the chat up to a full TTL later about a prompt nobody is
 /// waiting on.
-pub(crate) const EDIT_PROMPT_EXPIRED_TEXT: &str = "⌛ Expired — nothing was forwarded.";
+pub(crate) fn edit_prompt_expired_text(locale: Locale) -> String {
+    crate::tr!(locale, "edit_before_forward.expired")
+}
 
-/// `24h` / `90m` / `45s`: the coarsest whole unit, so the prompt stays short.
-fn coarsest_unit(ttl: std::time::Duration) -> String {
+/// `24h` / `90m` / `45s` (localized): the coarsest whole unit, so the prompt
+/// stays short.
+fn coarsest_unit(locale: Locale, ttl: std::time::Duration) -> String {
     let secs = ttl.as_secs();
     if secs >= 3600 {
-        format!("{}h", secs / 3600)
+        crate::tr!(locale, "duration.hours", n = secs / 3600)
     } else if secs >= 60 {
-        format!("{}m", secs / 60)
+        crate::tr!(locale, "duration.minutes", n = secs / 60)
     } else {
-        format!("{secs}s")
+        crate::tr!(locale, "duration.seconds", n = secs)
     }
 }
 
@@ -214,7 +218,10 @@ pub(crate) const CALLBACK_TEMPLATE_PREFIX: &str = "template|";
 /// templates live in a `HashMap`, so an unsorted walk would reshuffle the
 /// buttons between prompts. A name that cannot fit Telegram's callback-data
 /// limit is omitted; legacy/imported state cannot poison the whole prompt.
-pub(super) fn build_edit_markup(templates: &HashMap<String, String>) -> InlineKeyboardMarkup {
+pub(super) fn build_edit_markup(
+    locale: Locale,
+    templates: &HashMap<String, String>,
+) -> InlineKeyboardMarkup {
     let mut names: Vec<&String> = templates
         .keys()
         .filter(|name| CALLBACK_TEMPLATE_PREFIX.len() + name.len() <= MAX_CALLBACK_DATA_BYTES)
@@ -236,8 +243,14 @@ pub(super) fn build_edit_markup(templates: &HashMap<String, String>) -> InlineKe
         );
     }
     rows.push(vec![
-        InlineKeyboardButton::callback("↩️ Confirm", CALLBACK_FORWARD),
-        InlineKeyboardButton::callback("🛑 Skip", CALLBACK_SKIP),
+        InlineKeyboardButton::callback(
+            crate::tr!(locale, "edit_before_forward.button_confirm"),
+            CALLBACK_FORWARD,
+        ),
+        InlineKeyboardButton::callback(
+            crate::tr!(locale, "edit_before_forward.button_skip"),
+            CALLBACK_SKIP,
+        ),
     ]);
     InlineKeyboardMarkup::new(rows)
 }
@@ -273,11 +286,12 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
     let forward_channel_id = meta.forward_channel_id;
     let notify_chat_id = meta.notify_chat_id;
     let notify_message_id = meta.notify_message_id;
+    let locale = resolve_background_locale(ctx, Some(chat_id), meta.locale).await;
 
     if edit_before_forward {
         let templates = ctx.chat_store.get(chat_id).await.template;
-        let keyboard = build_edit_markup(&templates);
-        let mut text = edit_prompt_text(ctx.config.edit_message_ttl);
+        let keyboard = build_edit_markup(locale, &templates);
+        let mut text = edit_prompt_text(locale, ctx.config.edit_message_ttl);
         let shown = keyboard
             .inline_keyboard
             .iter()
@@ -289,8 +303,11 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
         let hidden = templates.len().saturating_sub(shown);
         if hidden > 0 {
             // The keyboard is capped; say so instead of silently hiding them.
-            text.push_str(&format!(
-                "\n({hidden} more templates not shown — /remove_template to prune.)"
+            text.push('\n');
+            text.push_str(&crate::tr!(
+                locale,
+                "edit_before_forward.hidden_templates",
+                count = hidden
             ));
         }
         // Reply to this post's own first media message rather than the user's
@@ -327,6 +344,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                                 forward_message_ids: message_ids,
                                 template: String::new(),
                                 created_at: unix_now(),
+                                locale: Some(locale),
                             },
                         );
                     })
@@ -346,7 +364,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                         ctx.sender,
                         notify_chat_id,
                         notify_message_id,
-                        "Could not save the edit-before-forward prompt — nothing was forwarded.",
+                        &crate::tr!(locale, "edit_before_forward.persist_failed"),
                     )
                     .await;
                 }
@@ -361,7 +379,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                     ctx.sender,
                     notify_chat_id,
                     notify_message_id,
-                    "Could not open the edit-before-forward prompt — nothing was forwarded.",
+                    &crate::tr!(locale, "edit_before_forward.open_failed"),
                 )
                 .await;
             }
@@ -382,6 +400,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             forward_offset: 0,
             notify_chat_id,
             notify_message_id,
+            locale: Some(locale),
         };
         match forward_messages(ctx, &forward_task).await {
             Ok(()) => {}
@@ -392,11 +411,12 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 // The forward is already committed from the user's side; if it
                 // cannot be queued, say so rather than going quiet.
                 if !enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
+                    let reason = crate::tr!(locale, "send.retry_not_queued_reason");
                     notify_failure(
                         ctx.sender,
                         notify_chat_id,
                         notify_message_id,
-                        &failure_text(task.source_url(), "retry could not be queued"),
+                        &failure_text(locale, task.source_url(), &reason),
                     )
                     .await;
                 }
@@ -406,7 +426,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                     ctx.sender,
                     notify_chat_id,
                     notify_message_id,
-                    &failure_text(None, &message),
+                    &failure_text(locale, None, &message),
                 )
                 .await;
             }
@@ -518,13 +538,13 @@ async fn send_media_or_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
 
 /// User-facing text for a task that will never run again: which link died and
 /// why. The raw error alone left the user guessing which post it was about.
-pub(super) fn failure_text(source_url: Option<&str>, message: &str) -> String {
+pub(super) fn failure_text(locale: Locale, source_url: Option<&str>, message: &str) -> String {
     match source_url.map(log_key) {
-        Some(key) => format!("Send failed permanently for {key}: {message}"),
+        Some(key) => crate::tr!(locale, "send.dead_letter_post", key = key, reason = message),
         // `ForwardMessages` carries no source URL (and neither does an
         // unparsable payload): that failure is about the channel copy, not
         // about a post.
-        None => format!("Forward failed permanently: {message}"),
+        None => crate::tr!(locale, "send.dead_letter_forward", reason = message),
     }
 }
 
@@ -575,11 +595,18 @@ pub(crate) async fn dead_letter_notify(
     }
     let notify_chat_id = payload.get("notify_chat_id").and_then(|v| v.as_i64());
     let notify_message_id = payload.get("notify_message_id").and_then(|v| v.as_i64());
+    let captured_locale = task.as_ref().and_then(Task::locale).or_else(|| {
+        payload
+            .get("locale")
+            .and_then(|v| serde_json::from_value::<Locale>(v.clone()).ok())
+    });
+    let locale = resolve_background_locale(ctx, notify_chat_id, captured_locale).await;
     notify_failure(
         ctx.sender,
         notify_chat_id,
         notify_message_id,
         &failure_text(
+            locale,
             task.as_ref()
                 .and_then(|task| task.source_url())
                 .or_else(|| payload_source_url(&payload)),

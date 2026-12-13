@@ -263,6 +263,7 @@ mod tests {
                 notify_chat_id: Some(1),
                 notify_message_id: Some(2),
                 cache_data: None,
+                locale: None,
             },
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index,
@@ -308,6 +309,7 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         }));
     }
 

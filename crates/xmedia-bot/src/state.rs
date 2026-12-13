@@ -2,6 +2,7 @@
 //! `data/task_queue.db`, shared with the task queue).
 
 use crate::db::unix_now;
+use crate::i18n::Locale;
 use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ pub struct ChatData {
     /// site name (twitter/bsky/misskey/pixiv/bilibili) -> user-supplied caption format
     /// with {url} {author} {author_url} {title} {content} {tags} placeholders.
     pub message_format: HashMap<String, String>,
+    /// Explicit chat language override set via `/language`; `None` auto-detects
+    /// from the sender's Telegram `language_code` and falls back to
+    /// `DEFAULT_LANGUAGE`.
+    #[serde(default)]
+    pub language: Option<Locale>,
 }
 
 impl ChatData {
@@ -39,6 +45,10 @@ pub struct EditMessage {
     pub template: String,
     /// Unix seconds at registration; expiry = created_at + ttl.
     pub created_at: i64,
+    /// Locale active when the prompt was created, used by the periodic sweep
+    /// when rewriting the expired prompt text.
+    #[serde(default)]
+    pub locale: Option<Locale>,
 }
 
 impl EditMessage {
@@ -232,9 +242,9 @@ impl ChatStore {
     }
 
     /// Removes edit-before-forward records whose `created_at + ttl` is in the
-    /// past. Returns the removed `(chat_id, prompt_message_id)` pairs so the
-    /// caller can clear the prompt's buttons.
-    pub async fn prune_expired(&self, ttl: Duration) -> Vec<(i64, i64)> {
+    /// past. Returns the removed `(chat_id, prompt_message_id, locale)` tuples
+    /// so the caller can clear the prompt's buttons in the right language.
+    pub async fn prune_expired(&self, ttl: Duration) -> Vec<(i64, i64, Option<Locale>)> {
         let now = unix_now();
         let ttl_secs = ttl.as_secs() as i64;
         // Chats worth looking at, from a cache snapshot: the ones with an
@@ -284,11 +294,12 @@ impl ChatStore {
             let _guard = lock.lock().await;
             let mut data = self.get(chat_id).await;
             let before = data.edit_message.len();
+            let chat_lang = data.language;
             data.edit_message.retain(|key, entry| {
                 if !entry.is_expired(now, ttl) {
                     return true;
                 }
-                removed.push((chat_id, *key));
+                removed.push((chat_id, *key, entry.locale.or(chat_lang)));
                 false
             });
             if data.edit_message.len() != before {
@@ -356,6 +367,7 @@ mod tests {
                                 forward_message_ids: vec![i],
                                 template: String::new(),
                                 created_at: 0,
+                                locale: None,
                             },
                         );
                     })
@@ -381,6 +393,7 @@ mod tests {
             forward_message_ids: vec![9],
             template: String::new(),
             created_at,
+            locale: None,
         }
     }
 
@@ -401,7 +414,7 @@ mod tests {
 
         let removed = store.prune_expired(Duration::from_secs(60)).await;
 
-        assert_eq!(removed, vec![(7, 1)]);
+        assert_eq!(removed, vec![(7, 1, None)]);
         let data = store.get(7).await;
         assert!(data.edit_message.contains_key(&2), "live record pruned");
         assert_eq!(
@@ -430,7 +443,7 @@ mod tests {
         assert!(store.cache.lock().get(&7).is_none());
         assert_eq!(
             store.prune_expired(Duration::from_secs(60)).await,
-            vec![(7, 1)]
+            vec![(7, 1, None)]
         );
     }
 
@@ -505,7 +518,7 @@ mod tests {
 
         let removed = store.prune_expired(Duration::from_secs(60)).await;
 
-        assert_eq!(removed, vec![(8, 1)]);
+        assert_eq!(removed, vec![(8, 1, None)]);
         let data = store.get(8).await;
         assert!(data.edit_message.is_empty());
         assert_eq!(

@@ -3,6 +3,7 @@
 
 use super::{log_key, reply};
 use crate::ctx::AppContext;
+use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
 use crate::link_cache::{CachedMedia, CachedMediaKind, CachedPost};
 use crate::media_sender::MediaSender;
 use crate::send::{self, Delivery, MediaItemPayload, MediaRef, Task};
@@ -212,6 +213,7 @@ async fn dispatch_send(
     reply_to: MessageId,
     task: &Task,
     url: &str,
+    locale: Locale,
     started: std::time::Instant,
 ) {
     let result = match task {
@@ -245,15 +247,15 @@ async fn dispatch_send(
             // enqueue that failed (DB write) would leave the user waiting for
             // a retry nothing can deliver.
             let promised = if send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
-                format!(
-                    "Send failed for {} — retrying in {delay_seconds:.0}s.",
-                    log_key(url)
+                let seconds = format!("{delay_seconds:.0}");
+                crate::tr!(
+                    locale,
+                    "send.retry_queued",
+                    key = log_key(url),
+                    seconds = seconds
                 )
             } else {
-                format!(
-                    "Send failed for {} and the retry could not be queued — please send the link again.",
-                    log_key(url)
-                )
+                crate::tr!(locale, "send.retry_queue_failed", key = log_key(url))
             };
             let _ = reply(ctx.sender, chat_id, reply_to, promised).await;
         }
@@ -271,7 +273,7 @@ async fn dispatch_send(
                 ctx.sender,
                 chat_id,
                 reply_to,
-                format!("Send failed: {err_message}"),
+                crate::tr!(locale, "send.permanent_failed", reason = err_message),
             )
             .await;
         }
@@ -331,13 +333,14 @@ pub(crate) enum PostSend {
 
 /// Delivery target for one URL pipeline invocation.
 #[derive(Clone, Copy)]
-struct SendTarget {
+struct SendTarget<'a> {
     chat_id: i64,
     reply_to_message_id: i64,
     post_send: PostSend,
+    user_lang: Option<&'a str>,
 }
 
-impl SendTarget {
+impl SendTarget<'_> {
     fn reply_to(self) -> MessageId {
         MessageId(self.reply_to_message_id as i32)
     }
@@ -347,11 +350,12 @@ impl SendTarget {
 /// between the fresh-fetch, link-cache and `/test` paths.
 fn build_send_task(
     chat_data: &ChatData,
-    target: SendTarget,
+    target: SendTarget<'_>,
     source_url: String,
     caption: String,
     items: Vec<MediaItemPayload>,
     cache_data: Option<CachedPost>,
+    locale: Locale,
 ) -> Task {
     // Notification ids stay set in both modes: a queued retry that
     // dead-letters should still tell the chat.
@@ -367,6 +371,7 @@ fn build_send_task(
             forward_channel_id,
             notify_chat_id: Some(target.chat_id),
             notify_message_id: Some(target.reply_to_message_id),
+            locale: Some(locale),
         },
         source_url,
         caption,
@@ -392,6 +397,7 @@ pub(crate) async fn url_media(
     reply_to_message_id: i64,
     url: &str,
     post_send: PostSend,
+    user_lang: Option<&str>,
 ) {
     // Shared with the pipeline: once the media types are known the indicator
     // switches from "typing" to "sending photo/video".
@@ -400,6 +406,7 @@ pub(crate) async fn url_media(
         chat_id,
         reply_to_message_id,
         post_send,
+        user_lang,
     };
     run_with_chat_action(
         ctx.sender,
@@ -505,35 +512,23 @@ impl ActionHint {
 /// User-facing text for a failed fetch. The [`FetchError`] class is what tells
 /// the user whether the post is gone, withheld or the source is refusing
 /// requests; a single generic sentence threw that away.
-fn fetch_error_message(err: &x_media::site::FetchError) -> String {
+fn fetch_error_message(locale: Locale, err: &x_media::site::FetchError) -> String {
     use x_media::site::FetchError;
     match err {
-        FetchError::NotFound => "Post not found (deleted, private or unavailable).".to_string(),
-        FetchError::Sensitive => concat!(
-            "This post's media is withheld (age-restricted). ",
-            "The bot owner must set TWITTER_AUTH_TOKEN to fetch it."
-        )
-        .to_string(),
-        FetchError::Blocked => {
-            "The source site refused the request (risk control). Try again later.".to_string()
-        }
+        FetchError::NotFound => crate::tr!(locale, "fetch_error.not_found"),
+        FetchError::Sensitive => crate::tr!(locale, "fetch_error.sensitive"),
+        FetchError::Blocked => crate::tr!(locale, "fetch_error.blocked"),
         FetchError::Disabled { site } => {
-            format!("{} support is disabled on this bot.", site_title(site))
+            crate::tr!(locale, "fetch_error.disabled", site = site_title(site))
         }
         FetchError::RateLimited { .. }
         | FetchError::RiskControl { .. }
         | FetchError::Transient(_)
-        | FetchError::Http(_) => {
-            "The source site is unavailable right now (tried 3 times). Try again later.".to_string()
-        }
-        FetchError::MediaPrep(_) => concat!(
-            "Could not prepare this post's media (its download or encode failed). ",
-            "Try again later."
-        )
-        .to_string(),
+        | FetchError::Http(_) => crate::tr!(locale, "fetch_error.unavailable"),
+        FetchError::MediaPrep(_) => crate::tr!(locale, "fetch_error.media_prep"),
         // Parse/shape surprises, pixiv auth details, oversized media: nothing
         // actionable for the user beyond "this did not work".
-        _ => "Failed to fetch media from this link.".to_string(),
+        _ => crate::tr!(locale, "fetch_error.generic"),
     }
 }
 
@@ -555,16 +550,18 @@ async fn settings_or_report(
     ctx: &AppContext<'_>,
     chat_id: i64,
     reply_to: MessageId,
+    user_lang: Option<&str>,
 ) -> Option<ChatData> {
     match ctx.chat_store.try_get(chat_id).await {
         Ok(data) => Some(data),
         Err(()) => {
             log::error!("chat settings read failed for chat={chat_id}; not sending");
+            let locale = resolve_locale_from(None, user_lang, ctx.config.default_language);
             let _ = reply(
                 ctx.sender,
                 chat_id,
                 reply_to,
-                "Couldn't read this chat's settings. Please try again.",
+                crate::tr!(locale, "common.chat_state_read_error"),
             )
             .await;
             None
@@ -574,7 +571,7 @@ async fn settings_or_report(
 
 async fn send_cached_post(
     ctx: &AppContext<'_>,
-    target: SendTarget,
+    target: SendTarget<'_>,
     key: &str,
     url: &str,
     cached: CachedPost,
@@ -583,9 +580,15 @@ async fn send_cached_post(
 ) {
     log::debug!("link cache hit for {key}");
     let reply_to = target.reply_to();
-    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to).await else {
+    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to, target.user_lang).await
+    else {
         return;
     };
+    let locale = resolve_locale_from(
+        chat_data.language,
+        target.user_lang,
+        ctx.config.default_language,
+    );
     // Cache keys are prefixed with the site id ("twitter:…"), matching the
     // value a fresh fetch would read from Fetched::site_id.
     let site = key.split(':').next().unwrap_or("");
@@ -615,13 +618,14 @@ async fn send_cached_post(
         caption,
         items,
         Some(cached),
+        locale,
     );
-    dispatch_send(ctx, target.chat_id, reply_to, &task, url, started).await;
+    dispatch_send(ctx, target.chat_id, reply_to, &task, url, locale, started).await;
 }
 
 async fn send_fetched_post(
     ctx: &AppContext<'_>,
-    target: SendTarget,
+    target: SendTarget<'_>,
     url: &str,
     fetched: &x_media::site::Fetched,
     hint: &parking_lot::Mutex<ActionHint>,
@@ -629,9 +633,15 @@ async fn send_fetched_post(
 ) {
     crate::telemetry::note_fetch_success(fetched.site_id);
     let reply_to = target.reply_to();
-    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to).await else {
+    let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to, target.user_lang).await
+    else {
         return;
     };
+    let locale = resolve_locale_from(
+        chat_data.language,
+        target.user_lang,
+        ctx.config.default_language,
+    );
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
     let items: Vec<MediaItemPayload> = fetched
@@ -653,6 +663,7 @@ async fn send_fetched_post(
             target.chat_id,
             target.reply_to_message_id,
             caption.into_owned(),
+            locale,
         )
         .await;
         return;
@@ -666,6 +677,7 @@ async fn send_fetched_post(
         caption,
         items,
         cache_data,
+        locale,
     );
     // Hand the keep-alive temp dir (ugoira / bsky remux MP4) to the retry
     // registry so queued retries can still read the local file after `fetched`
@@ -673,12 +685,12 @@ async fn send_fetched_post(
     if let Some(dir) = fetched.keep_alive() {
         send::KEEP_ALIVE.lock().push(dir);
     }
-    dispatch_send(ctx, target.chat_id, reply_to, &task, url, started).await;
+    dispatch_send(ctx, target.chat_id, reply_to, &task, url, locale, started).await;
 }
 
 async fn url_media_inner(
     ctx: &AppContext<'_>,
-    target: SendTarget,
+    target: SendTarget<'_>,
     url: &str,
     hint: &parking_lot::Mutex<ActionHint>,
 ) {
@@ -727,7 +739,14 @@ async fn url_media_inner(
                 ctx.notify_admins(&alert).await;
             }
             log::error!("fetch [key={key_label}]: {}", super::log_escape(&err_text));
-            let _ = reply(ctx.sender, target.chat_id, reply_to, fetch_error_message(e)).await;
+            let locale = resolve_locale(ctx, target.chat_id, target.user_lang).await;
+            let _ = reply(
+                ctx.sender,
+                target.chat_id,
+                reply_to,
+                fetch_error_message(locale, e),
+            )
+            .await;
         }
         Ok(Some(fetched)) => {
             send_fetched_post(ctx, target, url, fetched, hint, started).await;
@@ -752,7 +771,15 @@ mod tests {
         let ctx = stores.ctx(&sender);
         stores.link_cache().put("twitter:1", &cached_photo()).await;
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
 
         // The cached file id went out as a group send; the permanent failure
         // then triggered the fire-and-forget reply (its mock error is fine).
@@ -784,7 +811,15 @@ mod tests {
         cached.media[0].file_id.clear();
         stores.link_cache().put("twitter:1", &cached).await;
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
 
         assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
         // Still cached, still degraded: a degraded entry keeps serving.
@@ -809,7 +844,15 @@ mod tests {
         let raw = rusqlite::Connection::open(stores.db_path()).unwrap();
         raw.execute_batch("DROP TABLE chat_state").unwrap();
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
 
         assert_eq!(
             sender.calls(),
@@ -836,7 +879,15 @@ mod tests {
         }];
         stores.link_cache().put("twitter:1", &entry).await;
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
 
         assert_eq!(sender.calls(), vec!["send_chat_action", "send_animation"]);
         assert_eq!(
@@ -960,7 +1011,15 @@ mod tests {
             entry.content = text.into();
             stores.link_cache().put("twitter:1", &entry).await;
 
-            url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+            url_media(
+                &ctx,
+                1,
+                2,
+                "https://x.com/u/status/1",
+                PostSend::FromChat,
+                None,
+            )
+            .await;
 
             assert_eq!(sender.captions(), vec![expected], "text {text:?}");
         }
@@ -983,6 +1042,7 @@ mod tests {
             2,
             "https://x.com/i/status/1992471125734142256",
             PostSend::FromChat,
+            None,
         )
         .await;
 
@@ -1010,6 +1070,7 @@ mod tests {
             2,
             "https://example.com/not-a-post",
             PostSend::FromChat,
+            None,
         )
         .await;
         assert_eq!(sender.calls(), vec!["send_chat_action"]);
@@ -1121,7 +1182,15 @@ mod tests {
         stores.link_cache().put("twitter:1", &cached_photo()).await;
         seed_post_send_settings(&ctx).await;
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::FromChat).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
 
         // Media group, then the edit prompt (edit-before-forward wins over the
         // channel forward, which only runs once the prompt is confirmed).
@@ -1141,7 +1210,15 @@ mod tests {
         stores.link_cache().put("twitter:1", &cached_photo()).await;
         seed_post_send_settings(&ctx).await;
 
-        url_media(&ctx, 1, 2, "https://x.com/u/status/1", PostSend::Suppressed).await;
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::Suppressed,
+            None,
+        )
+        .await;
 
         assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
         // The send is otherwise ordinary: the post stays cached (this is also
@@ -1169,11 +1246,13 @@ mod tests {
                 chat_id: 1,
                 reply_to_message_id: 2,
                 post_send: PostSend::FromChat,
+                user_lang: None,
             },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
             None,
+            Locale::En,
         );
         let Task::SendMediaSequence { meta, .. } = with_chat else {
             panic!("expected a media sequence task");
@@ -1187,11 +1266,13 @@ mod tests {
                 chat_id: 1,
                 reply_to_message_id: 2,
                 post_send: PostSend::Suppressed,
+                user_lang: None,
             },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
             None,
+            Locale::En,
         );
         let Task::SendMediaSequence { meta, .. } = suppressed else {
             panic!("expected a media sequence task");
@@ -1276,15 +1357,15 @@ mod tests {
     fn fetch_errors_map_to_distinct_user_messages() {
         use x_media::site::FetchError;
 
-        let disabled = fetch_error_message(&FetchError::Disabled { site: "pixiv" });
+        let disabled = fetch_error_message(Locale::En, &FetchError::Disabled { site: "pixiv" });
         assert_eq!(disabled, "Pixiv support is disabled on this bot.");
         assert_eq!(
-            fetch_error_message(&FetchError::NotFound),
+            fetch_error_message(Locale::En, &FetchError::NotFound),
             "Post not found (deleted, private or unavailable)."
         );
-        let sensitive = fetch_error_message(&FetchError::Sensitive);
+        let sensitive = fetch_error_message(Locale::En, &FetchError::Sensitive);
         assert!(sensitive.contains("TWITTER_AUTH_TOKEN"), "{sensitive}");
-        let blocked = fetch_error_message(&FetchError::Blocked);
+        let blocked = fetch_error_message(Locale::En, &FetchError::Blocked);
         assert!(blocked.contains("refused"), "{blocked}");
     }
 
@@ -1371,11 +1452,13 @@ mod tests {
                 chat_id: 1,
                 reply_to_message_id: 2,
                 post_send: PostSend::FromChat,
+                user_lang: None,
             },
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![payload],
             None,
+            Locale::En,
         );
         assert!(
             matches!(task, Task::SendAnimation { .. }),

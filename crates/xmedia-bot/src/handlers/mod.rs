@@ -25,6 +25,7 @@ pub use statics::{CHAT_STORE, CONFIG, DB, LINK_CACHE, TASK_QUEUE};
 pub use url_workers::{start_url_workers, status as url_worker_status, stop_url_workers};
 
 use crate::ctx::AppContext;
+use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
 use crate::media_sender::MediaSender;
 use commands::{Command, execute_command};
 use teloxide::RequestError;
@@ -53,6 +54,7 @@ pub(crate) async fn check_user_fetch_limit(
     chat_id: i64,
     reply_to: MessageId,
     user_id: Option<i64>,
+    locale: Locale,
 ) -> bool {
     let Some(uid) = user_id else {
         return true;
@@ -65,7 +67,7 @@ pub(crate) async fn check_user_fetch_limit(
             ctx.sender,
             chat_id,
             reply_to,
-            "Too many requests — please wait a few seconds and try again.",
+            crate::tr!(locale, "common.rate_limited"),
         )
         .await;
         return false;
@@ -175,8 +177,10 @@ async fn edit_message_handler(
     chat_id: i64,
     reply_to_message_id: i64,
     text: &str,
+    user_lang: Option<&str>,
 ) -> bool {
     let chat_data = ctx.chat_store.get(chat_id).await;
+    let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
     let Some(edit) = chat_data.edit_message.get(&reply_to_message_id) else {
         return false;
     };
@@ -229,7 +233,11 @@ async fn edit_message_handler(
                 ctx.sender,
                 chat_id,
                 MessageId(reply_to_message_id as i32),
-                format!("Could not update the caption ({reason}). Send it again to retry."),
+                crate::tr!(
+                    locale,
+                    "edit_before_forward.caption_update_failed",
+                    reason = reason
+                ),
             )
             .await;
         }
@@ -282,11 +290,15 @@ pub(crate) async fn handle_message(
         message.chat.id
     );
     log::trace!("message text: {text_preview}");
+    let user_lang = message
+        .from
+        .as_ref()
+        .and_then(|from| from.language_code.as_deref());
     // URL/edit flows only run in private chats; commands run in any chat.
     if is_private
         && let Some(reply) = message.reply_to_message()
         && let Some(text) = message.text()
-        && edit_message_handler(ctx, message.chat.id.0, reply.id.0 as i64, text).await
+        && edit_message_handler(ctx, message.chat.id.0, reply.id.0 as i64, text, user_lang).await
     {
         return respond(());
     }
@@ -318,6 +330,7 @@ pub(crate) async fn handle_message(
             let keys: Vec<String> = urls.iter().map(|u| log_key(u)).collect();
             log::debug!("queuing {} supported URL(s): {keys:?}", urls.len());
         }
+        let mut resolved_locale = None;
         for url in urls {
             if let Some(key) = x_media::site::cache_key(&url)
                 && ctx
@@ -325,9 +338,20 @@ pub(crate) async fn handle_message(
                     .get(&key, ctx.config.link_cache_ttl)
                     .await
                     .is_none()
-                && !check_user_fetch_limit(ctx, message.chat.id.0, message.id, user_id).await
             {
-                break;
+                let locale = match resolved_locale {
+                    Some(locale) => locale,
+                    None => {
+                        let locale = resolve_locale(ctx, message.chat.id.0, user_lang).await;
+                        resolved_locale = Some(locale);
+                        locale
+                    }
+                };
+                if !check_user_fetch_limit(ctx, message.chat.id.0, message.id, user_id, locale)
+                    .await
+                {
+                    break;
+                }
             }
             // Clone out of the lock: the parking_lot guard is !Send and must
             // not be held across the await below.
@@ -352,15 +376,17 @@ pub(crate) async fn handle_message(
         // the expectation is there). Unsupported links stay ignored; the hint
         // names the two paths that do work. Channels are excluded — the reply
         // would be posted into the channel itself.
-        let _ = reply(ctx.sender, message.chat.id.0, message.id, GROUP_LINK_HINT).await;
+        let locale = resolve_locale(ctx, message.chat.id.0, user_lang).await;
+        let _ = reply(
+            ctx.sender,
+            message.chat.id.0,
+            message.id,
+            crate::tr!(locale, "hints.group_link_only"),
+        )
+        .await;
     }
     respond(())
 }
-
-/// Answer for a link posted where the pipeline does not run (a group): links
-/// are private-chat only, inline mode is the group path.
-const GROUP_LINK_HINT: &str =
-    "Links are handled in private chat only — send me this link there, or use inline mode here.";
 
 #[cfg(test)]
 mod tests {
@@ -396,7 +422,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now() - 90_000).await;
 
-        let consumed = edit_message_handler(&ctx, 1, PROMPT_ID, "new caption").await;
+        let consumed = edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await;
 
         assert!(!consumed, "an expired prompt must not consume the reply");
         assert!(
@@ -416,7 +442,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
 
-        let consumed = edit_message_handler(&ctx, 1, PROMPT_ID, "new caption").await;
+        let consumed = edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await;
 
         assert!(consumed, "a reply to the prompt must be consumed");
         assert_eq!(
@@ -432,7 +458,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        edit_message_handler(&ctx, 1, PROMPT_ID, "<script>alert(1)</script>").await;
+        edit_message_handler(&ctx, 1, PROMPT_ID, "<script>alert(1)</script>", None).await;
 
         // No raw markup from user text may reach the HTML caption.
         assert_eq!(
@@ -454,7 +480,7 @@ mod tests {
         // The edit failed (message deleted etc.); the reply must still be
         // swallowed instead of being treated as a link to fetch — and the user
         // must be told, because the text they sent is gone either way.
-        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption").await);
+        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await);
         assert_eq!(sender.calls(), vec!["edit_message_caption", "send_message"]);
         let notice = sender.messages().join(" ");
         assert!(notice.contains("Could not update the caption"), "{notice}");
@@ -472,7 +498,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
 
-        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption").await);
+        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await);
         assert_eq!(
             sender.calls(),
             vec!["edit_message_caption", "edit_message_caption"]
@@ -491,7 +517,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
 
-        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption").await);
+        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await);
         assert_eq!(sender.calls(), vec!["edit_message_caption", "send_message"]);
     }
 
@@ -503,7 +529,7 @@ mod tests {
 
         // No prompt record for that message id → the reply runs the normal
         // (URL/command) path instead.
-        assert!(!edit_message_handler(&ctx, 1, PROMPT_ID, "hello").await);
+        assert!(!edit_message_handler(&ctx, 1, PROMPT_ID, "hello", None).await);
         assert!(sender.calls().is_empty());
     }
 
@@ -562,7 +588,10 @@ mod tests {
         handle_message(&ctx, &bot, group).await.unwrap();
 
         assert_eq!(api.methods(), vec!["EditMessageCaption", "SendMessage"]);
-        assert_eq!(api.body("SendMessage")["text"], GROUP_LINK_HINT);
+        assert_eq!(
+            api.body("SendMessage")["text"],
+            crate::tr!(Locale::En, "hints.group_link_only")
+        );
 
         // A channel stays silent: the hint reply would be posted into the
         // channel itself, so the same link must produce no further call.
@@ -619,6 +648,7 @@ mod tests {
                         forward_message_ids: vec![FORWARDED_ID],
                         template: "t".into(),
                         created_at: crate::db::unix_now(),
+                        locale: None,
                     },
                 );
             })
@@ -627,7 +657,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
 
         let long_reply = "字".repeat(1200);
-        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, &long_reply).await);
+        assert!(edit_message_handler(&ctx, 1, PROMPT_ID, &long_reply, None).await);
         let caption = &sender.captions()[0];
         assert!(
             caption.encode_utf16().count() <= x_media::site::MAX_CAPTION_CHARS,

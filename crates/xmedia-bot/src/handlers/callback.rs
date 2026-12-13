@@ -7,6 +7,7 @@
 
 use crate::ctx::AppContext;
 use crate::db::unix_now;
+use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
 use crate::send::{self, CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, Task};
 use crate::state::EditMessage;
 use teloxide::RequestError;
@@ -70,6 +71,7 @@ async fn claim_or_answer(
     chat_id: i64,
     prompt_message_id: i64,
     require_channel: bool,
+    locale: Locale,
 ) -> Option<(EditMessage, Option<i64>)> {
     let toast = match claim_prompt(ctx, chat_id, prompt_message_id, require_channel).await {
         Ok(ClaimResult::Claimed { edit, channel_id }) => return Some((edit, channel_id)),
@@ -77,17 +79,17 @@ async fn claim_or_answer(
             log::debug!(
                 "callback from {chat_id}: no live edit record for prompt {prompt_message_id}"
             );
-            "Expired"
+            crate::tr!(locale, "callback.expired")
         }
         Ok(ClaimResult::NoChannel) => {
             log::debug!("forward callback without a forward channel set");
-            "No forward channel set."
+            crate::tr!(locale, "callback.no_channel")
         }
-        Err(()) => "Could not read chat settings. Try again.",
+        Err(()) => crate::tr!(locale, "common.chat_state_read_error"),
     };
     let _ = ctx
         .sender
-        .answer_callback_query(callback_query_id.clone(), Some(toast.to_string()))
+        .answer_callback_query(callback_query_id.clone(), Some(toast))
         .await;
     None
 }
@@ -100,13 +102,15 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
         return respond(());
     };
     let ctx = AppContext::from_statics(&bot);
+    let user_lang = query.from.language_code.as_deref();
     if !ctx
         .config
         .is_allowed(Some(message.chat().id.0), Some(query.from.id.0 as i64))
     {
+        let locale = resolve_locale(&ctx, message.chat().id.0, user_lang).await;
         let _ = ctx
             .sender
-            .answer_callback_query(query.id, Some("Not authorized.".to_string()))
+            .answer_callback_query(query.id, Some(crate::tr!(locale, "common.not_authorized")))
             .await;
         return respond(());
     }
@@ -116,6 +120,7 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
         message.chat().id.0,
         message.id().0 as i64,
         &data,
+        user_lang,
     )
     .await;
     respond(())
@@ -128,13 +133,24 @@ async fn handle_callback(
     chat_id: i64,
     prompt_message_id: i64,
     data: &str,
+    user_lang: Option<&str>,
 ) {
     if data == CALLBACK_SKIP {
-        handle_skip(ctx, callback_query_id, chat_id, prompt_message_id).await;
+        let locale = resolve_locale(ctx, chat_id, user_lang).await;
+        handle_skip(ctx, callback_query_id, chat_id, prompt_message_id, locale).await;
     } else if data == CALLBACK_FORWARD {
-        handle_forward(ctx, callback_query_id, chat_id, prompt_message_id).await;
+        let locale = resolve_locale(ctx, chat_id, user_lang).await;
+        handle_forward(ctx, callback_query_id, chat_id, prompt_message_id, locale).await;
     } else if let Some(name) = data.strip_prefix(CALLBACK_TEMPLATE_PREFIX) {
-        handle_template(ctx, callback_query_id, chat_id, prompt_message_id, name).await;
+        handle_template(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            name,
+            user_lang,
+        )
+        .await;
     }
 }
 
@@ -143,10 +159,18 @@ async fn handle_skip(
     callback_query_id: CallbackQueryId,
     chat_id: i64,
     prompt_message_id: i64,
+    locale: Locale,
 ) {
-    if claim_or_answer(ctx, &callback_query_id, chat_id, prompt_message_id, false)
-        .await
-        .is_none()
+    if claim_or_answer(
+        ctx,
+        &callback_query_id,
+        chat_id,
+        prompt_message_id,
+        false,
+        locale,
+    )
+    .await
+    .is_none()
     {
         return;
     }
@@ -162,7 +186,7 @@ async fn handle_skip(
         .sender
         .answer_callback_query(
             callback_query_id,
-            Some("Skipped — nothing was forwarded.".to_string()),
+            Some(crate::tr!(locale, "callback.skipped")),
         )
         .await;
 }
@@ -172,9 +196,17 @@ async fn handle_forward(
     callback_query_id: CallbackQueryId,
     chat_id: i64,
     prompt_message_id: i64,
+    locale: Locale,
 ) {
-    let Some((edit, channel_id)) =
-        claim_or_answer(ctx, &callback_query_id, chat_id, prompt_message_id, true).await
+    let Some((edit, channel_id)) = claim_or_answer(
+        ctx,
+        &callback_query_id,
+        chat_id,
+        prompt_message_id,
+        true,
+        locale,
+    )
+    .await
     else {
         return;
     };
@@ -189,6 +221,7 @@ async fn handle_forward(
         forward_offset: 0,
         notify_chat_id: Some(chat_id),
         notify_message_id: Some(prompt_message_id),
+        locale: Some(locale),
     };
     let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, &forward_task));
     let mut acked_early = false;
@@ -200,7 +233,7 @@ async fn handle_forward(
                 .sender
                 .answer_callback_query(
                     callback_query_id.clone(),
-                    Some("Forwarding…".to_string()),
+                    Some(crate::tr!(locale, "callback.forwarding")),
                 )
                 .await;
             forward_fut.await
@@ -212,7 +245,7 @@ async fn handle_forward(
                 "forwarded {} message(s) to channel {channel_id}",
                 edit.forward_message_ids.len()
             );
-            ("✅ Forwarded".to_string(), true, true)
+            (crate::tr!(locale, "callback.forwarded"), true, true)
         }
         Err(send::SendError::Retryable {
             delay_seconds,
@@ -221,11 +254,15 @@ async fn handle_forward(
             let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
             if queued {
                 log::info!("forward queued for retry in {delay_seconds:.1}s");
-                ("Forward queued for retry.".to_string(), true, false)
+                (
+                    crate::tr!(locale, "callback.forward_retry_queued"),
+                    true,
+                    false,
+                )
             } else {
                 log::error!("forward retry could not be queued");
                 (
-                    "Forward failed and the retry could not be queued.".to_string(),
+                    crate::tr!(locale, "callback.forward_retry_failed"),
                     true,
                     false,
                 )
@@ -240,9 +277,9 @@ async fn handle_forward(
                 Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
             );
             let answer = if partial {
-                format!("Forward failed partway: {message}")
+                crate::tr!(locale, "callback.forward_failed_partway", reason = message)
             } else {
-                format!("Forward failed: {message}")
+                crate::tr!(locale, "callback.forward_failed", reason = message)
             };
             (answer, partial, false)
         }
@@ -283,13 +320,18 @@ async fn handle_template(
     chat_id: i64,
     prompt_message_id: i64,
     name: &str,
+    user_lang: Option<&str>,
 ) {
     let chat_data = ctx.chat_store.get(chat_id).await;
+    let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
     let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
         log::debug!("callback from {chat_id}: no edit record for prompt {prompt_message_id}");
         let _ = ctx
             .sender
-            .answer_callback_query(callback_query_id, Some("Expired".to_string()))
+            .answer_callback_query(
+                callback_query_id,
+                Some(crate::tr!(locale, "callback.expired")),
+            )
             .await;
         return;
     };
@@ -303,7 +345,10 @@ async fn handle_template(
             .await;
         let _ = ctx
             .sender
-            .answer_callback_query(callback_query_id, Some("Expired".to_string()))
+            .answer_callback_query(
+                callback_query_id,
+                Some(crate::tr!(locale, "callback.expired")),
+            )
             .await;
         return;
     }
@@ -349,7 +394,11 @@ async fn handle_template(
                     super::log_escape(name),
                     super::log_escape(&reason)
                 );
-                answer = Some(format!("Could not apply the template: {reason}"));
+                answer = Some(crate::tr!(
+                    locale,
+                    "callback.template_apply_failed",
+                    reason = reason
+                ));
             }
         }
     }
@@ -381,7 +430,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl", None).await;
 
         assert_eq!(
             sender.calls(),
@@ -401,7 +450,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl", None).await;
 
         // The caption never changed, so the toast says so and the record does
         // not claim the template was applied.
@@ -425,7 +474,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(
             sender.calls(),
@@ -447,7 +496,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "skip").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "skip", None).await;
 
         assert_eq!(
             sender.calls(),
@@ -477,7 +526,7 @@ mod tests {
         let ctx = stores.ctx(&bot);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(
             api.methods(),
@@ -501,7 +550,7 @@ mod tests {
             .await
             .unwrap();
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(sender.calls(), vec!["answer_callback_query"]);
         assert_eq!(
@@ -520,7 +569,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         // The queued row carries the message ids itself, so it owns the
         // forward from here and the prompt is closed with it. Keeping it live
@@ -546,7 +595,7 @@ mod tests {
         );
 
         // A second tap finds no record: it cannot enqueue a duplicate copy.
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
         assert_eq!(
             sender.calls(),
             vec![
@@ -584,7 +633,7 @@ mod tests {
             .await
             .unwrap();
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(
             sender.calls(),
@@ -607,7 +656,7 @@ mod tests {
         );
 
         // A second Confirm finds no record: it cannot copy the first batch again.
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
         let copies = sender
             .calls()
             .iter()
@@ -625,7 +674,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(
             sender.calls(),
@@ -650,13 +699,13 @@ mod tests {
         let ctx = stores.ctx(&sender);
 
         // No record at all.
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
         assert_eq!(sender.answers(), vec![Some("Expired".to_string())]);
 
         // A record past its TTL (nothing swept it yet) is dropped on use.
         let stale = crate::db::unix_now() - ctx.config.edit_message_ttl.as_secs() as i64 - 1;
         seed_prompt(&ctx, "", stale).await;
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
         assert_eq!(
             sender.answers(),
             vec![Some("Expired".to_string()), Some("Expired".to_string())]
@@ -684,6 +733,7 @@ mod tests {
             1,
             PROMPT_ID,
             "forward",
+            None,
         );
         let second_and_sweep = async {
             copy_started.notified().await;
@@ -702,6 +752,7 @@ mod tests {
                 1,
                 PROMPT_ID,
                 "forward",
+                None,
             )
             .await;
         };
@@ -743,7 +794,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
 
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward").await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
 
         assert_eq!(sender.answers(), vec![Some("Forwarding…".to_string())]);
         assert_eq!(

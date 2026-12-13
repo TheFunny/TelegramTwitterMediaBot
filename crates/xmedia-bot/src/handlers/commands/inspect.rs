@@ -5,6 +5,7 @@ use super::{is_bot_admin, reply_to_cmd, supported_sites_list};
 use crate::ctx::AppContext;
 use crate::handlers::log_key;
 use crate::handlers::urls::{PostSend, url_media};
+use crate::i18n::Locale;
 use std::sync::{Arc, LazyLock};
 use teloxide::RequestError;
 use teloxide::types::{ChatId, Message};
@@ -30,21 +31,28 @@ pub(super) async fn handle_test(
     ctx: &AppContext<'_>,
     message: &Message,
     arg: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
     if !message.chat.is_private() && !is_bot_admin(ctx, message) {
-        return reply_to_cmd(ctx, message, "Use /test in a private chat.").await;
+        return reply_to_cmd(
+            ctx,
+            message,
+            crate::tr!(locale, "inspect.test_private_only"),
+        )
+        .await;
     }
     let url = arg.trim();
     if url.is_empty() {
-        return reply_to_cmd(ctx, message, "Usage: /test <post url>").await;
+        return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.test_usage")).await;
     }
     if x_media::site::cache_key(url).is_none() {
         return reply_to_cmd(
             ctx,
             message,
-            format!(
-                "No enabled site matches this link ({}).",
-                supported_sites_list()
+            crate::tr!(
+                locale,
+                "inspect.no_site_match",
+                sites = supported_sites_list(locale)
             ),
         )
         .await;
@@ -54,6 +62,7 @@ pub(super) async fn handle_test(
         message.chat.id.0,
         message.id,
         message.from.as_ref().map(|u| u.id.0 as i64),
+        locale,
     )
     .await
     {
@@ -61,12 +70,17 @@ pub(super) async fn handle_test(
     }
     let _command_fetch = acquire_command_fetch_slot().await;
     log::info!("test: sending [key={}]", log_key(url));
+    let user_lang = message
+        .from
+        .as_ref()
+        .and_then(|u| u.language_code.as_deref());
     url_media(
         ctx,
         message.chat.id.0,
         message.id.0 as i64,
         url,
         PostSend::Suppressed,
+        user_lang,
     )
     .await;
     drop(_command_fetch);
@@ -77,16 +91,18 @@ pub(super) async fn handle_debug(
     ctx: &AppContext<'_>,
     message: &Message,
     arg: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
     let url = arg.trim();
     if url.is_empty() {
-        return reply_to_cmd(ctx, message, "Usage: /debug <post url>").await;
+        return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.debug_usage")).await;
     }
     if !crate::handlers::check_user_fetch_limit(
         ctx,
         message.chat.id.0,
         message.id,
         message.from.as_ref().map(|u| u.id.0 as i64),
+        locale,
     )
     .await
     {
@@ -99,15 +115,21 @@ pub(super) async fn handle_debug(
             reply_to_cmd(
                 ctx,
                 message,
-                format!(
-                    "No enabled site matches this link ({}).",
-                    supported_sites_list()
+                crate::tr!(
+                    locale,
+                    "inspect.no_site_match",
+                    sites = supported_sites_list(locale)
                 ),
             )
             .await?;
         }
         Err(e) => {
-            reply_to_cmd(ctx, message, format!("Fetch failed: {e}")).await?;
+            reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(locale, "inspect.fetch_failed", error = e),
+            )
+            .await?;
         }
         Ok(Some(fetched)) => {
             let format = ctx

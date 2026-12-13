@@ -11,6 +11,7 @@ A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misske
 - **Inline mode & caching**: Supports `@bot <link>` inline queries (skips uncached media requiring a Referer or local transcoding); caches Telegram `file_id`s locally to re-send repeat links without re-fetching
 - **Forwarding & templates**: Bind a forward channel, edit captions before forwarding with reusable templates, and customize per-site caption formats
 - **Persistent retries**: Automatically retries failed sends with persistence and notifies on permanent failure
+- **Multi-language UI**: Ships with English (`en`) and Simplified Chinese (`zh-CN`); auto-detects each user's Telegram client language with per-chat `/language` override and `DEFAULT_LANGUAGE` fallback
 
 ## Quick Start
 
@@ -88,6 +89,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | Edit-before-forward prompt expiry in seconds |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | Link cache expiry in seconds (7 days) |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | Collapse post body into a blockquote at or above this character count (`0` disables) |
+| `DEFAULT_LANGUAGE` | `en` | Fallback UI language when neither a per-chat override nor the user's Telegram language matches (`en`, `zh-CN`) |
 | `DATA_DIR` | `data` | Directory for the SQLite database `task_queue.db` |
 | `RUST_LOG` | `info,hyper_util=warn,reqwest=warn` | Log filter (e.g. `info,xmedia_bot=debug,x_media=debug` for debugging) |
 | `TELOXIDE_PROXY` | — | HTTP proxy (e.g. `http://127.0.0.1:10808`); **never leave blank** (omit when unused); in Docker add it to `docker-compose.yml` using `host.docker.internal` |
@@ -109,6 +111,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 |---|---|
 | `/start` | Show introduction and supported sites |
 | `/help` | List all commands and usage |
+| `/language [code\|auto]` | View or switch chat language (`en`, `zh-CN`, or `auto` to follow client language) |
 | `/set_forward_channel <channel>` | Bind a forward channel (`@channel` or channel ID) |
 | `/remove_forward_channel` | Remove the forward channel |
 | `/edit_before_forward` | Toggle edit-before-forward: reply to the prompt or tap a template button to edit the caption, then `Confirm` to forward or `Skip` to cancel |

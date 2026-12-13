@@ -1,0 +1,194 @@
+# English (default / fallback) locale for xmedia-bot.
+# Keys are referenced via `tr!(locale, "section.key", ...)` in Rust source.
+
+bot:
+  description: >-
+    Send a post link from X/Twitter, Pixiv, Bluesky, Misskey (misskey.io) or Bilibili
+    and get its images, videos and GIFs back with the title, author and tags.
+    Links are handled in private chats; a group can use inline mode. /help lists every command.
+  short_description: "Post links (X, Pixiv, Bluesky, Misskey, Bilibili) -> media messages"
+
+commands:
+  start: "Get started"
+  help: "Show command help"
+  language: "Set chat language (auto to detect)"
+  set_forward_channel: "Set forward channel (@channel or ID)"
+  remove_forward_channel: "Remove forward channel"
+  edit_before_forward: "Toggle edit-before-forward"
+  set_template: "Reply with [] to save as template"
+  remove_template: "Remove a saved template"
+  settings: "Show this chat's settings"
+  bot_dict: "Show chat state (debug; admin only)"
+  status: "Show bot runtime status (admin only)"
+  recheck_pixiv: "Re-validate and re-enable Pixiv (admin only)"
+  set_format: "Set site caption format (- to reset)"
+  clear_cache: "Clear link cache (admin; optional URL, else all)"
+  test: "Send a link's media (no forwarding)"
+  debug: "Parse a link and report it (debug; nothing sent)"
+
+start:
+  welcome: |-
+    Send me a post link and I'll send back its images, videos and GIFs with the title, author and tags.
+
+    Supported: X/Twitter, Pixiv, Bluesky, Misskey (misskey.io), Bilibili.
+    In a private chat just paste the link. In a group, use inline mode (type @, pick me, then the link).
+
+    /help lists every command.
+
+help:
+  header: "Turn X/Pixiv/Bluesky/Misskey/Bilibili links into media messages"
+  footer: |-
+    Arguments
+      /language [code|auto] — view or switch chat language
+      /set_forward_channel <@channel or channel id>
+      /set_template <name> — reply to a message containing [] to save it
+      /remove_template <name> — see /settings for saved names
+      /set_format <site> <format> — '-' restores the built-in format
+      /test <link> / /debug <link>
+
+    Caption placeholders (for /set_format)
+      {url} {author} {author_url} {title} {content} {tags}
+      A template's [] is replaced by the post link when forwarding.
+
+    Links are handled in private chats only; in a group use inline mode.
+
+common:
+  or_conjunction: "%{head} or %{last}"
+  chat_state_read_error: "Couldn't read chat settings. Please try again."
+  admin_only: "Admin only."
+  group_admin_only: "Only group administrators can change chat settings."
+  group_admin_verify_failed: "Could not verify your group administrator status."
+  not_authorized: "Not authorized."
+  rate_limited: "Too many requests — please wait a few seconds and try again."
+
+hints:
+  group_link_only: "Links are handled in private chat only — send me this link there, or use inline mode here."
+
+settings:
+  forward_channel_set: "Forward channel: %{id}"
+  forward_channel_unset: "Forward channel: not set (use /set_forward_channel <@channel or id>)"
+  edit_before_forward: "Edit before forward: %{state}"
+  state_on: "on"
+  state_off: "off"
+  language_auto: "Language: auto (fallback: %{default})"
+  language_set: "Language: %{lang}"
+  formats_default: "Caption formats: built-in for every site"
+  formats_header: "Caption formats:"
+  templates_none: "Templates: none"
+  templates_list: "Templates (%{count}): %{names}"
+  templates_more: ", +%{count} more"
+
+language:
+  current_auto: |-
+    Language: auto (follows your Telegram language; fallback: %{default}).
+    Available: %{available}
+    Use /language <code> or /language auto.
+  current_set: |-
+    Language: %{lang}.
+    Available: %{available}
+    Use /language <code> or /language auto.
+  updated: "Language set to %{lang}."
+  updated_memory_only: "Language set to %{lang} in memory only; retry later."
+  reset_auto: "Language reset to auto-detect."
+  reset_auto_memory_only: "Language reset in memory only; retry later."
+  unknown: "Unknown language '%{input}'. Available: %{available}, auto."
+
+forward_channel:
+  set_ok: "Forward channel set."
+  set_memory_only: "Forward channel set in memory only; retry later."
+  usage: "Usage: /set_forward_channel <@channel or channel id>"
+  not_channel: "The given ID or username is not a channel."
+  not_admin: "You are not an administrator of that channel."
+  not_bot_admin: |-
+    %{error}
+    Please add the bot as an administrator of the channel.
+  not_bot_can_post: "The bot doesn't have permission to post in that channel."
+  removed: "Forward channel removed."
+  none_to_remove: "No forward channel is set."
+
+edit_before_forward:
+  need_channel: "Set a forward channel first with /set_forward_channel."
+  disabled: "Edit-before-forward disabled."
+  enabled: "Edit-before-forward enabled."
+  caption_update_failed: "Could not update the caption (%{reason}). Send it again to retry."
+  prompt: "Reply to edit the caption, or tap a template, then ↩️ Confirm to forward. Expires in %{ttl}. Nothing is forwarded until you confirm."
+  hidden_templates: "(%{count} more templates not shown — /remove_template to prune.)"
+  expired: "⌛ Expired — nothing was forwarded."
+  button_confirm: "↩️ Confirm"
+  button_skip: "🛑 Skip"
+  persist_failed: "Could not save the edit-before-forward prompt — nothing was forwarded."
+  open_failed: "Could not open the edit-before-forward prompt — nothing was forwarded."
+
+template:
+  need_reply: "Reply to a message containing [] to save it as a template."
+  need_placeholder: "The replied message must contain [] as the link placeholder."
+  need_name: "Usage: /set_template <name> (reply to a message containing [])"
+  name_too_long: "Template name is too long (max %{max} bytes)."
+  body_too_long: "Template is too long (max %{max} characters)."
+  saved: "Template '%{name}' saved."
+  saved_memory_only: "Template '%{name}' saved in memory only; retry later."
+  max_reached: "This chat already has the maximum of %{max} templates."
+  remove_usage: "Usage: /remove_template <name> (see /settings for saved names)"
+  removed: "Template '%{name}' removed."
+  not_found_none: "No template named '%{name}'. None are saved yet."
+  not_found_saved: "No template named '%{name}'. Saved: %{names}"
+
+format:
+  usage: "Usage: /set_format <site> <format>"
+  unknown_site: "Unknown site. Use %{sites}."
+  reset_ok: "Format reset to the built-in one."
+  reset_memory_only: "Reset in memory only; retry later."
+  unknown_placeholder: "Unknown placeholder {%{token}}. Available: %{available}"
+  set_ok: "Format set. Use /debug <link> to preview the caption."
+  set_memory_only: "Format set in memory only; retry later."
+
+inspect:
+  test_private_only: "Use /test in a private chat."
+  test_usage: "Usage: /test <post url>"
+  debug_usage: "Usage: /debug <post url>"
+  no_site_match: "No enabled site matches this link (%{sites})."
+  fetch_failed: "Fetch failed: %{error}"
+
+admin:
+  pixiv_enabled: "Pixiv token validated; Pixiv support is enabled."
+  pixiv_failed: "Pixiv recheck failed: %{error}"
+  cache_cleared_one: "Cleared %{count} cached entry."
+  cache_cleared_other: "Cleared %{count} cached entries."
+  cache_entry_cleared_one: "Cleared cache for %{url} (%{count} entry)."
+  cache_entry_cleared_other: "Cleared cache for %{url} (%{count} entries)."
+  unrecognized_link: "Unrecognized link. Use a %{sites} post URL."
+
+fetch_error:
+  not_found: "Post not found (deleted, private or unavailable)."
+  sensitive: "This post's media is withheld (age-restricted). The bot owner must set TWITTER_AUTH_TOKEN to fetch it."
+  blocked: "The source site refused the request (risk control). Try again later."
+  disabled: "%{site} support is disabled on this bot."
+  unavailable: "The source site is unavailable right now (tried 3 times). Try again later."
+  media_prep: "Could not prepare this post's media (its download or encode failed). Try again later."
+  generic: "Failed to fetch media from this link."
+
+send:
+  retry_queued: "Send failed for %{key} — retrying in %{seconds}s."
+  retry_queue_failed: "Send failed for %{key} and the retry could not be queued — please send the link again."
+  permanent_failed: "Send failed: %{reason}"
+  text_post_failed: "Could not send this post's text."
+  dead_letter_post: "Send failed permanently for %{key}: %{reason}"
+  dead_letter_forward: "Forward failed permanently: %{reason}"
+  retry_not_queued_reason: "retry could not be queued"
+
+callback:
+  expired: "Expired"
+  no_channel: "No forward channel set."
+  skipped: "Skipped — nothing was forwarded."
+  forwarding: "Forwarding…"
+  forwarded: "✅ Forwarded"
+  forward_retry_queued: "Forward queued for retry."
+  forward_retry_failed: "Forward failed and the retry could not be queued."
+  forward_failed: "Forward failed: %{reason}"
+  forward_failed_partway: "Forward failed partway: %{reason}"
+  template_apply_failed: "Could not apply the template: %{reason}"
+
+duration:
+  hours: "%{n}h"
+  minutes: "%{n}m"
+  seconds: "%{n}s"

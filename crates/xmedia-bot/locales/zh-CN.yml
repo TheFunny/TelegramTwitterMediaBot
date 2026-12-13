@@ -1,0 +1,193 @@
+# Simplified Chinese (zh-CN) locale for xmedia-bot.
+
+bot:
+  description: >-
+    发送 X/Twitter、Pixiv、Bluesky、Misskey (misskey.io) 或 Bilibili 帖子链接，
+    自动获取其中的图片、视频和动图，并附带标题、作者和标签。
+    私聊可直接发送链接，群组请使用内联模式。发送 /help 查看全部命令。
+  short_description: "将 X / Pixiv / Bluesky / Misskey / Bilibili 帖子链接转为媒体消息"
+
+commands:
+  start: "开始使用"
+  help: "查看命令帮助"
+  language: "设置聊天语言（auto 自动检测）"
+  set_forward_channel: "设置转发频道（@频道 或 ID）"
+  remove_forward_channel: "移除转发频道"
+  edit_before_forward: "开关转发前编辑说明"
+  set_template: "回复含 [] 的消息保存为模板"
+  remove_template: "删除已保存的模板"
+  settings: "查看当前聊天设置"
+  bot_dict: "查看聊天原始状态（调试，仅管理员）"
+  status: "查看机器人运行状态（仅管理员）"
+  recheck_pixiv: "重新验证并启用 Pixiv（仅管理员）"
+  set_format: "设置站点文案格式（- 恢复默认）"
+  clear_cache: "清理链接缓存（管理员；可选指定链接）"
+  test: "测试发送链接媒体（不触发转发）"
+  debug: "解析链接并输出调试报告（不发送媒体）"
+
+start:
+  welcome: |-
+    直接发送帖子链接，我会返回其中的图片、视频和动图，并附带标题、作者与标签。
+
+    支持站点：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili。
+    私聊中直接粘贴链接即可；在群组中请使用内联模式（输入 @ 选择本机器人后粘贴链接）。
+
+    发送 /help 查看全部命令。
+
+help:
+  header: "将 X / Pixiv / Bluesky / Misskey / Bilibili 链接转为媒体消息"
+  footer: |-
+    参数说明
+      /language [语言码|auto] — 查看或切换聊天语言
+      /set_forward_channel <@频道 或 频道 ID>
+      /set_template <名称> — 回复一条包含 [] 的消息即可保存为模板
+      /remove_template <名称> — 可通过 /settings 查看已保存的模板名
+      /set_format <站点> <格式> — 传入 '-' 恢复内置格式
+      /test <链接> / /debug <链接>
+
+    文案占位符（用于 /set_format）
+      {url} {author} {author_url} {title} {content} {tags}
+      转发时，模板中的 [] 会自动替换为帖子链接。
+
+    直发链接仅在私聊中处理；群组请使用内联模式。
+
+common:
+  or_conjunction: "%{head} 或 %{last}"
+  chat_state_read_error: "无法读取聊天设置，请稍后重试。"
+  admin_only: "仅机器人管理员可用。"
+  group_admin_only: "仅群组管理员可修改聊天设置。"
+  group_admin_verify_failed: "无法验证你的群组管理员身份。"
+  not_authorized: "无权限使用。"
+  rate_limited: "请求过于频繁，请稍等几秒后再试。"
+
+hints:
+  group_link_only: "直发链接仅支持在私聊中处理——请私聊发送链接，或在群内使用内联模式。"
+
+settings:
+  forward_channel_set: "转发频道：%{id}"
+  forward_channel_unset: "转发频道：未设置（使用 /set_forward_channel <@频道 或 ID>）"
+  edit_before_forward: "转发前编辑：%{state}"
+  state_on: "开启"
+  state_off: "关闭"
+  language_auto: "语言：自动检测（默认回退：%{default}）"
+  language_set: "语言：%{lang}"
+  formats_default: "文案格式：所有站点均使用内置默认"
+  formats_header: "文案格式："
+  templates_none: "模板：无"
+  templates_list: "模板（%{count}）：%{names}"
+  templates_more: "，另有 %{count} 个"
+
+language:
+  current_auto: |-
+    当前语言：自动检测（跟随你的 Telegram 客户端语言；默认回退：%{default}）。
+    可选语言：%{available}
+    使用 /language <语言码> 切换，或 /language auto 恢复自动检测。
+  current_set: |-
+    当前语言：%{lang}。
+    可选语言：%{available}
+    使用 /language <语言码> 切换，或 /language auto 恢复自动检测。
+  updated: "语言已切换为 %{lang}。"
+  updated_memory_only: "语言已临时切换为 %{lang}（仅内存生效，请稍后重试以持久化）。"
+  reset_auto: "已恢复为自动检测语言。"
+  reset_auto_memory_only: "已临时恢复自动检测（仅内存生效，请稍后重试以持久化）。"
+  unknown: "未知语言 '%{input}'。可选：%{available}、auto。"
+
+forward_channel:
+  set_ok: "已设置转发频道。"
+  set_memory_only: "转发频道已临时设置（仅内存生效，请稍后重试以持久化）。"
+  usage: "用法：/set_forward_channel <@频道 或 频道 ID>"
+  not_channel: "指定的 ID 或用户名不是频道。"
+  not_admin: "你不是该频道的管理员。"
+  not_bot_admin: |-
+    %{error}
+    请先将机器人添加为该频道的管理员。
+  not_bot_can_post: "机器人没有在该频道发帖的权限。"
+  removed: "已移除转发频道。"
+  none_to_remove: "当前未设置转发频道。"
+
+edit_before_forward:
+  need_channel: "请先通过 /set_forward_channel 设置转发频道。"
+  disabled: "已关闭转发前编辑。"
+  enabled: "已开启转发前编辑。"
+  caption_update_failed: "无法更新文案（%{reason}），请重新发送以重试。"
+  prompt: "回复此消息可修改文案，或点击下方模板按钮，完成后点击 ↩️ 确认转发。%{ttl} 后过期，确认前不会转发。"
+  hidden_templates: "（另有 %{count} 个模板未显示，可使用 /remove_template 清理。）"
+  expired: "⌛ 已过期 — 未转发任何消息。"
+  button_confirm: "↩️ 确认转发"
+  button_skip: "🛑 跳过"
+  persist_failed: "无法保存转发前编辑提示 — 未转发任何消息。"
+  open_failed: "无法发送转发前编辑提示 — 未转发任何消息。"
+
+template:
+  need_reply: "请回复一条包含 [] 的消息来保存为模板。"
+  need_placeholder: "所回复的消息必须包含 [] 作为链接占位符。"
+  need_name: "用法：/set_template <名称>（回复包含 [] 的消息）"
+  name_too_long: "模板名称过长（最多 %{max} 字节）。"
+  body_too_long: "模板内容过长（最多 %{max} 字符）。"
+  saved: "已保存模板 '%{name}'。"
+  saved_memory_only: "模板 '%{name}' 已临时保存（仅内存生效，请稍后重试以持久化）。"
+  max_reached: "当前聊天已达到模板数量上限（最多 %{max} 个）。"
+  remove_usage: "用法：/remove_template <名称>（可通过 /settings 查看已保存的模板名）"
+  removed: "已删除模板 '%{name}'。"
+  not_found_none: "未找到名为 '%{name}' 的模板，当前尚未保存任何模板。"
+  not_found_saved: "未找到名为 '%{name}' 的模板。已保存：%{names}"
+
+format:
+  usage: "用法：/set_format <站点> <格式>"
+  unknown_site: "未知站点。可选：%{sites}。"
+  reset_ok: "已恢复该站点的内置默认格式。"
+  reset_memory_only: "已临时恢复默认格式（仅内存生效，请稍后重试以持久化）。"
+  unknown_placeholder: "未知占位符 {%{token}}。可用占位符：%{available}"
+  set_ok: "格式已设置。使用 /debug <链接> 可预览渲染后的文案。"
+  set_memory_only: "格式已临时设置（仅内存生效，请稍后重试以持久化）。"
+
+inspect:
+  test_private_only: "请在私聊中使用 /test。"
+  test_usage: "用法：/test <帖子链接>"
+  debug_usage: "用法：/debug <帖子链接>"
+  no_site_match: "没有已启用的站点匹配该链接（支持：%{sites}）。"
+  fetch_failed: "获取失败：%{error}"
+
+admin:
+  pixiv_enabled: "Pixiv 凭据验证成功，已重新启用 Pixiv 支持。"
+  pixiv_failed: "Pixiv 验证失败：%{error}"
+  cache_cleared_one: "已清理 %{count} 条链接缓存。"
+  cache_cleared_other: "已清理 %{count} 条链接缓存。"
+  cache_entry_cleared_one: "已清理 %{url} 的缓存（%{count} 条）。"
+  cache_entry_cleared_other: "已清理 %{url} 的缓存（%{count} 条）。"
+  unrecognized_link: "无法识别该链接，请提供 %{sites} 帖子链接。"
+
+fetch_error:
+  not_found: "未找到该帖子（可能已删除、设为私密或不可访问）。"
+  sensitive: "该帖子的媒体内容受限（年龄限制），需由机器人管理员配置 TWITTER_AUTH_TOKEN 才能获取。"
+  blocked: "源站拒绝了请求（触发风控），请稍后再试。"
+  disabled: "本机器人未启用 %{site} 支持。"
+  unavailable: "源站当前不可用（已重试 3 次），请稍后再试。"
+  media_prep: "无法处理该帖子的媒体（下载或转码失败），请稍后再试。"
+  generic: "无法从该链接获取媒体。"
+
+send:
+  retry_queued: "%{key} 发送失败 — 将在 %{seconds} 秒后重试。"
+  retry_queue_failed: "%{key} 发送失败，且无法加入重试队列 — 请重新发送链接。"
+  permanent_failed: "发送失败：%{reason}"
+  text_post_failed: "无法发送该帖子的文本内容。"
+  dead_letter_post: "%{key} 永久发送失败：%{reason}"
+  dead_letter_forward: "永久转发失败：%{reason}"
+  retry_not_queued_reason: "无法加入重试队列"
+
+callback:
+  expired: "已过期"
+  no_channel: "未设置转发频道。"
+  skipped: "已跳过 — 未转发。"
+  forwarding: "转发中…"
+  forwarded: "✅ 已转发"
+  forward_retry_queued: "转发已加入重试队列。"
+  forward_retry_failed: "转发失败，且无法加入重试队列。"
+  forward_failed: "转发失败：%{reason}"
+  forward_failed_partway: "转发中途失败：%{reason}"
+  template_apply_failed: "无法应用模板：%{reason}"
+
+duration:
+  hours: "%{n} 小时"
+  minutes: "%{n} 分钟"
+  seconds: "%{n} 秒"

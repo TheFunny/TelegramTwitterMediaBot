@@ -12,6 +12,7 @@ mod config;
 mod ctx;
 mod db;
 mod handlers;
+mod i18n;
 mod link_cache;
 mod media_sender;
 mod photo;
@@ -20,6 +21,8 @@ mod rate_limit;
 mod send;
 mod state;
 mod telemetry;
+
+rust_i18n::i18n!("locales", fallback = "en");
 
 use ctx::CONTEXT;
 use handlers::{CONFIG, TASK_QUEUE};
@@ -132,11 +135,12 @@ fn log_effective_config() {
         n => format!("{n} chars"),
     };
     log::info!(
-        "config: {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, proxy={}",
+        "config: {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, default lang {}, proxy={}",
         CONFIG.admin_ids.len(),
         crate::handlers::db_path().display(),
         CONFIG.edit_message_ttl.as_secs(),
         CONFIG.link_cache_ttl.as_secs(),
+        CONFIG.default_language.code(),
         if std::env::var("TELOXIDE_PROXY").is_ok() {
             "yes"
         } else {
@@ -426,18 +430,19 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
                 );
             }
         }
-        for (chat_id, prompt_message_id) in removed {
+        for (chat_id, prompt_message_id, prompt_locale) in removed {
             // Rewritten in place, not announced: the sweep is a background
             // timer, and a fresh message would wake the chat up to a full TTL
             // later about a prompt the user already walked away from. The edit
             // drops the buttons too. If the prompt was already deleted this
             // fails with a 400 "message to edit not found" — log and ignore.
+            let locale = i18n::resolve_background_locale(&ctx, Some(chat_id), prompt_locale).await;
             if let Err(e) = ctx
                 .sender
                 .edit_message_text(
                     ChatId(chat_id),
                     MessageId(prompt_message_id as i32),
-                    send::EDIT_PROMPT_EXPIRED_TEXT.to_string(),
+                    send::edit_prompt_expired_text(locale),
                 )
                 .await
             {
@@ -556,7 +561,8 @@ mod tests {
             api_error("Bad Request: message to edit not found")
         });
         let ctx = stores.ctx(&sender);
-        // Chat 1 holds a prompt past its ttl; chat 2 a live one.
+        // Chat 1 holds an English prompt past its ttl; chat 2 a live one;
+        // chat 3 a Chinese prompt past its ttl.
         let stale = crate::db::unix_now() - config.edit_message_ttl.as_secs() as i64 - 1;
         seed_prompt(&ctx, "", stale).await;
         stores
@@ -570,6 +576,24 @@ mod tests {
                         forward_message_ids: vec![FORWARDED_ID],
                         template: String::new(),
                         created_at: crate::db::unix_now(),
+                        locale: None,
+                    },
+                );
+            })
+            .await
+            .unwrap();
+        stores
+            .chat_store()
+            .update(3, |data| {
+                data.edit_message.insert(
+                    PROMPT_ID,
+                    EditMessage {
+                        url: "https://x.com/u/status/3".into(),
+                        chat_id: 3,
+                        forward_message_ids: vec![FORWARDED_ID],
+                        template: String::new(),
+                        created_at: stale,
+                        locale: Some(i18n::Locale::ZhCn),
                     },
                 );
             })
@@ -600,8 +624,19 @@ mod tests {
 
         assert_eq!(
             sender.edited_texts(),
-            vec![(1, PROMPT_ID, send::EDIT_PROMPT_EXPIRED_TEXT.to_string())],
-            "exactly the expired prompt, rewritten in place"
+            vec![
+                (
+                    1,
+                    PROMPT_ID,
+                    send::edit_prompt_expired_text(i18n::Locale::En)
+                ),
+                (
+                    3,
+                    PROMPT_ID,
+                    send::edit_prompt_expired_text(i18n::Locale::ZhCn)
+                ),
+            ],
+            "exactly the expired prompts, rewritten in place in their own locales"
         );
         assert!(
             !ctx.chat_store

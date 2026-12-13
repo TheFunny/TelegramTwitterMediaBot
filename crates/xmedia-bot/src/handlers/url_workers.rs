@@ -57,12 +57,17 @@ pub async fn start_url_workers() {
                         let job = rx.lock().await.recv().await;
                         match job {
                             Some((message, url)) => {
+                                let user_lang = message
+                                    .from
+                                    .as_ref()
+                                    .and_then(|u| u.language_code.as_deref());
                                 url_media(
                                     &CONTEXT,
                                     message.chat.id.0,
                                     message.id.0 as i64,
                                     &url,
                                     PostSend::FromChat,
+                                    user_lang,
                                 )
                                 .await;
                             }

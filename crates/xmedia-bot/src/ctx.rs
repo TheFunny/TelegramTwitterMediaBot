@@ -150,6 +150,7 @@ pub(crate) mod test_support {
                         forward_message_ids: vec![FORWARDED_ID],
                         template: template.to_string(),
                         created_at,
+                        locale: None,
                     },
                 );
             })
@@ -170,12 +171,16 @@ pub(crate) mod test_support {
         pub(crate) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let pool = crate::db::open_store(dir.path().join("ctx.db").to_str().unwrap()).unwrap();
+            let mut config = Config::load();
+            // Pin default language so host DEFAULT_LANGUAGE env never makes
+            // assertions flaky.
+            config.default_language = crate::i18n::Locale::En;
             TestStores {
                 _dir: dir,
                 chat_store: ChatStore::new(Arc::clone(&pool)),
                 task_queue: PersistentTaskQueue::new(Arc::clone(&pool)),
                 link_cache: LinkCache::new(Arc::clone(&pool)),
-                config: Config::load(),
+                config,
                 pool,
             }
         }

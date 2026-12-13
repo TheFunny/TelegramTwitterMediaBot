@@ -2,10 +2,11 @@
 //! caption templates, caption formats, and `/settings`.
 
 use super::{
-    CHAT_STATE_READ_ERROR, MAX_SETTINGS_CHARS, cap_text, reply_to_cmd, require_chat_admin,
+    MAX_SETTINGS_CHARS, cap_text, chat_state_read_error, reply_to_cmd, require_chat_admin,
     supported_sites_list,
 };
 use crate::ctx::AppContext;
+use crate::i18n::{Locale, resolve_locale_from};
 use crate::state::ChatData;
 use teloxide::RequestError;
 use teloxide::prelude::*;
@@ -37,21 +38,33 @@ fn sorted_template_names(data: &ChatData) -> Vec<String> {
 
 /// `/settings`: what this chat is configured to do, readable by anyone in it
 /// (unlike `/bot_dict`, which dumps the raw state and is admin-only).
-fn settings_text(data: &ChatData) -> String {
+fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> String {
     let mut lines = Vec::new();
-    match data.forward_channel_id {
-        Some(id) => lines.push(format!("Forward channel: {id}")),
-        None => lines.push(
-            "Forward channel: not set (use /set_forward_channel <@channel or id>)".to_string(),
-        ),
+    match data.language {
+        Some(lang) => lines.push(crate::tr!(
+            locale,
+            "settings.language_set",
+            lang = lang.display_label()
+        )),
+        None => lines.push(crate::tr!(
+            locale,
+            "settings.language_auto",
+            default = default_language.display_label()
+        )),
     }
-    lines.push(format!(
-        "Edit before forward: {}",
-        if data.edit_before_forward {
-            "on"
-        } else {
-            "off"
-        }
+    match data.forward_channel_id {
+        Some(id) => lines.push(crate::tr!(locale, "settings.forward_channel_set", id = id)),
+        None => lines.push(crate::tr!(locale, "settings.forward_channel_unset")),
+    }
+    let state = if data.edit_before_forward {
+        crate::tr!(locale, "settings.state_on")
+    } else {
+        crate::tr!(locale, "settings.state_off")
+    };
+    lines.push(crate::tr!(
+        locale,
+        "settings.edit_before_forward",
+        state = state
     ));
     let mut formats: Vec<String> = data
         .message_format
@@ -60,29 +73,113 @@ fn settings_text(data: &ChatData) -> String {
         .collect();
     formats.sort();
     lines.push(if formats.is_empty() {
-        "Caption formats: built-in for every site".to_string()
+        crate::tr!(locale, "settings.formats_default")
     } else {
-        format!("Caption formats:\n  {}", formats.join("\n  "))
+        format!(
+            "{}\n  {}",
+            crate::tr!(locale, "settings.formats_header"),
+            formats.join("\n  ")
+        )
     });
     let names = sorted_template_names(data);
     lines.push(match names.len() {
-        0 => "Templates: none".to_string(),
-        n => format!(
-            "Templates ({n}): {}{}",
-            names
+        0 => crate::tr!(locale, "settings.templates_none"),
+        n => {
+            let shown = names
                 .iter()
                 .take(MAX_SETTINGS_TEMPLATE_NAMES)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join(", "),
+                .join(", ");
+            let mut line = crate::tr!(locale, "settings.templates_list", count = n, names = shown);
             if n > MAX_SETTINGS_TEMPLATE_NAMES {
-                format!(", +{} more", n - MAX_SETTINGS_TEMPLATE_NAMES)
-            } else {
-                String::new()
+                line.push_str(&crate::tr!(
+                    locale,
+                    "settings.templates_more",
+                    count = n - MAX_SETTINGS_TEMPLATE_NAMES
+                ));
             }
-        ),
+            line
+        }
     });
     cap_text(lines.join("\n"), MAX_SETTINGS_CHARS)
+}
+
+pub(super) async fn handle_language(
+    ctx: &AppContext<'_>,
+    bot: &Bot,
+    message: &Message,
+    arg: String,
+    user_lang: Option<&str>,
+    locale: Locale,
+) -> Result<(), RequestError> {
+    let chat_id = message.chat.id.0;
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let data = ctx.chat_store.get(chat_id).await;
+        let text = match data.language {
+            Some(lang) => crate::tr!(
+                locale,
+                "language.current_set",
+                lang = lang.display_label(),
+                available = Locale::available_codes()
+            ),
+            None => crate::tr!(
+                locale,
+                "language.current_auto",
+                default = ctx.config.default_language.display_label(),
+                available = Locale::available_codes()
+            ),
+        };
+        return reply_to_cmd(ctx, message, text).await;
+    }
+    if !require_chat_admin(ctx, bot, message, locale).await? {
+        return Ok(());
+    }
+    if arg.eq_ignore_ascii_case("auto") || arg == "-" {
+        let effective = resolve_locale_from(None, user_lang, ctx.config.default_language);
+        let text = match ctx
+            .chat_store
+            .update(chat_id, |data| {
+                data.language = None;
+            })
+            .await
+        {
+            Ok((_, true)) => crate::tr!(effective, "language.reset_auto"),
+            Ok((_, false)) => crate::tr!(effective, "language.reset_auto_memory_only"),
+            Err(()) => chat_state_read_error(locale),
+        };
+        return reply_to_cmd(ctx, message, text).await;
+    }
+    let Some(target) = Locale::parse_code(arg) else {
+        return reply_to_cmd(
+            ctx,
+            message,
+            crate::tr!(
+                locale,
+                "language.unknown",
+                input = arg,
+                available = Locale::available_codes()
+            ),
+        )
+        .await;
+    };
+    let text = match ctx
+        .chat_store
+        .update(chat_id, |data| {
+            data.language = Some(target);
+        })
+        .await
+    {
+        Ok((_, true)) => crate::tr!(target, "language.updated", lang = target.display_label()),
+        Ok((_, false)) => crate::tr!(
+            target,
+            "language.updated_memory_only",
+            lang = target.display_label()
+        ),
+        Err(()) => chat_state_read_error(locale),
+    };
+    reply_to_cmd(ctx, message, text).await
 }
 
 /// The first `{…}` token in a caption format that is not a known placeholder
@@ -182,8 +279,9 @@ pub(super) async fn handle_set_forward_channel(
     bot: &Bot,
     message: &Message,
     channel: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let result = match validate_forward_channel(bot, message, channel).await {
@@ -194,24 +292,22 @@ pub(super) async fn handle_set_forward_channel(
             })
             .await
         {
-            Ok((_, true)) => "Add successfully.".to_string(),
-            Ok((_, false)) => "Forward channel set only in memory; retry later.".to_string(),
-            Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+            Ok((_, true)) => crate::tr!(locale, "forward_channel.set_ok"),
+            Ok((_, false)) => crate::tr!(locale, "forward_channel.set_memory_only"),
+            Err(()) => chat_state_read_error(locale),
         },
         Err(SetForwardChannelError::EmptyParameter) => {
-            "Receive empty parameter.\nYou should enter a channel id or username".to_string()
+            crate::tr!(locale, "forward_channel.usage")
         }
         Err(SetForwardChannelError::NotChannel) => {
-            "Given id / username is not a channel".to_string()
+            crate::tr!(locale, "forward_channel.not_channel")
         }
-        Err(SetForwardChannelError::NotAdmin) => {
-            "You are not an administrator of the channel".to_string()
-        }
+        Err(SetForwardChannelError::NotAdmin) => crate::tr!(locale, "forward_channel.not_admin"),
         Err(SetForwardChannelError::NotBotAdmin(e)) => {
-            e.to_string() + "\nPlease add the bot as an admin to the channel"
+            crate::tr!(locale, "forward_channel.not_bot_admin", error = e)
         }
         Err(SetForwardChannelError::NotBotCanPost) => {
-            "Bot can't post messages to the channel".to_string()
+            crate::tr!(locale, "forward_channel.not_bot_can_post")
         }
     };
     reply_to_cmd(ctx, message, result).await
@@ -221,8 +317,9 @@ pub(super) async fn handle_remove_forward_channel(
     ctx: &AppContext<'_>,
     bot: &Bot,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let text = match ctx
@@ -232,15 +329,15 @@ pub(super) async fn handle_remove_forward_channel(
                 data.forward_channel_id = None;
                 data.edit_before_forward = false;
                 data.edit_message.clear();
-                "Remove successfully.".to_string()
+                crate::tr!(locale, "forward_channel.removed")
             } else {
-                "No channel to remove.".to_string()
+                crate::tr!(locale, "forward_channel.none_to_remove")
             }
         })
         .await
     {
         Ok((text, _)) => text,
-        Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+        Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
 }
@@ -249,28 +346,29 @@ pub(super) async fn handle_edit_before_forward(
     ctx: &AppContext<'_>,
     bot: &Bot,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let text = match ctx
         .chat_store
         .update(message.chat.id.0, |data| {
             if data.forward_channel_id.is_none() {
-                "Please enable forward channel first.".to_string()
+                crate::tr!(locale, "edit_before_forward.need_channel")
             } else if data.edit_before_forward {
                 data.edit_before_forward = false;
                 data.edit_message.clear();
-                "Disable edit before forward.".to_string()
+                crate::tr!(locale, "edit_before_forward.disabled")
             } else {
                 data.edit_before_forward = true;
-                "Enable edit before forward.".to_string()
+                crate::tr!(locale, "edit_before_forward.enabled")
             }
         })
         .await
     {
         Ok((text, _)) => text,
-        Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+        Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
 }
@@ -280,26 +378,35 @@ pub(super) async fn handle_set_template(
     bot: &Bot,
     message: &Message,
     name: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
     let name = name.trim().to_string();
     let text = match message.reply_to_message() {
-        None => "Please reply to a message to set as template.".to_string(),
+        None => crate::tr!(locale, "template.need_reply"),
         Some(reply) => {
             let reply_text = reply.text().unwrap_or_default();
             if !reply_text.contains("[]") {
-                "Please reply to a message with [] to set as template.".to_string()
+                crate::tr!(locale, "template.need_placeholder")
             } else if name.is_empty() {
-                "Please provide a name for the template.".to_string()
+                crate::tr!(locale, "template.need_name")
             } else if name.len() > MAX_TEMPLATE_NAME_BYTES {
-                format!("Template name is too long (max {MAX_TEMPLATE_NAME_BYTES} bytes).")
+                crate::tr!(
+                    locale,
+                    "template.name_too_long",
+                    max = MAX_TEMPLATE_NAME_BYTES
+                )
             } else {
                 let template = html_escape::encode_text(reply_text);
                 if template.chars().count() > MAX_TEMPLATE_BODY_CHARS {
-                    format!("Template is too long (max {MAX_TEMPLATE_BODY_CHARS} characters).")
+                    crate::tr!(
+                        locale,
+                        "template.body_too_long",
+                        max = MAX_TEMPLATE_BODY_CHARS
+                    )
                 } else {
                     match ctx
                         .chat_store
@@ -314,14 +421,14 @@ pub(super) async fn handle_set_template(
                         })
                         .await
                     {
-                        Ok((Ok(()), true)) => "Template set.".to_string(),
+                        Ok((Ok(()), true)) => crate::tr!(locale, "template.saved", name = name),
                         Ok((Ok(()), false)) => {
-                            "Template set only in memory; retry later.".to_string()
+                            crate::tr!(locale, "template.saved_memory_only", name = name)
                         }
-                        Ok((Err(()), _)) => format!(
-                            "This chat already has the maximum of {MAX_TEMPLATES} templates."
-                        ),
-                        Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+                        Ok((Err(()), _)) => {
+                            crate::tr!(locale, "template.max_reached", max = MAX_TEMPLATES)
+                        }
+                        Err(()) => chat_state_read_error(locale),
                     }
                 }
             }
@@ -335,35 +442,36 @@ pub(super) async fn handle_remove_template(
     bot: &Bot,
     message: &Message,
     name: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
     let name = name.trim().to_string();
     if name.is_empty() {
-        return reply_to_cmd(
-            ctx,
-            message,
-            "Usage: /remove_template <name> (see /settings for the saved names)",
-        )
-        .await;
+        return reply_to_cmd(ctx, message, crate::tr!(locale, "template.remove_usage")).await;
     }
     let text = match ctx
         .chat_store
         .update(chat_id, |data| data.template.remove(&name).is_some())
         .await
     {
-        Ok((true, _)) => format!("Template '{name}' removed."),
+        Ok((true, _)) => crate::tr!(locale, "template.removed", name = name),
         Ok((false, _)) => {
             let names = sorted_template_names(&ctx.chat_store.get(chat_id).await);
             if names.is_empty() {
-                format!("No template named '{name}'. None are saved yet.")
+                crate::tr!(locale, "template.not_found_none", name = name)
             } else {
-                format!("No template named '{name}'. Saved: {}", names.join(", "))
+                crate::tr!(
+                    locale,
+                    "template.not_found_saved",
+                    name = name,
+                    names = names.join(", ")
+                )
             }
         }
-        Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+        Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
 }
@@ -371,9 +479,15 @@ pub(super) async fn handle_remove_template(
 pub(super) async fn handle_settings(
     ctx: &AppContext<'_>,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
     let data = ctx.chat_store.get(message.chat.id.0).await;
-    reply_to_cmd(ctx, message, settings_text(&data)).await
+    reply_to_cmd(
+        ctx,
+        message,
+        settings_text(&data, ctx.config.default_language, locale),
+    )
+    .await
 }
 
 pub(super) async fn handle_set_format(
@@ -381,8 +495,9 @@ pub(super) async fn handle_set_format(
     bot: &Bot,
     message: &Message,
     arg: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message).await? {
+    if !require_chat_admin(ctx, bot, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
@@ -391,14 +506,18 @@ pub(super) async fn handle_set_format(
             (site.trim(), format.trim().to_string())
         }
         _ => {
-            return reply_to_cmd(ctx, message, "Usage: /set_format <site> <format>").await;
+            return reply_to_cmd(ctx, message, crate::tr!(locale, "format.usage")).await;
         }
     };
     if !x_media::site::site_ids().contains(&site) {
         return reply_to_cmd(
             ctx,
             message,
-            format!("Unknown site. Use {}.", supported_sites_list()),
+            crate::tr!(
+                locale,
+                "format.unknown_site",
+                sites = supported_sites_list(locale)
+            ),
         )
         .await;
     }
@@ -412,23 +531,26 @@ pub(super) async fn handle_set_format(
             })
             .await
         {
-            Ok((_, true)) => "Format reset to the built-in one.".to_string(),
-            Ok((_, false)) => "Reset in memory only; retry later.".to_string(),
-            Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+            Ok((_, true)) => crate::tr!(locale, "format.reset_ok"),
+            Ok((_, false)) => crate::tr!(locale, "format.reset_memory_only"),
+            Err(()) => chat_state_read_error(locale),
         };
         return reply_to_cmd(ctx, message, text).await;
     }
     if let Some(token) = unknown_placeholder(&format) {
+        let available = FORMAT_PLACEHOLDERS
+            .iter()
+            .map(|name| format!("{{{name}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         return reply_to_cmd(
             ctx,
             message,
-            format!(
-                "Unknown placeholder {{{token}}}. Available: {}",
-                FORMAT_PLACEHOLDERS
-                    .iter()
-                    .map(|name| format!("{{{name}}}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            crate::tr!(
+                locale,
+                "format.unknown_placeholder",
+                token = token,
+                available = available
             ),
         )
         .await;
@@ -440,9 +562,9 @@ pub(super) async fn handle_set_format(
         })
         .await
     {
-        Ok((_, true)) => "Format set. Use /debug <link> to preview the caption.".to_string(),
-        Ok((_, false)) => "Format set only in memory; retry later.".to_string(),
-        Err(()) => CHAT_STATE_READ_ERROR.to_string(),
+        Ok((_, true)) => crate::tr!(locale, "format.set_ok"),
+        Ok((_, false)) => crate::tr!(locale, "format.set_memory_only"),
+        Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
 }
@@ -456,6 +578,7 @@ mod tests {
         unknown_placeholder,
     };
     use crate::ctx::test_support::{TestStores, api_error};
+    use crate::i18n::Locale;
     use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::state::ChatData;
     use teloxide::Bot;
@@ -463,7 +586,8 @@ mod tests {
 
     #[test]
     fn settings_text_reports_defaults_and_configured_state() {
-        let empty = settings_text(&ChatData::default());
+        let empty = settings_text(&ChatData::default(), Locale::En, Locale::En);
+        assert!(empty.contains("Language: auto"), "{empty}");
         assert!(empty.contains("Forward channel: not set"), "{empty}");
         assert!(empty.contains("/set_forward_channel"), "{empty}");
         assert!(empty.contains("Edit before forward: off"), "{empty}");
@@ -473,6 +597,7 @@ mod tests {
         let configured = ChatData {
             forward_channel_id: Some(-100123),
             edit_before_forward: true,
+            language: Some(Locale::ZhCn),
             template: [("b", "[]"), ("a", "[]")]
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -483,7 +608,8 @@ mod tests {
                 .collect(),
             ..ChatData::default()
         };
-        let text = settings_text(&configured);
+        let text = settings_text(&configured, Locale::En, Locale::En);
+        assert!(text.contains("Language: 简体中文 (zh-CN)"), "{text}");
         assert!(text.contains("Forward channel: -100123"), "{text}");
         assert!(text.contains("Edit before forward: on"), "{text}");
         assert!(text.contains("twitter => {author}: {content}"), "{text}");
@@ -502,7 +628,7 @@ mod tests {
                 .collect(),
             ..ChatData::default()
         };
-        let text = settings_text(&data);
+        let text = settings_text(&data, Locale::En, Locale::En);
         assert!(
             text.chars().count() <= MAX_SETTINGS_CHARS,
             "{}",
@@ -598,6 +724,7 @@ mod tests {
                         forward_message_ids: vec![20],
                         template: String::new(),
                         created_at: crate::db::unix_now(),
+                        locale: None,
                     },
                 );
             })
@@ -615,7 +742,7 @@ mod tests {
         assert_eq!(data.forward_channel_id, None);
         assert!(!data.edit_before_forward);
         assert!(data.edit_message.is_empty());
-        assert_eq!(sender.messages(), vec!["Remove successfully."]);
+        assert_eq!(sender.messages(), vec!["Forward channel removed."]);
     }
 
     #[tokio::test]
@@ -721,5 +848,81 @@ mod tests {
             let member: teloxide::types::ChatMember = serde_json::from_value(val).unwrap();
             assert_eq!(is_chat_admin_member(&member), expected, "{member:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn language_command_switches_persists_resets_and_auto_detects() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk; 8], || api_error("boom"));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let bot = Bot::new("42:TEST");
+
+        // Auto-detect from Telegram user language_code ("zh-hans").
+        let zh_user: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 2,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "from": { "id": 5, "is_bot": false, "first_name": "u", "language_code": "zh-hans" },
+            "text": "/language",
+        }))
+        .unwrap();
+        execute_command(&ctx, &bot, &zh_user, Command::Language(String::new()))
+            .await
+            .unwrap();
+        assert!(
+            sender.messages()[0].contains("自动检测"),
+            "{:?}",
+            sender.messages()[0]
+        );
+
+        // Explicitly switch to English; confirmation comes back in English immediately.
+        execute_command(&ctx, &bot, &zh_user, Command::Language("en".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.language, Some(Locale::En));
+        assert!(
+            sender.messages()[1].contains("Language set to English (en)"),
+            "{:?}",
+            sender.messages()[1]
+        );
+
+        // Subsequent commands respect chat override even though user language_code is zh-hans.
+        execute_command(&ctx, &bot, &zh_user, Command::Start)
+            .await
+            .unwrap();
+        assert!(
+            sender.messages()[2].contains("Send me a post link"),
+            "{:?}",
+            sender.messages()[2]
+        );
+
+        // Unknown language code is rejected without modifying chat state.
+        execute_command(&ctx, &bot, &zh_user, Command::Language("xx".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages()[3].contains("Unknown language"));
+        assert_eq!(stores.chat_store().get(1).await.language, Some(Locale::En));
+
+        // Reset back to auto: replies in the now-auto-detected zh-CN.
+        execute_command(&ctx, &bot, &zh_user, Command::Language("auto".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.language, None);
+        assert!(
+            sender.messages()[4].contains("已恢复为自动检测语言"),
+            "{:?}",
+            sender.messages()[4]
+        );
+
+        // In a group, anonymous/non-admin users cannot change language.
+        let anon_group = group_message(-100, None, "/language zh-CN");
+        execute_command(&ctx, &bot, &anon_group, Command::Language("zh-CN".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.messages()[5],
+            "Only group administrators can change chat settings."
+        );
+        assert_eq!(stores.chat_store().get(-100).await.language, None);
     }
 }

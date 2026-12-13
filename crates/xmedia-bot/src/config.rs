@@ -2,6 +2,7 @@
 //! `Bot::from_env` (TELOXIDE_TOKEN) and x-media (PIXIV_REFRESH_TOKEN,
 //! TWITTER_AUTH_TOKEN, BILIBILI_COOKIE).
 
+use crate::i18n::Locale;
 use std::env;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -23,6 +24,10 @@ pub struct Config {
     /// content) is at least this many characters gets that text wrapped in an
     /// expandable blockquote inside its caption. `0` disables the wrap.
     pub caption_quote_text_chars: usize,
+    /// DEFAULT_LANGUAGE, default `en`: fallback locale when neither a chat
+    /// override nor the sender's Telegram `language_code` matches a supported
+    /// locale.
+    pub default_language: Locale,
     // Webhook settings (moved out of main; names/defaults unchanged).
     pub webhook_enabled: bool,
     pub webhook_url: Option<url::Url>,
@@ -108,6 +113,17 @@ impl Config {
         let link_cache_ttl =
             Duration::from_secs(parse_u64("LINK_CACHE_TTL_SECONDS", 7 * 24 * 3600));
         let caption_quote_text_chars = parse_u64("CAPTION_QUOTE_TEXT_CHARS", 200) as usize;
+        let default_language = match env::var("DEFAULT_LANGUAGE") {
+            Ok(v) if !v.trim().is_empty() => Locale::parse_code(&v).unwrap_or_else(|| {
+                log::warn!(
+                    "invalid DEFAULT_LANGUAGE={v:?}; using default {} (supported: {})",
+                    Locale::En.code(),
+                    Locale::available_codes()
+                );
+                Locale::En
+            }),
+            _ => Locale::En,
+        };
 
         let webhook_enabled = env::var("WEBHOOK")
             .is_ok_and(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"));
@@ -131,6 +147,7 @@ impl Config {
             edit_message_ttl,
             link_cache_ttl,
             caption_quote_text_chars,
+            default_language,
             webhook_enabled,
             webhook_url,
             webhook_listen,
@@ -285,5 +302,21 @@ mod tests {
         assert!(cfg.is_allowed(Some(-100), Some(3)));
         assert!(!cfg.is_allowed(Some(-200), Some(3)));
         assert!(!cfg.is_allowed(None, Some(3)));
+    }
+
+    #[test]
+    fn default_language_parses_valid_and_falls_back_on_invalid() {
+        // SAFETY: no other test mutates DEFAULT_LANGUAGE; restored before return.
+        let previous = env::var("DEFAULT_LANGUAGE").ok();
+        unsafe { env::set_var("DEFAULT_LANGUAGE", "zh-CN") };
+        assert_eq!(Config::load().default_language, Locale::ZhCn);
+        unsafe { env::set_var("DEFAULT_LANGUAGE", "unknown-lang") };
+        assert_eq!(Config::load().default_language, Locale::En);
+        unsafe { env::set_var("DEFAULT_LANGUAGE", "") };
+        assert_eq!(Config::load().default_language, Locale::En);
+        match previous {
+            Some(value) => unsafe { env::set_var("DEFAULT_LANGUAGE", value) },
+            None => unsafe { env::remove_var("DEFAULT_LANGUAGE") },
+        }
     }
 }

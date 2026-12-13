@@ -14,6 +14,7 @@ mod upload;
 
 use crate::ctx::AppContext;
 use crate::handlers::log_key;
+use crate::i18n::Locale;
 use crate::link_cache::{CachedMedia, CachedMediaKind, CachedPost};
 pub(crate) use error::classify_to_send_error;
 pub use error::{
@@ -32,8 +33,8 @@ use upload::{PreparedItem, PreparedMedia, prepare_upload_item, send_batch_via_up
 // The crate-facing API of this module lives in its submodules; re-export the
 // parts other modules use so call sites stay `send::x`.
 pub(crate) use post_send::{
-    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, EDIT_PROMPT_EXPIRED_TEXT,
-    KEEP_ALIVE, MAX_CALLBACK_DATA_BYTES, Settled, dead_letter_notify, enqueue_retry, handle_task,
+    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, KEEP_ALIVE, MAX_CALLBACK_DATA_BYTES,
+    Settled, dead_letter_notify, edit_prompt_expired_text, enqueue_retry, handle_task,
     notify_failure, post_send_actions, settle_task,
 };
 
@@ -156,6 +157,10 @@ pub struct SendMeta {
     /// Telegram file ids and persists the entry (see `link_cache`).
     #[serde(default)]
     pub cache_data: Option<CachedPost>,
+    /// Locale active when the task was created, used for queued retry /
+    /// post-send / dead-letter messages.
+    #[serde(default)]
+    pub locale: Option<Locale>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -181,6 +186,8 @@ pub enum Task {
         forward_offset: usize,
         notify_chat_id: Option<i64>,
         notify_message_id: Option<i64>,
+        #[serde(default)]
+        locale: Option<Locale>,
     },
 }
 
@@ -196,6 +203,7 @@ pub(crate) struct Delivery {
     pub forward_channel_id: Option<i64>,
     pub notify_chat_id: Option<i64>,
     pub notify_message_id: Option<i64>,
+    pub locale: Option<Locale>,
 }
 
 impl Task {
@@ -219,6 +227,7 @@ impl Task {
             notify_chat_id: delivery.notify_chat_id,
             notify_message_id: delivery.notify_message_id,
             cache_data,
+            locale: delivery.locale,
         };
         if items.len() == 1 && matches!(items[0], MediaItemPayload::Animation { .. }) {
             Task::SendAnimation {
@@ -269,6 +278,7 @@ impl Task {
             forward_channel_id: meta.forward_channel_id,
             notify_chat_id: meta.notify_chat_id,
             notify_message_id: meta.notify_message_id,
+            locale: meta.locale,
         })
     }
 
@@ -278,6 +288,13 @@ impl Task {
 
     pub(crate) fn source_url(&self) -> Option<&str> {
         self.send_meta().map(|m| m.source_url.as_str())
+    }
+
+    pub(crate) fn locale(&self) -> Option<Locale> {
+        match self {
+            Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => meta.locale,
+            Task::ForwardMessages { locale, .. } => *locale,
+        }
     }
 
     /// True when the media payloads are Telegram file ids from the link cache
@@ -711,6 +728,7 @@ pub(crate) async fn send_text_post(
     chat_id: i64,
     reply_to: i64,
     caption: String,
+    locale: Locale,
 ) {
     match ctx
         .sender
@@ -724,7 +742,7 @@ pub(crate) async fn send_text_post(
                 ctx.sender,
                 Some(chat_id),
                 Some(reply_to),
-                "Could not send this post's text.",
+                &crate::tr!(locale, "send.text_post_failed"),
             )
             .await;
         }
@@ -871,6 +889,7 @@ mod tests {
             1,
             2,
             "https://x.com/u/status/1\n<a>u</a>: hello".to_string(),
+            Locale::En,
         )
         .await;
 
@@ -886,7 +905,7 @@ mod tests {
         });
         let ctx = stores.ctx(&sender);
 
-        send_text_post(&ctx, 1, 2, "text".into()).await;
+        send_text_post(&ctx, 1, 2, "text".into(), Locale::En).await;
 
         assert_eq!(sender.calls(), vec!["send_html_message", "send_message"]);
         assert!(sender.messages()[1].contains("Could not send this post's text"));
@@ -909,7 +928,7 @@ mod tests {
             .into_iter()
             .map(|name| (name.to_string(), "[]".to_string()))
             .collect();
-        let labels: Vec<String> = build_edit_markup(&templates)
+        let labels: Vec<String> = build_edit_markup(Locale::En, &templates)
             .inline_keyboard
             .iter()
             .flatten()
@@ -928,7 +947,7 @@ mod tests {
         let templates: HashMap<String, String> = (0..200)
             .map(|i| (format!("t{i:03}"), "[]".to_string()))
             .collect();
-        let keyboard = build_edit_markup(&templates);
+        let keyboard = build_edit_markup(Locale::En, &templates);
         let buttons: usize = keyboard.inline_keyboard.iter().map(Vec::len).sum();
         assert!(
             buttons <= 100,
@@ -958,7 +977,7 @@ mod tests {
             0
         );
         assert_eq!(
-            build_edit_markup(&few)
+            build_edit_markup(Locale::En, &few)
                 .inline_keyboard
                 .iter()
                 .map(Vec::len)
@@ -971,13 +990,13 @@ mod tests {
     fn edit_markup_omits_names_that_exceed_callback_data() {
         let allowed: HashMap<String, String> =
             [("x".repeat(55), "[]".to_string())].into_iter().collect();
-        let allowed_markup = build_edit_markup(&allowed);
+        let allowed_markup = build_edit_markup(Locale::En, &allowed);
         assert_eq!(allowed_markup.inline_keyboard.len(), 2);
         assert_eq!(allowed_markup.inline_keyboard[0].len(), 1);
 
         let too_long: HashMap<String, String> =
             [("x".repeat(56), "[]".to_string())].into_iter().collect();
-        let rejected_markup = build_edit_markup(&too_long);
+        let rejected_markup = build_edit_markup(Locale::En, &too_long);
         assert_eq!(rejected_markup.inline_keyboard.len(), 1);
         assert_eq!(rejected_markup.inline_keyboard[0].len(), 2);
     }
@@ -987,7 +1006,8 @@ mod tests {
         // A send failure names the post (the cache key) and the cause, so the
         // user knows which of their links died.
         let task = sequence_task("https://x.com/u/status/1");
-        let text = super::post_send::failure_text(task.source_url(), "retries exhausted");
+        let text =
+            super::post_send::failure_text(Locale::En, task.source_url(), "retries exhausted");
         assert!(text.contains("twitter:1"), "{text}");
         assert!(text.contains("retries exhausted"), "{text}");
 
@@ -1000,8 +1020,10 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         };
-        let text = super::post_send::failure_text(forward.source_url(), "chat not found");
+        let text =
+            super::post_send::failure_text(Locale::En, forward.source_url(), "chat not found");
         assert!(text.starts_with("Forward failed permanently"), "{text}");
         assert!(text.contains("chat not found"), "{text}");
     }
@@ -1010,17 +1032,19 @@ mod tests {
     fn edit_prompt_text_states_the_ttl_and_the_confirm_requirement() {
         use std::time::Duration;
 
-        let text = super::post_send::edit_prompt_text(Duration::from_secs(24 * 3600));
+        let text = super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(24 * 3600));
         assert!(text.contains("Expires in 24h"), "{text}");
         assert!(text.contains("Confirm"), "{text}");
         // The wording of the whole point: no Confirm, no forward.
         assert!(text.contains("Nothing is forwarded"), "{text}");
         // Sub-hour TTLs must not render "0h".
         assert!(
-            super::post_send::edit_prompt_text(Duration::from_secs(90)).contains("Expires in 1m")
+            super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(90))
+                .contains("Expires in 1m")
         );
         assert!(
-            super::post_send::edit_prompt_text(Duration::from_secs(30)).contains("Expires in 30s")
+            super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(30))
+                .contains("Expires in 30s")
         );
     }
 
@@ -1176,6 +1200,7 @@ mod tests {
                 notify_chat_id: Some(111),
                 notify_message_id: Some(222),
                 cache_data: None,
+                locale: None,
             },
             media_batches: vec![
                 vec![MediaItemPayload::Photo {
@@ -1281,6 +1306,7 @@ mod tests {
                     media: vec![],
                     alias_keys: vec![],
                 }),
+                locale: None,
             },
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index: 0,
@@ -1437,6 +1463,7 @@ mod tests {
                 notify_chat_id: Some(1),
                 notify_message_id: Some(2),
                 cache_data: None,
+                locale: None,
             },
             animation: MediaItemPayload::Animation {
                 media: MediaRef::Source(file.to_string_lossy().into_owned()),
@@ -1507,6 +1534,7 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         };
         // RetryAfter → Retryable with the Telegram delay.
         let sender = MockSender::scripted(vec![Outcome::CopyErr], || {
@@ -1547,6 +1575,7 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         };
         forward_messages(&ctx, &task).await.unwrap();
         assert_eq!(
@@ -1570,6 +1599,7 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         };
 
         match forward_messages(&ctx, &task).await {
@@ -1731,6 +1761,7 @@ mod tests {
             forward_offset: 0,
             notify_chat_id: None,
             notify_message_id: None,
+            locale: None,
         };
         let payload = serde_json::to_value(&task).unwrap();
         // A lease the tasks table does not hold: `still_held` reads false.
@@ -1826,6 +1857,7 @@ mod tests {
                 notify_chat_id: notify.then_some(1),
                 notify_message_id: notify.then_some(2),
                 cache_data: None,
+                locale: None,
             },
             media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
             batch_index: 0,
@@ -1847,6 +1879,7 @@ mod tests {
                 notify_chat_id: None,
                 notify_message_id: None,
                 cache_data: Some(cached_photo()),
+                locale: None,
             },
             media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
             batch_index: 0,
@@ -1936,6 +1969,7 @@ mod tests {
                 notify_chat_id: None,
                 notify_message_id: None,
                 cache_data: Some(post),
+                locale: None,
             },
             media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
             batch_index: 0,
@@ -2056,6 +2090,7 @@ mod tests {
             forward_channel_id: None,
             notify_chat_id: Some(1),
             notify_message_id: Some(2),
+            locale: None,
         };
         let task = Task::from_items(
             delivery,
@@ -2186,6 +2221,7 @@ mod tests {
                 notify_chat_id: Some(1),
                 notify_message_id: Some(2),
                 cache_data: None,
+                locale: None,
             },
             animation: MediaItemPayload::Animation {
                 media: MediaRef::Source(file.to_string_lossy().into_owned()),

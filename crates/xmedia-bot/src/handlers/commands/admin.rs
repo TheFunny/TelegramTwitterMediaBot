@@ -3,6 +3,7 @@
 
 use super::{MAX_SETTINGS_CHARS, cap_text, reply_to_cmd, require_admin, supported_sites_list};
 use crate::ctx::AppContext;
+use crate::i18n::Locale;
 use teloxide::RequestError;
 use teloxide::types::Message;
 
@@ -10,16 +11,12 @@ use teloxide::types::Message;
 /// message, so it must stay under Telegram's 4096-char limit.
 const MAX_DEBUG_DUMP_CHARS: usize = 3500;
 
-/// `"y"` for one, `"ies"` for anything else — "1 entry" / "2 entries".
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "y" } else { "ies" }
-}
-
 pub(super) async fn handle_bot_dict(
     ctx: &AppContext<'_>,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if require_admin(ctx, message).await?.is_none() {
+    if require_admin(ctx, message, locale).await?.is_none() {
         return Ok(());
     }
     let chat_data = ctx.chat_store.get(message.chat.id.0).await;
@@ -30,8 +27,9 @@ pub(super) async fn handle_bot_dict(
 pub(super) async fn handle_status(
     ctx: &AppContext<'_>,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    if require_admin(ctx, message).await?.is_none() {
+    if require_admin(ctx, message, locale).await?.is_none() {
         return Ok(());
     }
     let text = build_status_report(ctx).await;
@@ -41,18 +39,19 @@ pub(super) async fn handle_status(
 pub(super) async fn handle_recheck_pixiv(
     ctx: &AppContext<'_>,
     message: &Message,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    let Some(sender_id) = require_admin(ctx, message).await? else {
+    let Some(sender_id) = require_admin(ctx, message, locale).await? else {
         return Ok(());
     };
     let text = match x_media::site::recheck_pixiv().await {
         Ok(()) => {
             log::info!("pixiv re-enabled by admin {sender_id}");
-            "Pixiv token validated; Pixiv support is enabled.".to_string()
+            crate::tr!(locale, "admin.pixiv_enabled")
         }
         Err(e) => {
             log::warn!("pixiv recheck failed (requested by {sender_id}): {e}");
-            format!("Pixiv recheck failed: {e}")
+            crate::tr!(locale, "admin.pixiv_failed", error = e)
         }
     };
     reply_to_cmd(ctx, message, text).await
@@ -62,44 +61,52 @@ pub(super) async fn handle_clear_cache(
     ctx: &AppContext<'_>,
     message: &Message,
     arg: String,
+    locale: Locale,
 ) -> Result<(), RequestError> {
-    let Some(sender_id) = require_admin(ctx, message).await? else {
+    let Some(sender_id) = require_admin(ctx, message, locale).await? else {
         return Ok(());
     };
     let arg = arg.trim();
     if arg.is_empty() {
         let removed = ctx.link_cache.clear(None).await;
         log::info!("cache cleared by {sender_id}: {removed} entries");
-        return reply_to_cmd(
-            ctx,
-            message,
-            format!("Cleared {removed} cached entr{}.", plural(removed)),
-        )
-        .await;
+        let text = if removed == 1 {
+            crate::tr!(locale, "admin.cache_cleared_one", count = removed)
+        } else {
+            crate::tr!(locale, "admin.cache_cleared_other", count = removed)
+        };
+        return reply_to_cmd(ctx, message, text).await;
     }
     let Some(key) = x_media::site::cache_key(arg) else {
         return reply_to_cmd(
             ctx,
             message,
-            format!(
-                "Unrecognized link. Use a {} post URL.",
-                supported_sites_list()
+            crate::tr!(
+                locale,
+                "admin.unrecognized_link",
+                sites = supported_sites_list(locale)
             ),
         )
         .await;
     };
     let removed = ctx.link_cache.clear(Some(&key)).await;
     log::info!("cache entry cleared by {sender_id}: {key} ({removed} rows)");
-    reply_to_cmd(
-        ctx,
-        message,
-        format!(
-            "Cleared cache for {arg} ({} entr{}).",
-            removed,
-            plural(removed)
-        ),
-    )
-    .await
+    let text = if removed == 1 {
+        crate::tr!(
+            locale,
+            "admin.cache_entry_cleared_one",
+            url = arg,
+            count = removed
+        )
+    } else {
+        crate::tr!(
+            locale,
+            "admin.cache_entry_cleared_other",
+            url = arg,
+            count = removed
+        )
+    };
+    reply_to_cmd(ctx, message, text).await
 }
 
 async fn build_status_report(ctx: &AppContext<'_>) -> String {

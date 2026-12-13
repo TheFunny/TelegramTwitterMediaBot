@@ -11,6 +11,7 @@
 - **内联模式与缓存**：支持 `@bot <链接>` 内联发送（需 Referer 或本地转码的媒体在未缓存时跳过）；发送成功后缓存 Telegram `file_id`，重复链接直接本地重发
 - **频道转发与模板**：支持绑定转发频道、转发前编辑 caption、套用自定义模板，以及按站点自定义 caption 格式
 - **失败重试**：发送失败自动持久化重试，耗尽后通知失败原因
+- **多语言支持**：内置英文与简体中文，默认跟随用户 Telegram 客户端语言自动切换，也支持通过 `/language` 按聊天覆盖或 `DEFAULT_LANGUAGE` 设置全局回退语言
 
 ## 快速开始
 
@@ -88,6 +89,7 @@ cargo run -p xmedia-bot
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | 转发前编辑提示的过期时间（秒） |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | 链接缓存过期时间（秒，默认 7 天） |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | 正文达到该字符数时用可折叠引用块展示，`0` 关闭 |
+| `DEFAULT_LANGUAGE` | `en` | 未显式设置聊天语言且用户 Telegram 语言不支持时的默认回退语言（可选 `en`、`zh-CN`） |
 | `DATA_DIR` | `data` | SQLite 数据文件 `task_queue.db` 目录 |
 | `RUST_LOG` | `info,hyper_util=warn,reqwest=warn` | 日志级别（排障可用 `info,xmedia_bot=debug,x_media=debug`） |
 | `TELOXIDE_PROXY` | — | HTTP 代理（如 `http://127.0.0.1:10808`）；**不可留空值**，不用请删除该行；容器内需手动加入 `docker-compose.yml` 并改用 `host.docker.internal` |
@@ -109,6 +111,7 @@ cargo run -p xmedia-bot
 |---|---|
 | `/start` | 显示简介与支持的站点 |
 | `/help` | 显示全部命令及用法 |
+| `/language [语言码\|auto]` | 查看或切换聊天语言（可选 `en`、`zh-CN`；`auto` 恢复自动跟随客户端语言） |
 | `/set_forward_channel <频道>` | 绑定自动转发频道（`@频道名` 或频道 ID） |
 | `/remove_forward_channel` | 取消转发频道 |
 | `/edit_before_forward` | 开关「转发前编辑」：发送后弹出编辑提示，回复改文案或点模板按钮，点 `Confirm` 转发、`Skip` 放弃 |
