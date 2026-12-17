@@ -30,4 +30,4 @@ rust-i18n = "4"
 
 [dev-dependencies]
 tokio = { version = "1.40", features = ["test-util"] }
-serde-saphyr = "1"
+serde-saphyr = "3"
