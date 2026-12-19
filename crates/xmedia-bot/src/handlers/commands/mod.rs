@@ -342,14 +342,26 @@ pub(super) async fn require_admin(
     Ok(None)
 }
 
-/// Truncates `text` to at most `max` bytes (on a UTF-8 char boundary).
-/// Telegram's message limit is character-based, so this remains conservative
-/// for non-ASCII text.
+/// Truncates `text` to at most `max` UTF-16 code units (matching Telegram's
+/// message length measurement), appending `…` when truncated.
 pub(super) fn cap_text(text: String, max: usize) -> String {
-    if text.len() <= max {
+    if text.encode_utf16().count() <= max {
         return text;
     }
-    let end = text.floor_char_boundary(max.saturating_sub(1));
+    if max == 0 {
+        return String::new();
+    }
+    let budget = max - 1;
+    let mut used = 0;
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let units = ch.len_utf16();
+        if used + units > budget {
+            break;
+        }
+        used += units;
+        end = idx + ch.len_utf8();
+    }
     format!("{}…", &text[..end])
 }
 
@@ -517,11 +529,17 @@ mod tests {
     }
 
     #[test]
-    fn cap_text_cuts_on_a_char_boundary() {
+    fn cap_text_truncates_by_utf16_units() {
         assert_eq!(cap_text("short".into(), 10), "short");
         assert_eq!(cap_text("exactly".into(), 7), "exactly");
         assert_eq!(cap_text("truncated".into(), 5), "trun…");
-        assert_eq!(cap_text("aaaa漢bb".into(), 6), "aaaa…");
+        assert_eq!(cap_text("aaaa漢bb".into(), 6), "aaaa漢…");
+        // CJK strings should not be cut at 1/3 capacity as UTF-8 bytes did.
+        assert_eq!(cap_text("中文测试内容".into(), 6), "中文测试内容");
+        assert_eq!(cap_text("中文测试内容超长".into(), 6), "中文测试内…");
+        // Non-BMP emoji uses 2 UTF-16 code units: "aaaa" (4) + "😀" (2) + "…" (1) = 7 > 6.
+        assert_eq!(cap_text("aaaa😀bb".into(), 6), "aaaa…");
+        assert_eq!(cap_text("abc".into(), 0), "");
     }
 
     #[test]
