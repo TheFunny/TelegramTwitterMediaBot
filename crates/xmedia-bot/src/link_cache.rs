@@ -59,6 +59,54 @@ pub struct CachedPost {
     pub alias_keys: Vec<String>,
 }
 
+/// Collects `primary_key` together with every alias key recorded on `post`,
+/// deduplicated while preserving order. When `include_canonical` is true, also
+/// includes the canonical key derived from `post.url` (used on delete when the
+/// lookup key may itself be an alias).
+fn keys_for_post(primary_key: &str, post: &CachedPost, include_canonical: bool) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2 + post.alias_keys.len());
+    keys.push(primary_key.to_string());
+    if include_canonical
+        && let Some(canonical) = x_media::site::cache_key(&post.url)
+        && !keys.contains(&canonical)
+    {
+        keys.push(canonical);
+    }
+    for alias in &post.alias_keys {
+        if !keys.contains(alias) {
+            keys.push(alias.clone());
+        }
+    }
+    keys
+}
+
+/// Deletes `key` together with every canonical/alias key recorded on the stored
+/// [`CachedPost`] in one write transaction. Returns total rows removed.
+fn delete_key_and_aliases(conn: &mut rusqlite::Connection, key: &str) -> rusqlite::Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let payload: Option<String> = tx
+        .prepare_cached("SELECT payload FROM link_cache WHERE url = ?1")?
+        .query_row(params![key], |row| row.get::<_, String>(0))
+        .optional()?;
+    let Some(payload) = payload else {
+        tx.commit()?;
+        return Ok(0);
+    };
+    let keys = match serde_json::from_str::<CachedPost>(&payload) {
+        Ok(post) => keys_for_post(key, &post, true),
+        Err(_) => vec![key.to_string()],
+    };
+    let mut removed = 0;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?;
+        for k in &keys {
+            removed += stmt.execute(params![k])?;
+        }
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
 /// SQLite-backed cache sharing `data/task_queue.db` with the queue and chat
 /// state (same shared pool, see [`crate::db::open_store`]).
 pub struct LinkCache {
@@ -117,16 +165,13 @@ impl LinkCache {
 
     #[cfg(test)]
     pub async fn put(&self, key: &str, post: &CachedPost) {
-        self.put_many(&[key.to_string()], post).await;
+        self.put_post(key, post).await;
     }
 
-    /// Writes the same cached post under one or more keys (canonical + alias
-    /// keys) in a single transaction, serializing the JSON payload once.
-    pub async fn put_many(&self, keys: &[String], post: &CachedPost) {
-        if keys.is_empty() {
-            return;
-        }
-        let keys = keys.to_vec();
+    /// Writes `post` under `primary_key` plus its canonical URL key and every
+    /// alias key in a single transaction, serializing the JSON payload once.
+    pub async fn put_post(&self, primary_key: &str, post: &CachedPost) {
+        let keys = keys_for_post(primary_key, post, false);
         let payload = serde_json::to_string(post).expect("cached post serializes");
         self.pool
             .with_conn_or(
@@ -160,38 +205,17 @@ impl LinkCache {
             .await;
     }
 
-    /// Drops an entry (e.g. a cached file id that turned out invalid).
+    /// Drops an entry together with any canonical/alias keys recorded on it
+    /// (e.g. a cached file id that turned out invalid).
     pub async fn remove(&self, key: &str) {
-        self.remove_many(&[key.to_string()]).await;
-    }
-
-    /// Drops one or more entries (canonical + alias keys) in a single
-    /// transaction.
-    pub async fn remove_many(&self, keys: &[String]) {
-        if keys.is_empty() {
-            return;
-        }
-        let keys = keys.to_vec();
+        let key = key.to_string();
         self.pool
             .with_conn_or(
                 log::Level::Warn,
                 "link cache delete failed",
                 (),
                 move |conn| {
-                    if keys.len() == 1 {
-                        conn.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?
-                            .execute(params![&keys[0]])?;
-                    } else {
-                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        {
-                            let mut stmt =
-                                tx.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?;
-                            for key in &keys {
-                                stmt.execute(params![key])?;
-                            }
-                        }
-                        tx.commit()?;
-                    }
+                    delete_key_and_aliases(conn, &key)?;
                     Ok(())
                 },
             )
@@ -214,8 +238,8 @@ impl LinkCache {
             .await
     }
 
-    /// Deletes one entry (by normalized cache key) or the whole cache when
-    /// `key` is `None`. Returns how many rows were removed.
+    /// Deletes one entry (and its alias keys, by normalized cache key) or the
+    /// whole cache when `key` is `None`. Returns how many rows were removed.
     pub async fn clear(&self, key: Option<&str>) -> usize {
         let key = key.map(str::to_string);
         self.pool
@@ -224,9 +248,7 @@ impl LinkCache {
                 "link cache clear failed",
                 0,
                 move |conn| match &key {
-                    Some(key) => conn
-                        .prepare_cached("DELETE FROM link_cache WHERE url = ?1")?
-                        .execute(params![key]),
+                    Some(key) => delete_key_and_aliases(conn, key),
                     None => conn.prepare_cached("DELETE FROM link_cache")?.execute([]),
                 },
             )
@@ -338,16 +360,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_many_and_remove_many_batch_alias_keys() {
+    async fn put_post_remove_and_clear_cascade_alias_keys() {
         let dir = tempfile::tempdir().unwrap();
         let cache = LinkCache::new(
             crate::db::open_store(dir.path().join("m.db").to_str().unwrap()).unwrap(),
         );
-        let keys = vec!["bsky:alice/1".to_string(), "bsky:did:plc:123/1".to_string()];
-        cache.put_many(&keys, &cached_photo()).await;
+        let mut post = cached_photo();
+        post.url = "https://bsky.app/profile/alice.bsky.social/post/1".into();
+        post.alias_keys = vec!["bsky:did:plc:123/1".to_string()];
+
+        // put_post writes both the canonical key and every alias key.
+        cache.put_post("bsky:alice.bsky.social/1", &post).await;
         assert!(
             cache
-                .get("bsky:alice/1", Duration::from_secs(3600))
+                .get("bsky:alice.bsky.social/1", Duration::from_secs(3600))
                 .await
                 .is_some()
         );
@@ -357,13 +383,35 @@ mod tests {
                 .await
                 .is_some()
         );
-        cache.remove_many(&keys).await;
+
+        // Clearing by canonical key removes the alias row too.
+        assert_eq!(cache.clear(Some("bsky:alice.bsky.social/1")).await, 2);
         assert!(
             cache
-                .get("bsky:alice/1", Duration::from_secs(3600))
+                .get("bsky:alice.bsky.social/1", Duration::from_secs(3600))
                 .await
                 .is_none()
         );
+        assert!(
+            cache
+                .get("bsky:did:plc:123/1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+
+        // Clearing by alias key also removes the canonical row.
+        cache.put_post("bsky:alice.bsky.social/1", &post).await;
+        assert_eq!(cache.clear(Some("bsky:did:plc:123/1")).await, 2);
+        assert!(
+            cache
+                .get("bsky:alice.bsky.social/1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+
+        // remove() cascades aliases identically.
+        cache.put_post("bsky:alice.bsky.social/1", &post).await;
+        cache.remove("bsky:alice.bsky.social/1").await;
         assert!(
             cache
                 .get("bsky:did:plc:123/1", Duration::from_secs(3600))
