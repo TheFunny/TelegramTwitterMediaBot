@@ -220,14 +220,6 @@ async fn validate_forward_channel(
         Ok(id) => Recipient::Id(ChatId(id)),
         Err(_) => Recipient::ChannelUsername(channel),
     };
-    if let Some(from) = &message.from {
-        log::info!(
-            "Set forward channel for {} ({}) to {}",
-            crate::handlers::log_escape(&from.full_name()),
-            message.chat.id,
-            crate::handlers::log_escape(&channel.to_string())
-        );
-    }
     let chat = match bot.get_chat(channel.clone()).await {
         Err(e) => {
             log::warn!(
@@ -285,17 +277,29 @@ pub(super) async fn handle_set_forward_channel(
         return Ok(());
     }
     let result = match validate_forward_channel(bot, message, channel).await {
-        Ok(channel_id) => match ctx
-            .chat_store
-            .update(message.chat.id.0, |data| {
-                data.forward_channel_id = Some(channel_id);
-            })
-            .await
-        {
-            Ok((_, true)) => crate::tr!(locale, "forward_channel.set_ok"),
-            Ok((_, false)) => crate::tr!(locale, "forward_channel.set_memory_only"),
-            Err(()) => chat_state_read_error(locale),
-        },
+        Ok(channel_id) => {
+            let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
+            match ctx
+                .chat_store
+                .update(message.chat.id.0, |data| {
+                    data.forward_channel_id = Some(channel_id);
+                })
+                .await
+            {
+                Ok((_, persisted)) => {
+                    log::info!(
+                        "forward channel set chat={} user={user_id} channel={channel_id} persisted={persisted}",
+                        message.chat.id.0
+                    );
+                    if persisted {
+                        crate::tr!(locale, "forward_channel.set_ok")
+                    } else {
+                        crate::tr!(locale, "forward_channel.set_memory_only")
+                    }
+                }
+                Err(()) => chat_state_read_error(locale),
+            }
+        }
         Err(SetForwardChannelError::EmptyParameter) => {
             crate::tr!(locale, "forward_channel.usage")
         }

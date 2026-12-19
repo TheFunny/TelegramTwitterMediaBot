@@ -141,7 +141,7 @@ fn log_effective_config() {
         CONFIG.edit_message_ttl.as_secs(),
         CONFIG.link_cache_ttl.as_secs(),
         CONFIG.default_language.code(),
-        if std::env::var("TELOXIDE_PROXY").is_ok() {
+        if std::env::var("TELOXIDE_PROXY").is_ok_and(|s| !s.trim().is_empty()) {
             "yes"
         } else {
             "no"

@@ -572,12 +572,9 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
             }
             Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
                 log::warn!(
-                    "Telegram could not fetch media for batch {idx} ({}), downloading and reuploading",
-                    batch
-                        .first()
-                        .map(item_url)
-                        .map(log_key)
-                        .unwrap_or_else(|| "?".into())
+                    "Telegram could not fetch media for batch {idx} [key={}] chat={chat_id} ({}), downloading and reuploading",
+                    log_key(&meta.source_url),
+                    crate::handlers::log_escape(&api.to_string())
                 );
                 match send_batch_via_upload(
                     ctx.sender,
@@ -660,8 +657,9 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
         }
         Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
             log::warn!(
-                "Telegram could not fetch animation URL, downloading and reuploading: [key={}]",
-                log_key(media_url)
+                "Telegram could not fetch animation URL for [key={}] chat={chat_id} ({}), downloading and reuploading",
+                log_key(&meta.source_url),
+                crate::handlers::log_escape(&api.to_string())
             );
             // Single-item local preparation — the same pipeline the media
             // group fallback uses (download with the upload-cap check,
@@ -1503,10 +1501,6 @@ mod tests {
         let before = bucket.tokens();
 
         let outcome = send_media_sequence(&ctx, &task).await;
-        eprintln!(
-            "SCRATCH send methods={:?} outcome={outcome:?}",
-            api.methods()
-        );
         assert!(outcome.is_ok());
 
         // The request teloxide built: one group, the URL, the caption on the
