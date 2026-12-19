@@ -252,7 +252,7 @@ async fn classify_forward_outcome(
             delay_seconds,
             task,
         }) => {
-            let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
+            let queued = send::enqueue_retry(ctx, &task, delay_seconds).await;
             if queued {
                 log::warn!(
                     "forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"

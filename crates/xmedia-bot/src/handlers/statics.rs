@@ -1,11 +1,17 @@
 //! Process-wide singletons shared by the handler modules: the one SQLite
-//! pool (and the three stores built on it) plus the configuration.
+//! pool (and the three stores built on it), configuration, and in-memory
+//! runtime services assembled into [`crate::ctx::AppContext`].
 
+use super::inline_debounce::InlineDebounce;
+use super::singleflight::SingleFlight;
 use crate::config::Config;
 use crate::db::{self};
 use crate::link_cache::LinkCache;
 use crate::queue::PersistentTaskQueue;
+use crate::rate_limit::RateLimiters;
+use crate::send::KeepAliveRegistry;
 use crate::state::ChatStore;
+use crate::telemetry::Telemetry;
 use std::sync::{Arc, LazyLock};
 
 /// One shared SQLite pool for the three stores (chat state, task queue, link
@@ -34,3 +40,8 @@ pub static TASK_QUEUE: LazyLock<PersistentTaskQueue> =
     LazyLock::new(|| PersistentTaskQueue::new(Arc::clone(&DB)));
 pub static LINK_CACHE: LazyLock<LinkCache> = LazyLock::new(|| LinkCache::new(Arc::clone(&DB)));
 pub static CONFIG: LazyLock<Config> = LazyLock::new(Config::load);
+pub static TELEMETRY: LazyLock<Telemetry> = LazyLock::new(Telemetry::new);
+pub static RATE_LIMITERS: LazyLock<RateLimiters> = LazyLock::new(RateLimiters::new);
+pub static INLINE_DEBOUNCE: LazyLock<InlineDebounce> = LazyLock::new(InlineDebounce::new);
+pub static SINGLEFLIGHT: LazyLock<SingleFlight> = LazyLock::new(SingleFlight::new);
+pub static KEEP_ALIVE: LazyLock<KeepAliveRegistry> = LazyLock::new(KeepAliveRegistry::new);

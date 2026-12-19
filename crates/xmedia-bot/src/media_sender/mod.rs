@@ -176,7 +176,9 @@ impl MediaSender for Bot {
         Box::pin(async move {
             // Pace media sends per chat (one token per item) and against the
             // bot-wide budget so bursts do not trip Telegram's flood control.
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, items.len() as f64).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, items.len() as f64)
+                .await;
             // `<Bot as Requester>::` disambiguates from this trait's same-named
             // method (teloxide's API lives in the `Requester` trait).
             <Bot as Requester>::send_media_group(self, chat_id, items)
@@ -194,7 +196,9 @@ impl MediaSender for Bot {
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             let mut request = <Bot as Requester>::send_animation(self, chat_id, file)
                 .caption(caption)
                 .parse_mode(ParseMode::Html)
@@ -214,7 +218,9 @@ impl MediaSender for Bot {
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             let mut request = <Bot as Requester>::send_document(self, chat_id, file)
                 .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
             if let Some(caption) = caption.filter(|c| !c.is_empty()) {
@@ -233,7 +239,9 @@ impl MediaSender for Bot {
         Box::pin(async move {
             // Channel forwards are the burstiest path (batch copies); pace
             // them per message against both the channel and bot-wide budgets.
-            crate::rate_limit::acquire_chat_and_global(to.0, ids.len() as f64).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(to.0, ids.len() as f64)
+                .await;
             <Bot as Requester>::copy_messages(self, to, from, ids).await
         })
     }
@@ -246,7 +254,9 @@ impl MediaSender for Bot {
         reply_markup: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'_, Result<i64, RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             let mut request = <Bot as Requester>::send_message(self, chat_id, text);
             if let Some(reply_to) = reply_to {
                 request = request
@@ -266,7 +276,9 @@ impl MediaSender for Bot {
         reply_to: Option<MessageId>,
     ) -> BoxFuture<'_, Result<i64, RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             let mut request =
                 <Bot as Requester>::send_message(self, chat_id, text).parse_mode(ParseMode::Html);
             if let Some(reply_to) = reply_to {
@@ -312,7 +324,9 @@ impl MediaSender for Bot {
         text: String,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             <Bot as Requester>::edit_message_text(self, chat_id, message_id, text)
                 .reply_markup(InlineKeyboardMarkup::default())
                 .await
@@ -326,7 +340,9 @@ impl MediaSender for Bot {
         caption: String,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             <Bot as Requester>::edit_message_caption(self, chat_id, message_id)
                 .caption(caption)
                 .parse_mode(ParseMode::Html)
@@ -341,7 +357,9 @@ impl MediaSender for Bot {
         message_id: MessageId,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
-            crate::rate_limit::acquire_chat_and_global(chat_id.0, 1.0).await;
+            crate::handlers::RATE_LIMITERS
+                .acquire_chat_and_global(chat_id.0, 1.0)
+                .await;
             <Bot as Requester>::delete_message(self, chat_id, message_id)
                 .await
                 .map(|_| ())
@@ -357,7 +375,7 @@ impl MediaSender for Bot {
             // Same gap as send_message: actions count against the bot-wide
             // budget too (see there); the refresh loop behind
             // `run_with_chat_action` makes them frequent enough to matter.
-            crate::rate_limit::acquire_global(1.0).await;
+            crate::handlers::RATE_LIMITERS.acquire_global(1.0).await;
             // teloxide's `send_chat_action` returns `Result<True, _>` (its
             // unit marker type); map the success to `()`.
             <Bot as Requester>::send_chat_action(self, chat_id, action)

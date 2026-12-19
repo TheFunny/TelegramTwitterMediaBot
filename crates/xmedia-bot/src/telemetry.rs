@@ -1,9 +1,9 @@
-//! In-memory runtime telemetry: uptime, error counters, and a bounded ring
-//! buffer of recent fetch/send failures exposed via admin `/status`.
+//! In-memory runtime telemetry: uptime, error counters, alert tracking, and a
+//! bounded ring buffer of recent fetch/send failures exposed via admin
+//! `/status`.
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -11,14 +11,6 @@ const MAX_RECENT_ERRORS: usize = 10;
 const MAX_ERROR_DETAIL_CHARS: usize = 120;
 pub(crate) const ALERT_THRESHOLD: u32 = 3;
 pub(crate) const ALERT_COOLDOWN_SECS: i64 = 6 * 3600;
-
-static STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
-static FETCH_ERRORS: AtomicU64 = AtomicU64::new(0);
-static SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
-static RECENT_ERRORS: LazyLock<Mutex<VecDeque<RecentError>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_ERRORS)));
-static ALERT_TRACKER: LazyLock<Mutex<AlertTracker>> =
-    LazyLock::new(|| Mutex::new(AlertTracker::default()));
 
 #[derive(Clone, Debug)]
 pub struct RecentError {
@@ -33,6 +25,80 @@ pub struct TelemetrySnapshot {
     pub fetch_errors: u64,
     pub send_errors: u64,
     pub recent: Vec<RecentError>,
+}
+
+/// Process (or test-scoped) telemetry container: uptime, fetch/send error
+/// counts, recent error ring buffer, and consecutive-failure alert tracker.
+pub struct Telemetry {
+    started_at: Instant,
+    fetch_errors: AtomicU64,
+    send_errors: AtomicU64,
+    recent_errors: Mutex<VecDeque<RecentError>>,
+    alert_tracker: Mutex<AlertTracker>,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Telemetry {
+    pub fn new() -> Self {
+        Telemetry {
+            started_at: Instant::now(),
+            fetch_errors: AtomicU64::new(0),
+            send_errors: AtomicU64::new(0),
+            recent_errors: Mutex::new(VecDeque::with_capacity(MAX_RECENT_ERRORS)),
+            alert_tracker: Mutex::new(AlertTracker::default()),
+        }
+    }
+
+    pub fn record_fetch_error(&self, site: &str, detail: &str) {
+        self.fetch_errors.fetch_add(1, Ordering::Relaxed);
+        let mut buf = self.recent_errors.lock();
+        push_recent_into(
+            &mut buf,
+            &format!("fetch:{site}"),
+            detail,
+            crate::db::unix_now(),
+        );
+    }
+
+    pub fn record_send_error(&self, detail: &str) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+        let mut buf = self.recent_errors.lock();
+        push_recent_into(&mut buf, "send", detail, crate::db::unix_now());
+    }
+
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let recent = self.recent_errors.lock().iter().cloned().collect();
+        TelemetrySnapshot {
+            uptime_secs,
+            fetch_errors: self.fetch_errors.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
+            recent,
+        }
+    }
+
+    pub fn note_fetch_success(&self, site: &str) {
+        self.alert_tracker.lock().note_success(site);
+    }
+
+    pub fn note_fetch_failure(
+        &self,
+        site: &str,
+        err: &x_media::site::FetchError,
+    ) -> Option<String> {
+        self.alert_tracker.lock().note_failure(
+            site,
+            err,
+            crate::db::unix_now(),
+            x_media::site::twitter_auth_enabled(),
+            x_media::site::bilibili_cookie_configured(),
+        )
+    }
 }
 
 fn push_recent_into(
@@ -54,36 +120,6 @@ fn push_recent_into(
         component: component.to_string(),
         detail: clean,
     });
-}
-
-pub fn record_fetch_error(site: &str, detail: &str) {
-    let _ = *STARTED_AT;
-    FETCH_ERRORS.fetch_add(1, Ordering::Relaxed);
-    let mut buf = RECENT_ERRORS.lock();
-    push_recent_into(
-        &mut buf,
-        &format!("fetch:{site}"),
-        detail,
-        crate::db::unix_now(),
-    );
-}
-
-pub fn record_send_error(detail: &str) {
-    let _ = *STARTED_AT;
-    SEND_ERRORS.fetch_add(1, Ordering::Relaxed);
-    let mut buf = RECENT_ERRORS.lock();
-    push_recent_into(&mut buf, "send", detail, crate::db::unix_now());
-}
-
-pub fn snapshot() -> TelemetrySnapshot {
-    let uptime_secs = STARTED_AT.elapsed().as_secs();
-    let recent = RECENT_ERRORS.lock().iter().cloned().collect();
-    TelemetrySnapshot {
-        uptime_secs,
-        fetch_errors: FETCH_ERRORS.load(Ordering::Relaxed),
-        send_errors: SEND_ERRORS.load(Ordering::Relaxed),
-        recent,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,20 +221,6 @@ fn format_alert(
             format!("⚠️ Alert: Bilibili risk control hit {count} times in a row ({err}). {hint}")
         }
     }
-}
-
-pub fn note_fetch_success(site: &str) {
-    ALERT_TRACKER.lock().note_success(site);
-}
-
-pub fn note_fetch_failure(site: &str, err: &x_media::site::FetchError) -> Option<String> {
-    ALERT_TRACKER.lock().note_failure(
-        site,
-        err,
-        crate::db::unix_now(),
-        x_media::site::twitter_auth_enabled(),
-        x_media::site::bilibili_cookie_configured(),
-    )
 }
 
 #[cfg(test)]

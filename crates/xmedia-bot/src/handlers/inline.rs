@@ -2,7 +2,7 @@
 //! [`super::inline_debounce::INLINE_DEBOUNCE`] triggers a fetch, and repeats
 //! are served by Telegram's inline cache instead of re-fetching.
 
-use super::inline_debounce::{INLINE_CACHE_SECS, INLINE_DEBOUNCE, INLINE_DEBOUNCE_STATE};
+use super::inline_debounce::{INLINE_CACHE_SECS, INLINE_DEBOUNCE};
 use crate::ctx::AppContext;
 use crate::link_cache::{CachedMediaKind, CachedPost};
 use teloxide::RequestError;
@@ -29,14 +29,14 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         .then(|| x_media::site::cache_key(trimmed))
         .flatten()
     else {
-        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
+        ctx.inline_debounce.cancel(user_id);
         return answer(ctx.sender, query.id, Vec::new()).await;
     };
     // Link-cache hits require no remote fetch: answer immediately without
     // debounce suppression and cancel any older typing-prefix sleep task.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
         log::debug!("inline link cache hit for [key={key}] user={user_id}");
-        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
+        ctx.inline_debounce.cancel(user_id);
         if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
             log::error!(
                 "inline cached answer failed for [key={key}]: {}",
@@ -50,24 +50,24 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
     // treats as distinct uncached queries) are not suppressed prematurely.
     let debounce_key = query.query.clone();
     let key_label = key;
-    let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &debounce_key);
+    let (should_answer, generation) = ctx.inline_debounce.note(user_id, &debounce_key);
     if !should_answer {
         return respond(());
     }
+    let spawn_bot = bot.clone();
     let handle = tokio::spawn(async move {
+        let ctx = AppContext::from_statics(&spawn_bot);
         tokio::time::sleep(INLINE_DEBOUNCE).await;
-        if !INLINE_DEBOUNCE_STATE
-            .lock()
+        if !ctx
+            .inline_debounce
             .claim(user_id, &debounce_key, generation)
         {
             return;
         }
-        let ctx = AppContext::from_statics(&bot);
         match answer_inline_query(&ctx, query).await {
             Ok(true) => {}
             Ok(false) => {
-                INLINE_DEBOUNCE_STATE
-                    .lock()
+                ctx.inline_debounce
                     .release(user_id, &debounce_key, generation);
             }
             Err(e) => {
@@ -75,14 +75,12 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
                     "inline answer failed for [key={key_label}]: {}",
                     super::log_escape(&e.to_string())
                 );
-                INLINE_DEBOUNCE_STATE
-                    .lock()
+                ctx.inline_debounce
                     .release(user_id, &debounce_key, generation);
             }
         }
     });
-    INLINE_DEBOUNCE_STATE
-        .lock()
+    ctx.inline_debounce
         .attach_handle(user_id, generation, handle.abort_handle());
     respond(())
 }
@@ -133,7 +131,7 @@ async fn answer_inline_query(
     let uid = query.from.id.0 as i64;
     if x_media::site::supports_inline_fetch(query_text)
         && !ctx.config.admin_ids.contains(&uid)
-        && crate::rate_limit::try_acquire_user_fetch(uid).is_some()
+        && ctx.rate_limiters.try_acquire_user_fetch(uid).is_some()
     {
         log::debug!("inline fetch throttled for user={uid}");
         answer(ctx.sender, query.id, Vec::new()).await?;
@@ -166,7 +164,7 @@ async fn answer_inline_query(
         Err(err) => {
             let err_text = err.to_string();
             let site = key.split(':').next().unwrap_or("unknown");
-            crate::telemetry::record_fetch_error(site, &err_text);
+            ctx.telemetry.record_fetch_error(site, &err_text);
             log::warn!(
                 "inline fetch failed for [key={key}] user={uid}: {}",
                 super::log_escape(&err_text)

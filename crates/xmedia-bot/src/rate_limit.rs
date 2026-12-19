@@ -12,7 +12,6 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Burst capacity: how many messages may be sent at once without waiting.
@@ -133,56 +132,79 @@ impl TokenBucket {
     }
 }
 
-/// One limiter per chat, created on first use. Per-chat so one chat's burst
-/// never throttles another.
-static LIMITERS: LazyLock<Mutex<HashMap<i64, Arc<TokenBucket>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Returns the shared limiter for a chat, creating it on first use.
-pub fn limiter_for(chat_id: i64) -> Arc<TokenBucket> {
-    LIMITERS
-        .lock()
-        .entry(chat_id)
-        .or_insert_with(|| Arc::new(TokenBucket::new(CAPACITY, REFILL_PER_SEC)))
-        .clone()
+/// Process (or test-scoped) rate-limiter collection: per-chat Telegram send
+/// buckets, the bot-wide Telegram send bucket, and per-user uncached fetch
+/// buckets.
+pub struct RateLimiters {
+    chat: Mutex<HashMap<i64, Arc<TokenBucket>>>,
+    global: TokenBucket,
+    user_fetch: Mutex<HashMap<i64, Arc<TokenBucket>>>,
 }
 
-/// The one bucket every chat shares: Telegram's bot-wide budget.
-static GLOBAL_LIMITER: LazyLock<TokenBucket> =
-    LazyLock::new(|| TokenBucket::new(GLOBAL_CAPACITY, GLOBAL_REFILL_PER_SEC));
-
-/// Waits for `n` messages' worth of the bot-wide budget. Called by the send
-/// paths next to their per-chat [`limiter_for`]: at ~30/s it does not bind on
-/// a single chat, but a batch fanned out over many chats has no other guard.
-pub async fn acquire_global(n: f64) {
-    GLOBAL_LIMITER.acquire(n).await;
+impl Default for RateLimiters {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Waits for `n` messages' worth of both the per-chat bucket and the bot-wide
-/// budget.
-pub async fn acquire_chat_and_global(chat_id: i64, n: f64) {
-    limiter_for(chat_id).acquire(n).await;
-    acquire_global(n).await;
-}
+impl RateLimiters {
+    pub fn new() -> Self {
+        RateLimiters {
+            chat: Mutex::new(HashMap::new()),
+            global: TokenBucket::new(GLOBAL_CAPACITY, GLOBAL_REFILL_PER_SEC),
+            user_fetch: Mutex::new(HashMap::new()),
+        }
+    }
 
-/// Per-user fetch buckets, created on first uncached fetch.
-static USER_FETCH_LIMITERS: LazyLock<Mutex<HashMap<i64, Arc<TokenBucket>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Returns the shared limiter for a chat, creating it on first use.
+    pub fn limiter_for(&self, chat_id: i64) -> Arc<TokenBucket> {
+        self.chat
+            .lock()
+            .entry(chat_id)
+            .or_insert_with(|| Arc::new(TokenBucket::new(CAPACITY, REFILL_PER_SEC)))
+            .clone()
+    }
 
-/// Checks and consumes one fetch permit for `user_id`. Returns `None` when
-/// allowed, or `Some(wait)` when the user has exhausted their fetch burst.
-pub fn try_acquire_user_fetch(user_id: i64) -> Option<Duration> {
-    let bucket = USER_FETCH_LIMITERS
-        .lock()
-        .entry(user_id)
-        .or_insert_with(|| {
-            Arc::new(TokenBucket::new(
-                USER_FETCH_CAPACITY,
-                USER_FETCH_REFILL_PER_SEC,
-            ))
-        })
-        .clone();
-    bucket.try_acquire(1.0)
+    /// Waits for `n` messages' worth of the bot-wide budget.
+    pub async fn acquire_global(&self, n: f64) {
+        self.global.acquire(n).await;
+    }
+
+    /// Waits for `n` messages' worth of both the per-chat bucket and the
+    /// bot-wide budget.
+    pub async fn acquire_chat_and_global(&self, chat_id: i64, n: f64) {
+        self.limiter_for(chat_id).acquire(n).await;
+        self.acquire_global(n).await;
+    }
+
+    /// Checks and consumes one fetch permit for `user_id`. Returns `None` when
+    /// allowed, or `Some(wait)` when the user has exhausted their fetch burst.
+    pub fn try_acquire_user_fetch(&self, user_id: i64) -> Option<Duration> {
+        let bucket = self
+            .user_fetch
+            .lock()
+            .entry(user_id)
+            .or_insert_with(|| {
+                Arc::new(TokenBucket::new(
+                    USER_FETCH_CAPACITY,
+                    USER_FETCH_REFILL_PER_SEC,
+                ))
+            })
+            .clone();
+        bucket.try_acquire(1.0)
+    }
+
+    /// Drops limiters that are idle (refilled to capacity, so the chat/user has
+    /// not sent recently) and are not still held by an in-flight sender.
+    /// Returns how many were dropped.
+    pub fn prune_idle(&self) -> usize {
+        prune_map(&self.chat) + prune_map(&self.user_fetch)
+    }
+
+    /// Active `(per_chat, per_user_fetch)` rate-limit bucket counts.
+    pub fn bucket_counts(&self) -> (usize, usize) {
+        (self.chat.lock().len(), self.user_fetch.lock().len())
+    }
 }
 
 fn prune_map(map: &Mutex<HashMap<i64, Arc<TokenBucket>>>) -> usize {
@@ -193,28 +215,16 @@ fn prune_map(map: &Mutex<HashMap<i64, Arc<TokenBucket>>>) -> usize {
     before - limiters.len()
 }
 
-/// Drops limiters that are idle (refilled to capacity, so the chat/user has
-/// not sent recently) and are not still held by an in-flight sender. The map
-/// would otherwise keep one bucket per chat or user forever. Called from the
-/// periodic sweep; returns how many were dropped.
-pub fn prune_idle() -> usize {
-    prune_map(&LIMITERS) + prune_map(&USER_FETCH_LIMITERS)
-}
-
-/// Active `(per_chat, per_user_fetch)` rate-limit bucket counts.
-pub fn bucket_counts() -> (usize, usize) {
-    (LIMITERS.lock().len(), USER_FETCH_LIMITERS.lock().len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn limiter_for_reuses_the_per_chat_bucket() {
-        let a = limiter_for(1);
-        let b = limiter_for(1);
-        let c = limiter_for(2);
+        let limiters = RateLimiters::new();
+        let a = limiters.limiter_for(1);
+        let b = limiters.limiter_for(1);
+        let c = limiters.limiter_for(2);
         assert!(Arc::ptr_eq(&a, &b), "same chat → same bucket");
         assert!(!Arc::ptr_eq(&a, &c), "different chat → different bucket");
     }
@@ -249,15 +259,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_global_budget_is_paced_and_shared() {
-        // Drain the process-wide budget, then prove a follow-up acquire waits
-        // for refill instead of going out instantly. Other real-Bot tests in
-        // the same binary also charge `GLOBAL_LIMITER`, so the first acquire
-        // may sleep a small deficit whose 1ms timer-wheel rounding leaves a
-        // fractional token (< 0.05) of surplus; requesting 2 tokens still
-        // guarantees waiting well past one refill interval.
-        acquire_global(GLOBAL_CAPACITY).await;
+        let limiters = RateLimiters::new();
+        limiters.acquire_global(GLOBAL_CAPACITY).await;
         let start = tokio::time::Instant::now();
-        acquire_global(2.0).await;
+        limiters.acquire_global(2.0).await;
         assert!(
             start.elapsed() >= Duration::from_secs_f64(1.0 / GLOBAL_REFILL_PER_SEC),
             "a fanned-out burst must be paced: elapsed {:?}",
@@ -267,24 +272,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn prune_idle_drops_full_unheld_buckets_only() {
+        let limiters = RateLimiters::new();
         // Held by this task: kept even at full capacity, a sender has it.
-        let held = limiter_for(9_001);
+        let held = limiters.limiter_for(9_001);
         assert!(held.is_idle(), "a fresh bucket is full");
         // Only the map holds this one and it is full → dropped.
-        limiter_for(9_002);
+        limiters.limiter_for(9_002);
         // Mid-debt (an acquire larger than the capacity): kept.
         {
             let bucket = Arc::new(TokenBucket::new(CAPACITY, REFILL_PER_SEC));
             bucket.state.lock().tokens = -1.0;
-            LIMITERS.lock().insert(9_003, bucket);
+            limiters.chat.lock().insert(9_003, bucket);
         }
 
-        assert!(prune_idle() >= 1);
+        assert_eq!(limiters.prune_idle(), 1);
 
-        let limiters = LIMITERS.lock();
-        assert!(limiters.contains_key(&9_001), "held bucket pruned");
-        assert!(!limiters.contains_key(&9_002), "idle unheld bucket kept");
-        assert!(limiters.contains_key(&9_003), "indebted bucket pruned");
+        let map = limiters.chat.lock();
+        assert!(map.contains_key(&9_001), "held bucket pruned");
+        assert!(!map.contains_key(&9_002), "idle unheld bucket kept");
+        assert!(map.contains_key(&9_003), "indebted bucket pruned");
     }
 
     #[tokio::test(start_paused = true)]
@@ -301,12 +307,13 @@ mod tests {
         assert!(bucket.try_acquire(1.0).is_none());
 
         // Per-user helper enforces burst and is pruned once refilled & idle.
+        let limiters = RateLimiters::new();
         for _ in 0..10 {
-            assert!(try_acquire_user_fetch(99_001).is_none());
+            assert!(limiters.try_acquire_user_fetch(99_001).is_none());
         }
-        assert!(try_acquire_user_fetch(99_001).is_some());
+        assert!(limiters.try_acquire_user_fetch(99_001).is_some());
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(prune_idle() >= 1);
-        assert!(!USER_FETCH_LIMITERS.lock().contains_key(&99_001));
+        assert_eq!(limiters.prune_idle(), 1);
+        assert!(!limiters.user_fetch.lock().contains_key(&99_001));
     }
 }

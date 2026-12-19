@@ -5,7 +5,6 @@
 //! from their post instead of dead-lettering the user's link.
 
 use super::log_key;
-use super::singleflight::fetch_shared;
 use super::urls::{cached_snapshot, media_to_payload_with_key};
 use crate::ctx::AppContext;
 use crate::link_cache::CachedPost;
@@ -67,7 +66,7 @@ fn apply_refresh(task: &Task, fresh: &Refetched) -> Option<Task> {
 /// trigger one upstream fetch/encode.
 async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetched> {
     let key = x_media::site::cache_key(url);
-    let outcome = fetch_shared(url, key.as_deref()).await;
+    let outcome = ctx.singleflight.fetch(url, key.as_deref()).await;
     let fetched = match outcome.as_ref() {
         Ok(Some(fetched)) => fetched,
         Ok(None) => return None,
@@ -77,7 +76,7 @@ async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetc
                 .as_deref()
                 .and_then(|k| k.split(':').next())
                 .unwrap_or("unknown");
-            crate::telemetry::record_fetch_error(site, &err_text);
+            ctx.telemetry.record_fetch_error(site, &err_text);
             log::debug!(
                 "startup repair: refetch error for [key={}] chat={chat_id}: {}",
                 log_key(url),
@@ -180,7 +179,7 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
             match ctx.task_queue.replace_payload(&id, &updated).await {
                 Ok(true) => {
                     if !fresh.keep_alive.is_empty() {
-                        send::KEEP_ALIVE.lock().extend(fresh.keep_alive);
+                        ctx.keep_alive.extend(fresh.keep_alive);
                     }
                     log::info!(
                         "startup repair: re-fetched [key={}] for chat={chat_id}",

@@ -33,9 +33,9 @@ use upload::{PreparedItem, PreparedMedia, prepare_upload_item, send_batch_via_up
 // The crate-facing API of this module lives in its submodules; re-export the
 // parts other modules use so call sites stay `send::x`.
 pub(crate) use post_send::{
-    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, KEEP_ALIVE, MAX_CALLBACK_DATA_BYTES,
-    Settled, dead_letter_notify, edit_prompt_expired_text, enqueue_retry, handle_task,
-    notify_failure, post_send_actions, settle_task,
+    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, KeepAliveRegistry,
+    MAX_CALLBACK_DATA_BYTES, Settled, dead_letter_notify, edit_prompt_expired_text, enqueue_retry,
+    handle_task, notify_failure, post_send_actions, settle_task,
 };
 
 /// Total HTTP timeout for Bot API send/upload calls (`sendMediaGroup`,
@@ -1411,7 +1411,7 @@ mod tests {
         if let Task::SendMediaSequence { meta, .. } = &mut task {
             meta.chat_id = 987_654;
         }
-        let bucket = crate::rate_limit::limiter_for(987_654);
+        let bucket = crate::handlers::RATE_LIMITERS.limiter_for(987_654);
         let before = bucket.tokens();
 
         let outcome = send_media_sequence(&ctx, &task).await;

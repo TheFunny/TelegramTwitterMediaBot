@@ -125,10 +125,10 @@ async fn build_status_report(ctx: &AppContext<'_>) -> String {
     let cache_entries = snap.cache_entries;
     let (chat_cache, chat_locks) = ctx.chat_store.cache_stats();
     let live_edits = snap.live_edits;
-    let (chat_buckets, user_buckets) = crate::rate_limit::bucket_counts();
-    let inline_states = crate::handlers::inline_state_count();
+    let (chat_buckets, user_buckets) = ctx.rate_limiters.bucket_counts();
+    let inline_states = ctx.inline_debounce.state_count();
     let sites = x_media::site::site_status_labels();
-    let tel = crate::telemetry::snapshot();
+    let tel = ctx.telemetry.snapshot();
 
     let mut lines = vec![
         format!("Uptime: {}s", tel.uptime_secs),

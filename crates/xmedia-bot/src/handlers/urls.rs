@@ -2,7 +2,6 @@
 //! task build, send dispatch, and user-facing fetch error mapping.
 
 use super::chat_action::{ActionHint, run_with_chat_action};
-use super::singleflight::fetch_shared;
 use super::url_workers::UrlJob;
 use super::{log_key, reply};
 use crate::ctx::AppContext;
@@ -139,7 +138,7 @@ async fn dispatch_send(
             // promise is made only when the retry was really persisted — an
             // enqueue that failed (DB write) would leave the user waiting for
             // a retry nothing can deliver.
-            let promised = if send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
+            let promised = if send::enqueue_retry(ctx, &task, delay_seconds).await {
                 let seconds = format!("{delay_seconds:.0}");
                 crate::tr!(locale, "send.retry_queued", key = key, seconds = seconds)
             } else {
@@ -151,7 +150,7 @@ async fn dispatch_send(
             message: err_message,
             task,
         }) => {
-            crate::telemetry::record_send_error(&err_message);
+            ctx.telemetry.record_send_error(&err_message);
             send::settle_task(ctx, &task, send::Settled::Failed).await;
             log::error!(
                 "send for [key={key}] chat={chat_id} failed permanently after {ms}ms: {}",
@@ -490,7 +489,7 @@ async fn send_fetched_post(
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
 ) {
-    crate::telemetry::note_fetch_success(fetched.site_id);
+    ctx.telemetry.note_fetch_success(fetched.site_id);
     let reply_to = target.reply_to();
     let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to, target.user_lang).await
     else {
@@ -544,7 +543,7 @@ async fn send_fetched_post(
     // their own ref.
     let keep_alive = fetched.keep_alive_dirs();
     if !keep_alive.is_empty() {
-        send::KEEP_ALIVE.lock().extend(keep_alive);
+        ctx.keep_alive.extend(keep_alive);
     }
     dispatch_send(ctx, target.chat_id, reply_to, &task, &key, locale, started).await;
 }
@@ -585,7 +584,7 @@ async fn url_media_inner(
     log::trace!("fetching {}", super::log_escape(url));
     // One fetch per post at a time: a concurrent duplicate of this link waits
     // for *this* fetch instead of running its own.
-    let outcome = fetch_shared(url, cache_key.as_deref()).await;
+    let outcome = ctx.singleflight.fetch(url, cache_key.as_deref()).await;
     match &*outcome {
         // Unsupported links are ignored silently (Python parity).
         Ok(None) => {
@@ -599,8 +598,8 @@ async fn url_media_inner(
                 .as_deref()
                 .and_then(|k| k.split(':').next())
                 .unwrap_or("unknown");
-            crate::telemetry::record_fetch_error(site, &err_text);
-            if let Some(alert) = crate::telemetry::note_fetch_failure(site, e) {
+            ctx.telemetry.record_fetch_error(site, &err_text);
+            if let Some(alert) = ctx.telemetry.note_fetch_failure(site, e) {
                 ctx.notify_admins(&alert).await;
             }
             log::log!(

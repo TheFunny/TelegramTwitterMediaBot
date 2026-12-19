@@ -6,7 +6,6 @@
 //! prune immediately aborts any superseded sleep task.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Debounce window for inline queries.
@@ -135,19 +134,56 @@ impl DebounceStates {
     }
 }
 
-pub(super) static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
-    LazyLock::new(|| parking_lot::Mutex::new(DebounceStates::default()));
-
-/// Drops debounce entries idle for [`INLINE_STATE_TTL`]; the 300 s sweep calls
-/// this next to the rate limiter's prune. Returns how many were dropped.
-pub(crate) fn prune_idle_states() -> usize {
-    INLINE_DEBOUNCE_STATE
-        .lock()
-        .prune_idle_at(Instant::now(), INLINE_STATE_TTL)
+/// Thread-safe per-user inline-query debounce store injected via [`crate::ctx::AppContext`].
+#[derive(Default)]
+pub struct InlineDebounce {
+    states: parking_lot::Mutex<DebounceStates>,
 }
 
-pub(crate) fn state_count() -> usize {
-    INLINE_DEBOUNCE_STATE.lock().entries.len()
+impl InlineDebounce {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn note(&self, user_id: u64, query: &str) -> (bool, u64) {
+        self.states.lock().note(user_id, query)
+    }
+
+    pub(super) fn attach_handle(
+        &self,
+        user_id: u64,
+        generation: u64,
+        handle: tokio::task::AbortHandle,
+    ) {
+        self.states
+            .lock()
+            .attach_handle(user_id, generation, handle);
+    }
+
+    pub(super) fn cancel(&self, user_id: u64) {
+        self.states.lock().cancel(user_id);
+    }
+
+    pub(super) fn claim(&self, user_id: u64, query: &str, generation: u64) -> bool {
+        self.states.lock().claim(user_id, query, generation)
+    }
+
+    pub(super) fn release(&self, user_id: u64, query: &str, generation: u64) {
+        self.states.lock().release(user_id, query, generation);
+    }
+
+    /// Drops debounce entries idle for [`INLINE_STATE_TTL`]; the 300 s sweep
+    /// calls this next to the rate limiter's prune. Returns how many were
+    /// dropped.
+    pub fn prune_idle(&self) -> usize {
+        self.states
+            .lock()
+            .prune_idle_at(Instant::now(), INLINE_STATE_TTL)
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.states.lock().entries.len()
+    }
 }
 
 #[cfg(test)]

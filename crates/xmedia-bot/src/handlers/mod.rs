@@ -21,11 +21,15 @@ mod urls;
 pub use callback::callback_query_handler;
 pub use commands::register_commands;
 pub use inline::inline_query_handler;
-pub(crate) use inline_debounce::{prune_idle_states, state_count as inline_state_count};
+pub use inline_debounce::InlineDebounce;
 pub(crate) use repair::{repair_lost_local_media, run_bounded};
+pub use singleflight::SingleFlight;
 /// The resolved `$DATA_DIR/task_queue.db` path, for the startup config line.
 pub(crate) use statics::db_path;
-pub use statics::{CHAT_STORE, CONFIG, DB, LINK_CACHE, TASK_QUEUE};
+pub use statics::{
+    CHAT_STORE, CONFIG, DB, INLINE_DEBOUNCE, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS, SINGLEFLIGHT,
+    TASK_QUEUE, TELEMETRY,
+};
 pub use url_workers::{start_url_workers, status as url_worker_status, stop_url_workers};
 
 use crate::ctx::AppContext;
@@ -66,7 +70,7 @@ pub(crate) async fn check_user_fetch_limit(
     if ctx.config.admin_ids.contains(&uid) {
         return true;
     }
-    if crate::rate_limit::try_acquire_user_fetch(uid).is_some() {
+    if ctx.rate_limiters.try_acquire_user_fetch(uid).is_some() {
         log::debug!("user fetch throttled chat={chat_id} user={uid}");
         let _ = reply(
             ctx.sender,

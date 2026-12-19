@@ -480,14 +480,14 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
         if pruned > 0 {
             log::info!("link cache: pruned {pruned} expired entr(ies)");
         }
-        let idle_limiters = crate::rate_limit::prune_idle();
+        let idle_limiters = ctx.rate_limiters.prune_idle();
         if idle_limiters > 0 {
             log::debug!("rate limiter: dropped {idle_limiters} idle bucket(s)");
         }
         // Entries past Telegram's own inline cache window: a repeat is sent to
         // the bot again anyway, so keeping them would suppress a fetch the user
         // is waiting for (and the map grew one entry per user, forever).
-        let idle_inline = handlers::prune_idle_states();
+        let idle_inline = ctx.inline_debounce.prune_idle();
         if idle_inline > 0 {
             log::debug!("inline queries: dropped {idle_inline} idle entry(ies)");
         }

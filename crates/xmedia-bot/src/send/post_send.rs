@@ -10,10 +10,10 @@ use crate::handlers::log_key;
 use crate::i18n::{Locale, resolve_background_locale};
 use crate::link_cache::{CachedMedia, CachedMediaKind};
 use crate::media_sender::MediaSender;
-use crate::queue::{PersistentTaskQueue, QueueError};
+use crate::queue::QueueError;
 use crate::state::EditMessage;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::Arc;
 use teloxide::types::{
     ChatId, InlineKeyboardButton, InlineKeyboardButtonKind, InlineKeyboardMarkup, Message,
     MessageId,
@@ -78,7 +78,7 @@ pub(crate) async fn settle_task(ctx: &AppContext<'_>, task: &Task, outcome: Sett
     if matches!(outcome, Settled::Failed) {
         invalidate_cache(ctx, task).await;
     }
-    release_keep_alive(task).await;
+    ctx.keep_alive.release(task).await;
 }
 
 /// A cached Telegram file id failed permanently (stale/expired). The media
@@ -114,42 +114,60 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
     ctx.link_cache.put_post(&key, &entry).await;
 }
 
-/// Locally produced media files (ugoira MP4, bsky remux MP4) whose temp dirs
-/// must stay alive while their task may be retried by the queue. The fetch
-/// pipeline hands a reference here via [`x_media::site::Fetched::keep_alive`]
-/// before that [`x_media::site::Fetched`] is dropped; a queued retry runs after
-/// that drop, so without this the local file would be gone by the time the
-/// retry sends it. `Arc` because one fetch can serve several tasks (a
-/// concurrent duplicate of the same link shares it): each holder keeps the
-/// directory alive until its own task settles. Its entry is removed when that
-/// task settles (see [`release_keep_alive`]).
-pub(crate) static KEEP_ALIVE: LazyLock<parking_lot::Mutex<Vec<std::sync::Arc<tempfile::TempDir>>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+/// Registry of locally produced media temp dirs (ugoira MP4, bsky remux MP4,
+/// misskey transcode) that must stay alive while their task may be retried by
+/// the queue. The fetch pipeline hands references here before dropping
+/// `x_media::site::Fetched`, and settlement drops exactly one matching holder
+/// via [`KeepAliveRegistry::release`].
+#[derive(Default)]
+pub struct KeepAliveRegistry {
+    dirs: parking_lot::Mutex<Vec<Arc<tempfile::TempDir>>>,
+}
 
-/// Drops the keep-alive reference this task's pipeline pushed (one entry,
-/// matched by path prefix). Called once a task settles — sent or permanently
-/// failed — so retry-only temp files do not leak; retryable tasks keep theirs.
-/// Exactly one entry goes per call: a shared fetch pushes one per pipeline, so
-/// clearing every holder would delete the directory out from under a
-/// concurrent duplicate's queued retry.
-///
-/// The removed `Arc<TempDir>` is dropped outside `KEEP_ALIVE`'s lock on the
-/// blocking thread pool so a final `remove_dir_all` never blocks either the
-/// global mutex or a Tokio worker thread.
-pub(crate) async fn release_keep_alive(task: &Task) {
-    let paths = task.local_media_paths();
-    if paths.is_empty() {
-        return;
+impl KeepAliveRegistry {
+    pub fn new() -> Self {
+        Self::default()
     }
-    let removed = {
-        let mut alive = KEEP_ALIVE.lock();
-        alive
-            .iter()
-            .position(|dir| paths.iter().any(|p| p.starts_with(dir.path())))
-            .map(|index| alive.swap_remove(index))
-    };
-    if let Some(dir) = removed {
-        let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+
+    pub fn extend(&self, dirs: impl IntoIterator<Item = Arc<tempfile::TempDir>>) {
+        self.dirs.lock().extend(dirs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push(&self, dir: Arc<tempfile::TempDir>) {
+        self.dirs.lock().push(dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_path(&self, path: &std::path::Path) -> usize {
+        self.dirs.lock().iter().filter(|d| d.path() == path).count()
+    }
+
+    /// Drops the keep-alive reference this task's pipeline pushed (one entry,
+    /// matched by path prefix). Called once a task settles — sent or permanently
+    /// failed — so retry-only temp files do not leak; retryable tasks keep theirs.
+    /// Exactly one entry goes per call: a shared fetch pushes one per pipeline, so
+    /// clearing every holder would delete the directory out from under a
+    /// concurrent duplicate's queued retry.
+    ///
+    /// The removed `Arc<TempDir>` is dropped outside the lock on the blocking
+    /// thread pool so a final `remove_dir_all` never blocks either the mutex or
+    /// a Tokio worker thread.
+    pub(crate) async fn release(&self, task: &Task) {
+        let paths = task.local_media_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut alive = self.dirs.lock();
+            alive
+                .iter()
+                .position(|dir| paths.iter().any(|p| p.starts_with(dir.path())))
+                .map(|index| alive.swap_remove(index))
+        };
+        if let Some(dir) = removed {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        }
     }
 }
 
@@ -401,7 +419,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             }) => {
                 // The forward is already committed from the user's side; if it
                 // cannot be queued, say so rather than going quiet.
-                if enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
+                if enqueue_retry(ctx, &task, delay_seconds).await {
                     log::warn!(
                         "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
                     );
@@ -438,14 +456,10 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
 /// task can never run again, so its keep-alive temp media is released instead
 /// of leaking until process exit — and the caller must not tell the user a
 /// retry is coming (nothing would ever deliver it).
-pub(crate) async fn enqueue_retry(
-    queue: &PersistentTaskQueue,
-    task: &Task,
-    delay_seconds: f64,
-) -> bool {
+pub(crate) async fn enqueue_retry(ctx: &AppContext<'_>, task: &Task, delay_seconds: f64) -> bool {
     let payload = serde_json::to_value(task).expect("task serializes");
     let run_after = now_f64() + delay_seconds;
-    if let Err(e) = queue.enqueue(payload, run_after).await {
+    if let Err(e) = ctx.task_queue.enqueue(payload, run_after).await {
         let chat = task
             .chat_id()
             .map(|id| format!(" chat={id}"))
@@ -455,7 +469,7 @@ pub(crate) async fn enqueue_retry(
             .map(|u| format!(" [key={}]", log_key(u)))
             .unwrap_or_default();
         log::error!("failed to enqueue retry{chat}{key}: {e}");
-        release_keep_alive(task).await;
+        ctx.keep_alive.release(task).await;
         return false;
     }
     true
@@ -603,7 +617,7 @@ pub(crate) async fn dead_letter_notify(
     payload: serde_json::Value,
     message: String,
 ) {
-    crate::telemetry::record_send_error(&message);
+    ctx.telemetry.record_send_error(&message);
     // A dead-lettered task never runs again, and the queue dead-letters retry
     // exhaustion itself (the handler is not called again), so this is the only
     // place that sees the final payload.
@@ -828,17 +842,18 @@ mod tests {
             meta.notify_chat_id = None;
             meta.notify_message_id = None;
         }
-        let dir_path = dir.path().to_path_buf();
-        KEEP_ALIVE.lock().push(std::sync::Arc::new(dir));
-
         let sender = MockSender::scripted(vec![Outcome::MessageErr], media_fetch_error);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
+        let dir_path = dir.path().to_path_buf();
+        ctx.keep_alive.push(Arc::new(dir));
+
         let payload = serde_json::to_value(&task).unwrap();
         dead_letter_notify(&ctx, payload, "task failed after 2 retries".into()).await;
 
-        assert!(
-            !KEEP_ALIVE.lock().iter().any(|dir| dir.path() == dir_path),
+        assert_eq!(
+            ctx.keep_alive.count_path(&dir_path),
+            0,
             "dead-lettered task kept its temp media alive"
         );
         assert!(
@@ -854,25 +869,21 @@ mod tests {
         std::fs::write(&file, b"not-a-real-mp4").unwrap();
         let task = sequence_task(file.to_str().unwrap());
         let dir_path = dir.path().to_path_buf();
-        let dir = std::sync::Arc::new(dir);
-        {
-            let mut alive = KEEP_ALIVE.lock();
-            alive.push(std::sync::Arc::clone(&dir));
-            alive.push(std::sync::Arc::clone(&dir));
-        }
+        let dir = Arc::new(dir);
 
         let sender = MockSender::scripted(vec![], media_fetch_error);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
+        ctx.keep_alive.push(Arc::clone(&dir));
+        ctx.keep_alive.push(Arc::clone(&dir));
+
         settle_task(&ctx, &task, Settled::Sent).await;
 
-        let holders = KEEP_ALIVE
-            .lock()
-            .iter()
-            .filter(|d| d.path() == dir_path)
-            .count();
-        KEEP_ALIVE.lock().retain(|d| d.path() != dir_path);
-        assert_eq!(holders, 1, "one settle must drop exactly one shared holder");
+        assert_eq!(
+            ctx.keep_alive.count_path(&dir_path),
+            1,
+            "one settle must drop exactly one shared holder"
+        );
     }
 
     #[tokio::test]

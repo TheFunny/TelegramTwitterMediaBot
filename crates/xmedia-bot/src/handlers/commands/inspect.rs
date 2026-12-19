@@ -3,7 +3,6 @@
 
 use super::{is_bot_admin, reply_to_cmd, supported_sites_list};
 use crate::ctx::AppContext;
-use crate::handlers::singleflight::fetch_shared;
 use crate::handlers::urls::{PostSend, url_media_with_cache};
 use crate::i18n::Locale;
 use std::sync::{Arc, LazyLock};
@@ -124,7 +123,7 @@ pub(super) async fn handle_debug(
         "debug: parsing [key={key}] chat={} user={user_id}",
         message.chat.id.0
     );
-    let outcome = fetch_shared(url, cache_key.as_deref()).await;
+    let outcome = ctx.singleflight.fetch(url, cache_key.as_deref()).await;
     match &*outcome {
         Ok(None) => {
             reply_to_cmd(
@@ -144,7 +143,7 @@ pub(super) async fn handle_debug(
                 .as_deref()
                 .and_then(|k| k.split(':').next())
                 .unwrap_or("unknown");
-            crate::telemetry::record_fetch_error(site, &err_text);
+            ctx.telemetry.record_fetch_error(site, &err_text);
             log::warn!(
                 "debug: fetch failed for [key={key}] chat={}: {}",
                 message.chat.id.0,

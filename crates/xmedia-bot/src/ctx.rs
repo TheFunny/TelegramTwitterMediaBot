@@ -7,12 +7,17 @@
 
 use crate::config::Config;
 use crate::db::DbPool;
-use crate::handlers::{CHAT_STORE, CONFIG, DB, LINK_CACHE, TASK_QUEUE};
+use crate::handlers::{
+    CHAT_STORE, CONFIG, DB, INLINE_DEBOUNCE, InlineDebounce, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS,
+    SINGLEFLIGHT, SingleFlight, TASK_QUEUE, TELEMETRY,
+};
 use crate::link_cache::LinkCache;
 use crate::media_sender::MediaSender;
 use crate::queue::PersistentTaskQueue;
-use crate::send::BOT;
+use crate::rate_limit::RateLimiters;
+use crate::send::{BOT, KeepAliveRegistry};
 use crate::state::ChatStore;
+use crate::telemetry::Telemetry;
 use std::sync::LazyLock;
 
 pub struct AppContext<'a> {
@@ -22,14 +27,19 @@ pub struct AppContext<'a> {
     pub task_queue: &'a PersistentTaskQueue,
     pub link_cache: &'a LinkCache,
     pub config: &'a Config,
+    pub telemetry: &'a Telemetry,
+    pub rate_limiters: &'a RateLimiters,
+    pub inline_debounce: &'a InlineDebounce,
+    pub singleflight: &'a SingleFlight,
+    pub keep_alive: &'a KeepAliveRegistry,
 }
 
 impl<'a> AppContext<'a> {
-    /// The stores are the process-wide statics; `sender` is whatever the caller
-    /// was handed (the dispatcher's `Bot` clone for update handlers, the shared
-    /// queue `Bot` for the worker loops). Update handlers build their own
-    /// context from the `Bot` they received so the same code path works with an
-    /// injected mock in tests.
+    /// The stores and runtime services are the process-wide statics; `sender`
+    /// is whatever the caller was handed (the dispatcher's `Bot` clone for
+    /// update handlers, the shared queue `Bot` for the worker loops). Update
+    /// handlers build their own context from the `Bot` they received so the
+    /// same code path works with an injected mock in tests.
     pub fn from_statics(sender: &'a dyn MediaSender) -> AppContext<'a> {
         AppContext {
             sender,
@@ -38,6 +48,11 @@ impl<'a> AppContext<'a> {
             task_queue: &TASK_QUEUE,
             link_cache: &LINK_CACHE,
             config: &CONFIG,
+            telemetry: &TELEMETRY,
+            rate_limiters: &RATE_LIMITERS,
+            inline_debounce: &INLINE_DEBOUNCE,
+            singleflight: &SINGLEFLIGHT,
+            keep_alive: &KEEP_ALIVE,
         }
     }
 
@@ -167,6 +182,11 @@ pub(crate) mod test_support {
         task_queue: PersistentTaskQueue,
         link_cache: LinkCache,
         config: Config,
+        telemetry: Telemetry,
+        rate_limiters: RateLimiters,
+        inline_debounce: InlineDebounce,
+        singleflight: SingleFlight,
+        keep_alive: KeepAliveRegistry,
     }
 
     impl TestStores {
@@ -179,6 +199,11 @@ pub(crate) mod test_support {
                 task_queue: PersistentTaskQueue::new(Arc::clone(&pool)),
                 link_cache: LinkCache::new(Arc::clone(&pool)),
                 config: Config::default(),
+                telemetry: Telemetry::new(),
+                rate_limiters: RateLimiters::new(),
+                inline_debounce: InlineDebounce::new(),
+                singleflight: SingleFlight::new(),
+                keep_alive: KeepAliveRegistry::new(),
                 pool,
             }
         }
@@ -191,6 +216,11 @@ pub(crate) mod test_support {
                 task_queue: &self.task_queue,
                 link_cache: &self.link_cache,
                 config: &self.config,
+                telemetry: &self.telemetry,
+                rate_limiters: &self.rate_limiters,
+                inline_debounce: &self.inline_debounce,
+                singleflight: &self.singleflight,
+                keep_alive: &self.keep_alive,
             }
         }
 

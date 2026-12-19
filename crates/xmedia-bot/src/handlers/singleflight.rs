@@ -8,24 +8,34 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
-
-static IN_FLIGHT_FETCHES: LazyLock<parking_lot::Mutex<HashMap<String, SharedFetch<FetchOutcome>>>> =
-    LazyLock::new(Default::default);
+use std::sync::Arc;
 
 /// A fetched post (or the error that stopped it), shared as-is: the error side
 /// is not `Clone`, so callers read it through the `Arc`.
 pub(super) type FetchOutcome = Result<Option<x_media::site::Fetched>, x_media::site::FetchError>;
 
-/// Runs `x_media::site::fetch(url)` coalesced with any concurrent in-flight
-/// fetch for the same normalized `cache_key` (used by the URL pipeline,
-/// `/debug`, and startup repair).
-pub(super) async fn fetch_shared(url: &str, cache_key: Option<&str>) -> Arc<FetchOutcome> {
-    match cache_key {
-        Some(key) => shared_fetch(&IN_FLIGHT_FETCHES, key, || x_media::site::fetch(url)).await,
-        // A URL no site claims (reached via `/test` or `/debug`): nothing to
-        // key the sharing on, and the dispatcher answers without a request.
-        None => Arc::new(x_media::site::fetch(url).await),
+/// Single-flight coordinator for concurrent upstream post fetches, injected via
+/// [`crate::ctx::AppContext`].
+#[derive(Default)]
+pub struct SingleFlight {
+    in_flight: parking_lot::Mutex<HashMap<String, SharedFetch<FetchOutcome>>>,
+}
+
+impl SingleFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs `x_media::site::fetch(url)` coalesced with any concurrent in-flight
+    /// fetch for the same normalized `cache_key` (used by the URL pipeline,
+    /// `/debug`, and startup repair).
+    pub(super) async fn fetch(&self, url: &str, cache_key: Option<&str>) -> Arc<FetchOutcome> {
+        match cache_key {
+            Some(key) => shared_fetch(&self.in_flight, key, || x_media::site::fetch(url)).await,
+            // A URL no site claims (reached via `/test` or `/debug`): nothing to
+            // key the sharing on, and the dispatcher answers without a request.
+            None => Arc::new(x_media::site::fetch(url).await),
+        }
     }
 }
 
