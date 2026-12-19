@@ -41,7 +41,7 @@ pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Ve
                 ctx.link_cache.put(alias, &post).await;
             }
         }
-        log::debug!("cached send for [key={}]", log_key(&post.url));
+        log::debug!("cached send for [key={key}]");
     }
 }
 
@@ -116,16 +116,13 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
         }
     }
     if !degradable {
-        log::debug!("removing stale link cache entry for [key={}]", log_key(url));
+        log::debug!("removing stale link cache entry for [key={key}]");
         for k in &keys {
             ctx.link_cache.remove(k).await;
         }
         return;
     }
-    log::debug!(
-        "degrading stale link cache entry to its source URLs for [key={}]",
-        log_key(url)
-    );
+    log::debug!("degrading stale link cache entry to its source URLs for [key={key}]");
     for media in &mut entry.media {
         media.file_id.clear();
     }

@@ -148,16 +148,18 @@ pub enum SendError {
     Retryable { delay_seconds: f64, task: Box<Task> },
     Permanent { message: String, task: Box<Task> },
 }
+fn key_suffix(task: &Task) -> String {
+    match task.source_url().map(log_key) {
+        Some(key) => format!(" for [key={key}]"),
+        None => String::new(),
+    }
+}
+
 pub(crate) fn classify_to_send_error(
     e: &RequestError,
     task: Task,
     fetch_failure_label: &str,
 ) -> SendError {
-    let key = task.source_url().map(log_key);
-    let key_suffix = match &key {
-        Some(key) => format!(" for [key={key}]"),
-        None => String::new(),
-    };
     let (timeout, connect) = match e {
         RequestError::Network(err) => (err.is_timeout(), err.is_connect()),
         _ => (false, false),
@@ -165,7 +167,8 @@ pub(crate) fn classify_to_send_error(
     match classify_request_error(e) {
         Classification::Retryable { delay_seconds } => {
             log::warn!(
-                "retryable Telegram request error{key_suffix} (timeout={timeout}, connect={connect}, delay={delay_seconds:.1}s): {}",
+                "retryable Telegram request error{} (timeout={timeout}, connect={connect}, delay={delay_seconds:.1}s): {}",
+                key_suffix(&task),
                 log_escape(&e.to_string())
             );
             SendError::Retryable {
@@ -176,7 +179,8 @@ pub(crate) fn classify_to_send_error(
         Classification::Permanent { message } => {
             if timeout && !connect {
                 log::warn!(
-                    "post-connect Telegram request timeout{key_suffix}; not retrying to avoid duplicate sends: {}",
+                    "post-connect Telegram request timeout{}; not retrying to avoid duplicate sends: {}",
+                    key_suffix(&task),
                     log_escape(&e.to_string())
                 );
             }

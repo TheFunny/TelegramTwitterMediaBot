@@ -2,7 +2,6 @@
 //! [`INLINE_DEBOUNCE`] triggers a fetch, and repeats are served by Telegram's
 //! inline cache instead of re-fetching.
 
-use super::log_key;
 use crate::ctx::AppContext;
 use crate::link_cache::{CachedMediaKind, CachedPost};
 use std::collections::HashMap;
@@ -159,8 +158,7 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
         if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
             log::error!(
-                "inline cached answer failed for [key={}]: {}",
-                log_key(trimmed),
+                "inline cached answer failed for [key={key}]: {}",
                 super::log_escape(&e.to_string())
             );
             return Err(e);
@@ -170,7 +168,7 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
     // Key debounce by the raw query so whitespace variants (which Telegram
     // treats as distinct uncached queries) are not suppressed prematurely.
     let debounce_key = query.query.clone();
-    let key_label = log_key(trimmed);
+    let key_label = key;
     let (should_answer, generation) = INLINE_DEBOUNCE_STATE.lock().note(user_id, &debounce_key);
     if !should_answer {
         return respond(());
@@ -226,11 +224,15 @@ async fn answer_inline_query(
     query: InlineQuery,
 ) -> Result<bool, RequestError> {
     let query_text = query.query.trim();
+    let key = x_media::site::cache_key(query_text);
     // The query is user input: `debug` keeps only its normalized key, the
     // text itself is `trace` (same split as the message handler).
-    log::debug!("inline query [key={}]", log_key(query_text));
+    log::debug!(
+        "inline query [key={}]",
+        key.as_deref().unwrap_or("<unsupported>")
+    );
     log::trace!("inline query: {}", super::log_escape(query_text));
-    let Some(key) = x_media::site::cache_key(query_text) else {
+    let Some(key) = key else {
         answer(ctx.sender, query.id, Vec::new()).await?;
         return Ok(false);
     };
@@ -283,8 +285,7 @@ async fn answer_inline_query(
             log::debug!("inline: no site match for [key={key}] user={uid}");
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
-                    "inline empty answer failed for [key={}]: {}",
-                    log_key(query_text),
+                    "inline empty answer failed for [key={key}]: {}",
                     super::log_escape(&e.to_string())
                 );
                 return Err(e);
@@ -298,8 +299,7 @@ async fn answer_inline_query(
             );
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
-                    "inline empty answer failed for [key={}]: {}",
-                    log_key(query_text),
+                    "inline empty answer failed for [key={key}]: {}",
                     super::log_escape(&e.to_string())
                 );
                 return Err(e);

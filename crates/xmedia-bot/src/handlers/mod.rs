@@ -256,6 +256,16 @@ async fn edit_message_handler(
     true
 }
 
+fn message_text_preview(message: &Message) -> std::borrow::Cow<'_, str> {
+    message
+        .text()
+        .map(|t| {
+            let end = t.floor_char_boundary(120.min(t.len()));
+            log_escape(&t[..end])
+        })
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("<no text>"))
+}
+
 /// The `dptree` entry point: the process-wide context, plus the bot the
 /// dispatcher handed us (used for the replies this module sends itself).
 pub async fn message_handler(bot: Bot, message: Message) -> Result<(), RequestError> {
@@ -280,27 +290,25 @@ pub(crate) async fn handle_message(
         return respond(());
     }
     let is_private = message.chat.is_private();
-    let sender = message
-        .from
-        .as_ref()
-        .map(|from| from.full_name())
-        .unwrap_or_else(|| "unknown".to_string());
-    let text_preview = message
-        .text()
-        .map(|t| {
-            let end = t.floor_char_boundary(120.min(t.len()));
-            log_escape(&t[..end])
-        })
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed("<no text>"));
     // Per-request detail: who and where at `debug`; the message text itself is
     // user data and only ever appears at `trace`, so a `debug` log can be
-    // shared without leaking what people pasted.
-    log::debug!(
-        "message from {} in {} (private={is_private})",
-        log_escape(&sender),
-        message.chat.id
-    );
-    log::trace!("message text: {text_preview}");
+    // shared without leaking what people pasted. Guarded so `info` avoids
+    // eager String allocations and control-char scans on every message.
+    if log::log_enabled!(log::Level::Debug) {
+        let sender = message
+            .from
+            .as_ref()
+            .map(|from| from.full_name())
+            .unwrap_or_else(|| "unknown".to_string());
+        log::debug!(
+            "message from {} in {} (private={is_private})",
+            log_escape(&sender),
+            message.chat.id
+        );
+    }
+    if log::log_enabled!(log::Level::Trace) {
+        log::trace!("message text: {}", message_text_preview(&message));
+    }
     let user_lang = message
         .from
         .as_ref()
@@ -323,7 +331,9 @@ pub(crate) async fn handle_message(
             message.chat.id,
             log_escape(text.split_whitespace().next().unwrap_or("<empty>"))
         );
-        log::trace!("command text: {text_preview}");
+        if log::log_enabled!(log::Level::Trace) {
+            log::trace!("command text: {}", message_text_preview(&message));
+        }
         execute_command(ctx, bot, &message, command).await?;
         return respond(());
     }
@@ -336,7 +346,7 @@ pub(crate) async fn handle_message(
             .into_iter()
             .filter(|url| x_media::site::cache_key(url).is_some())
             .collect();
-        if !urls.is_empty() {
+        if !urls.is_empty() && log::log_enabled!(log::Level::Debug) {
             // Debug only, and echo the normalized keys instead of the raw URLs.
             let keys: Vec<String> = urls.iter().map(|u| log_key(u)).collect();
             log::debug!("queuing {} supported URL(s): {keys:?}", urls.len());

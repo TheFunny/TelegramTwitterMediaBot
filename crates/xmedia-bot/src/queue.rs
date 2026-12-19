@@ -457,27 +457,42 @@ async fn mark_done(
     .await
 }
 
-/// Which task a lease/retry/dead-letter line is about: the chat from the
-/// stored payload, plus the post's normalized cache key when the payload
-/// carries one (`ForwardMessages` has no source URL). Without these a queue
-/// line named only a row id, which is useless to whoever reads the log — the
-/// row id is assigned at insert time and appears nowhere else.
-///
-/// Built only when the line is actually logged (log arguments are lazy).
+/// Lazy log context for a leased queue task: captures `chat_id` and raw
+/// `source_url` cheaply before `payload` is moved into the handler, and only
+/// runs `log_key` (site URL regex matching) when a log line actually formats it.
+struct RowFields {
+    chat: Option<i64>,
+    source_url: Option<String>,
+}
+
+impl RowFields {
+    fn from_payload(payload: &Value) -> Self {
+        let chat = payload
+            .get("chat_id")
+            .or_else(|| payload.get("from_chat_id"))
+            .and_then(Value::as_i64);
+        let source_url = payload
+            .get("source_url")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Self { chat, source_url }
+    }
+}
+
+#[cfg(test)]
 fn row_fields(payload: &Value) -> String {
-    let chat = payload
-        .get("chat_id")
-        .or_else(|| payload.get("from_chat_id"))
-        .and_then(Value::as_i64);
-    let key = payload
-        .get("source_url")
-        .and_then(Value::as_str)
-        .map(crate::handlers::log_key);
-    match (chat, key) {
-        (Some(chat), Some(key)) => format!("chat={chat} [key={key}]"),
-        (Some(chat), None) => format!("chat={chat}"),
-        (None, Some(key)) => format!("[key={key}]"),
-        (None, None) => String::new(),
+    RowFields::from_payload(payload).to_string()
+}
+
+impl std::fmt::Display for RowFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = self.source_url.as_deref().map(crate::handlers::log_key);
+        match (self.chat, key) {
+            (Some(chat), Some(key)) => write!(f, "chat={chat} [key={key}]"),
+            (Some(chat), None) => write!(f, "chat={chat}"),
+            (None, Some(key)) => write!(f, "[key={key}]"),
+            (None, None) => Ok(()),
+        }
     }
 }
 
@@ -645,7 +660,7 @@ impl QueueWorker {
                 return;
             }
         };
-        let fields = row_fields(&payload);
+        let fields = RowFields::from_payload(&payload);
         log::debug!(
             "processing {} {fields} (attempt {})",
             row.id,
