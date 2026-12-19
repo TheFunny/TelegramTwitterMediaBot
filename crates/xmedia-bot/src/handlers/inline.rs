@@ -43,6 +43,15 @@ struct InlineDebounceState {
     generation: u64,
     answered: bool,
     last_seen: std::time::Instant,
+    pending_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for InlineDebounceState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -76,9 +85,33 @@ impl DebounceStates {
                 generation,
                 answered: false,
                 last_seen: now,
+                pending_task: None,
             },
         );
         (true, generation)
+    }
+
+    /// Associates a spawned debounce sleep task with `(user_id, generation)` so
+    /// a newer keystroke, cache hit, or idle prune aborts it immediately instead
+    /// of keeping superseded sleep tasks alive until [`INLINE_DEBOUNCE`] elapses.
+    /// If the entry was already replaced or cancelled before the handle could be
+    /// attached, the handle is aborted immediately.
+    fn attach_handle(&mut self, user_id: u64, generation: u64, handle: tokio::task::AbortHandle) {
+        let Some(state) = self.entries.get_mut(&user_id) else {
+            handle.abort();
+            return;
+        };
+        if state.generation != generation {
+            handle.abort();
+            return;
+        }
+        // If `claim` already ran for this generation, let the in-flight answer
+        // finish rather than storing a handle that a later keystroke would abort.
+        if !state.answered
+            && let Some(prev) = state.pending_task.replace(handle)
+        {
+            prev.abort();
+        }
     }
 
     /// Cancels any pending or remembered debounce state for `user_id` so an
@@ -104,6 +137,7 @@ impl DebounceStates {
             return false;
         }
         state.answered = true;
+        state.pending_task = None;
         state.last_seen = std::time::Instant::now();
         true
     }
@@ -143,14 +177,16 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         );
         return answer(ctx.sender, query.id, Vec::new()).await;
     }
+    let user_id = query.from.id.0;
     let trimmed = query.query.trim();
     if trimmed.is_empty() {
+        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
         return answer_inline_query(&ctx, query).await.map(|_| ());
     }
     let Some(key) = x_media::site::cache_key(trimmed) else {
+        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
         return answer_inline_query(&ctx, query).await.map(|_| ());
     };
-    let user_id = query.from.id.0;
     // Link-cache hits require no remote fetch: answer immediately without
     // debounce suppression and cancel any older typing-prefix sleep task.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
@@ -173,7 +209,7 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
     if !should_answer {
         return respond(());
     }
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         tokio::time::sleep(INLINE_DEBOUNCE).await;
         if !INLINE_DEBOUNCE_STATE
             .lock()
@@ -200,6 +236,9 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
             }
         }
     });
+    INLINE_DEBOUNCE_STATE
+        .lock()
+        .attach_handle(user_id, generation, handle.abort_handle());
     respond(())
 }
 
@@ -933,5 +972,52 @@ mod tests {
         assert!(should_answer);
         states.cancel(1);
         assert!(!states.claim(1, URL_B, pending_gen));
+    }
+
+    #[tokio::test]
+    async fn superseded_and_cancelled_debounce_tasks_are_aborted_immediately() {
+        let mut states = DebounceStates::default();
+
+        // 1. A newer query for the same user aborts the earlier sleeping task.
+        let (_, gen_a) = states.note(1, URL_A);
+        let task_a = tokio::spawn(std::future::pending::<()>());
+        states.attach_handle(1, gen_a, task_a.abort_handle());
+
+        let (_, gen_b) = states.note(1, URL_B);
+        assert!(
+            task_a.await.unwrap_err().is_cancelled(),
+            "replacing a pending entry must abort the old sleep task"
+        );
+
+        // 2. Attaching a stale generation handle aborts it immediately.
+        let stale_task = tokio::spawn(std::future::pending::<()>());
+        states.attach_handle(1, gen_a, stale_task.abort_handle());
+        assert!(
+            stale_task.await.unwrap_err().is_cancelled(),
+            "stale handle arriving after supersession must be aborted"
+        );
+
+        // 3. `cancel` aborts the user's current sleeping task.
+        let task_b = tokio::spawn(std::future::pending::<()>());
+        states.attach_handle(1, gen_b, task_b.abort_handle());
+        states.cancel(1);
+        assert!(
+            task_b.await.unwrap_err().is_cancelled(),
+            "cancel must abort the pending sleep task"
+        );
+
+        // 4. Once claimed, the task is no longer aborted by a subsequent note.
+        let (_, gen_c) = states.note(1, URL_A);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let claimed_task = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        states.attach_handle(1, gen_c, claimed_task.abort_handle());
+        assert!(states.claim(1, URL_A, gen_c));
+        let _ = states.note(1, URL_B);
+        tx.send(()).unwrap();
+        claimed_task
+            .await
+            .expect("a claimed in-flight answer must not be aborted by a newer keystroke");
     }
 }
