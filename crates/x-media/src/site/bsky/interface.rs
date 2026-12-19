@@ -379,27 +379,24 @@ async fn resolve_bsky_video(
         let output = out_dir.join(format!("video_{idx}.mp4"));
         let list_str = list_path.to_string_lossy().into_owned();
         let output_str = output.to_string_lossy().into_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::site::run_ffmpeg(
-                &[
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    &list_str,
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    &output_str,
-                ],
-                std::time::Duration::from_secs(300),
-            )
-        })
-        .await
-        .map_err(|e| format!("bsky remux worker panicked: {e}"))??;
+        crate::site::run_ffmpeg(
+            &[
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                &list_str,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                &output_str,
+            ],
+            std::time::Duration::from_secs(300),
+        )
+        .await?;
         let out_size = tokio::fs::metadata(&output)
             .await
             .map_err(|e| format!("bsky mp4 metadata: {e}"))?

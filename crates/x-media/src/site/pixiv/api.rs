@@ -107,7 +107,7 @@ fn target_ugoira_bitrate_kbps(duration_secs: f64, target_bytes: u64) -> u64 {
     crate::site::target_video_bitrate_kbps(duration_secs, target_bytes, 0.0, 200, 20_000)
 }
 
-fn encode_ugoira_with_bitrate(
+async fn encode_ugoira_with_bitrate(
     list_str: &str,
     vf: &str,
     kbps: u64,
@@ -130,6 +130,10 @@ fn encode_ugoira_with_bitrate(
             "libx264",
             "-pix_fmt",
             "yuv420p",
+            "-preset",
+            "veryfast",
+            "-threads",
+            crate::site::ffmpeg_threads_arg(),
             "-b:v",
             &bitrate_arg,
             "-maxrate",
@@ -141,8 +145,10 @@ fn encode_ugoira_with_bitrate(
             output_str,
         ],
         timeout,
-    )?;
-    std::fs::metadata(output_str)
+    )
+    .await?;
+    tokio::fs::metadata(output_str)
+        .await
         .map(|m| m.len())
         .map_err(|e| format!("ugoira mp4 metadata: {e}"))
 }
@@ -399,8 +405,9 @@ impl PixivAPI {
                 other => PixivError::Api(format!("frame zip download failed: {other}")),
             })?;
         let frames = metadata.frames;
-        let result =
-            tokio::task::spawn_blocking(move || -> Result<(String, tempfile::TempDir), String> {
+        let duration_secs = ugoira_duration_secs(&frames);
+        let unpacked = tokio::task::spawn_blocking(
+            move || -> Result<(tempfile::TempDir, tempfile::TempDir, PathBuf), String> {
                 let frames_dir = tempfile::Builder::new()
                     .prefix(crate::TEMP_FILE_PREFIX)
                     .tempdir()
@@ -470,77 +477,96 @@ impl PixivAPI {
                 let list = build_ugoira_concat_list(&frames, &extracted, &fallback_order)?;
                 let list_path = frames_dir.path().join("list.txt");
                 std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
-
-                let output = out_dir.path().join("ugoira.mp4");
-                let list_str = list_path.to_string_lossy().into_owned();
-                let output_str = output.to_string_lossy().into_owned();
-                let timeout = std::time::Duration::from_secs(300);
-                // libx264 needs even dimensions; pixiv ugoira frames can be
-                // odd-sized (e.g. 277x405).
-                crate::site::run_ffmpeg(
-                    &[
-                        "-y",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        &list_str,
-                        "-vf",
-                        crate::site::EVEN_DIMENSIONS_VF,
-                        "-c:v",
-                        "libx264",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-movflags",
-                        "+faststart",
-                        &output_str,
-                    ],
+                Ok((frames_dir, out_dir, list_path))
+            },
+        )
+        .await
+        .map_err(|e| {
+            log::error!("ugoira unzip worker panicked for [key=pixiv:{illust_id}]: {e}");
+            PixivError::Api(format!("ugoira worker failed: {e}"))
+        })?;
+        let (frames_dir, out_dir, list_path) = match unpacked {
+            Ok(tuple) => tuple,
+            Err(message) => {
+                return Err(PixivError::Api(format!("ugoira encode failed: {message}")));
+            }
+        };
+        let encode_result: Result<String, String> = async {
+            let output = out_dir.path().join("ugoira.mp4");
+            let list_str = list_path.to_string_lossy().into_owned();
+            let output_str = output.to_string_lossy().into_owned();
+            let timeout = std::time::Duration::from_secs(300);
+            // libx264 needs even dimensions; pixiv ugoira frames can be
+            // odd-sized (e.g. 277x405).
+            crate::site::run_ffmpeg(
+                &[
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    &list_str,
+                    "-vf",
+                    crate::site::EVEN_DIMENSIONS_VF,
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-preset",
+                    "veryfast",
+                    "-threads",
+                    crate::site::ffmpeg_threads_arg(),
+                    "-movflags",
+                    "+faststart",
+                    &output_str,
+                ],
+                timeout,
+            )
+            .await?;
+            let encoded_size = tokio::fs::metadata(&output)
+                .await
+                .map_err(|e| format!("ugoira mp4 metadata: {e}"))?
+                .len();
+            if encoded_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                let kbps = target_ugoira_bitrate_kbps(duration_secs, TARGET_UGOIRA_BYTES);
+                let fit_output = out_dir.path().join("ugoira_fit.mp4");
+                let fit_str = fit_output.to_string_lossy().into_owned();
+                let fit_size = encode_ugoira_with_bitrate(
+                    &list_str,
+                    crate::site::EVEN_DIMENSIONS_VF,
+                    kbps,
+                    &fit_str,
                     timeout,
-                )?;
-                let encoded_size = std::fs::metadata(&output)
-                    .map_err(|e| format!("ugoira mp4 metadata: {e}"))?
-                    .len();
-                if encoded_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-                    let duration_secs = ugoira_duration_secs(&frames);
-                    let kbps = target_ugoira_bitrate_kbps(duration_secs, TARGET_UGOIRA_BYTES);
-                    let fit_output = out_dir.path().join("ugoira_fit.mp4");
-                    let fit_str = fit_output.to_string_lossy().into_owned();
-                    let fit_size = encode_ugoira_with_bitrate(
+                )
+                .await?;
+                if fit_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                    tokio::fs::rename(&fit_output, &output)
+                        .await
+                        .map_err(|e| format!("ugoira mp4 rename: {e}"))?;
+                } else {
+                    let _ = tokio::fs::remove_file(&fit_output).await;
+                    let half_size = encode_ugoira_with_bitrate(
                         &list_str,
-                        crate::site::EVEN_DIMENSIONS_VF,
-                        kbps,
-                        &fit_str,
+                        "scale=trunc(iw/4)*2:trunc(ih/4)*2",
+                        (kbps * 7 / 10).max(200),
+                        &output_str,
                         timeout,
-                    )?;
-                    if fit_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-                        std::fs::rename(&fit_output, &output)
-                            .map_err(|e| format!("ugoira mp4 rename: {e}"))?;
-                    } else {
-                        let _ = std::fs::remove_file(&fit_output);
-                        let half_size = encode_ugoira_with_bitrate(
-                            &list_str,
-                            "scale=trunc(iw/4)*2:trunc(ih/4)*2",
-                            (kbps * 7 / 10).max(200),
-                            &output_str,
-                            timeout,
-                        )?;
-                        if half_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-                            return Err(
-                                "ugoira mp4 exceeds Telegram 50 MiB upload limit".to_string()
-                            );
-                        }
+                    )
+                    .await?;
+                    if half_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+                        return Err("ugoira mp4 exceeds Telegram 50 MiB upload limit".to_string());
                     }
                 }
-                Ok((output_str, out_dir))
-            })
-            .await
-            .map_err(|e| {
-                log::error!("ugoira encode worker panicked for [key=pixiv:{illust_id}]: {e}");
-                PixivError::Api(format!("ugoira worker failed: {e}"))
-            })?;
-        match result {
-            Ok(pair) => Ok(Some(pair)),
+            }
+            Ok(output_str)
+        }
+        .await;
+        // `frames_dir` may hold hundreds of extracted frame files; clean it up
+        // off the async executor thread.
+        let _ = tokio::task::spawn_blocking(move || drop(frames_dir)).await;
+        match encode_result {
+            Ok(output_str) => Ok(Some((output_str, out_dir))),
             Err(message) => Err(PixivError::Api(format!("ugoira encode failed: {message}"))),
         }
     }

@@ -76,7 +76,7 @@ pub async fn fetch_inline_from_url(url: &str) -> Result<Fetched, FetchError> {
     Ok(strip_webm_for_inline(note))
 }
 
-fn transcode_webm_ffmpeg(
+async fn transcode_webm_ffmpeg(
     in_path: &std::path::Path,
     out_path: &std::path::Path,
     extra_video_args: &[&str],
@@ -96,6 +96,8 @@ fn transcode_webm_ffmpeg(
         "yuv420p",
         "-preset",
         "veryfast",
+        "-threads",
+        crate::site::ffmpeg_threads_arg(),
     ];
     args.extend_from_slice(extra_video_args);
     args.extend_from_slice(&[
@@ -107,8 +109,9 @@ fn transcode_webm_ffmpeg(
         "+faststart",
         &out_str,
     ]);
-    crate::site::run_ffmpeg(&args, std::time::Duration::from_secs(300))?;
-    std::fs::metadata(out_path)
+    crate::site::run_ffmpeg(&args, std::time::Duration::from_secs(300)).await?;
+    tokio::fs::metadata(out_path)
+        .await
         .map(|m| m.len())
         .map_err(|e| format!("misskey mp4 metadata: {e}"))
 }
@@ -123,38 +126,34 @@ async fn transcode_webm_to_mp4(
         .map_err(|e| format!("misskey webm download: {e}"))?;
 
     let output = out_dir.join(format!("webm_{idx}.mp4"));
-    let out_clone = output.clone();
-    tokio::task::spawn_blocking(move || {
-        let size = transcode_webm_ffmpeg(in_file.path(), &out_clone, &["-crf", "23"], "128k")?;
-        if size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-            return Ok(out_clone);
+    let size = transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "23"], "128k").await?;
+    if size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+        return Ok(output);
+    }
+    let fit_size = match crate::site::probe_duration_secs_ffmpeg(in_file.path()).await {
+        Some(duration) if duration > 0.0 => {
+            let video_kbps = crate::site::target_video_bitrate_kbps(
+                duration,
+                44 * 1024 * 1024,
+                96.0,
+                150,
+                15_000,
+            );
+            let [bv, maxrate, bufsize] = crate::site::bitrate_args(video_kbps);
+            transcode_webm_ffmpeg(
+                in_file.path(),
+                &output,
+                &["-b:v", &bv, "-maxrate", &maxrate, "-bufsize", &bufsize],
+                "96k",
+            )
+            .await?
         }
-        let fit_size = match crate::site::probe_duration_secs_ffmpeg(in_file.path()) {
-            Some(duration) if duration > 0.0 => {
-                let video_kbps = crate::site::target_video_bitrate_kbps(
-                    duration,
-                    44 * 1024 * 1024,
-                    96.0,
-                    150,
-                    15_000,
-                );
-                let [bv, maxrate, bufsize] = crate::site::bitrate_args(video_kbps);
-                transcode_webm_ffmpeg(
-                    in_file.path(),
-                    &out_clone,
-                    &["-b:v", &bv, "-maxrate", &maxrate, "-bufsize", &bufsize],
-                    "96k",
-                )?
-            }
-            _ => transcode_webm_ffmpeg(in_file.path(), &out_clone, &["-crf", "30"], "96k")?,
-        };
-        if fit_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-            return Err("misskey webm mp4 exceeds Telegram 50 MiB upload limit".to_string());
-        }
-        Ok(out_clone)
-    })
-    .await
-    .map_err(|e| format!("misskey transcode worker panicked: {e}"))?
+        _ => transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "30"], "96k").await?,
+    };
+    if fit_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+        return Err("misskey webm mp4 exceeds Telegram 50 MiB upload limit".to_string());
+    }
+    Ok(output)
 }
 
 pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
