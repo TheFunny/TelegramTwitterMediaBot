@@ -512,10 +512,41 @@ pub(crate) fn quote_long_caption<'a>(
     ))
 }
 
+/// True when `item` is a remote URL whose host requires site-specific headers
+/// (e.g. Pixiv's `Referer` on `pximg.net`). Telegram's own URL fetch sends no
+/// site headers, so trying a URL send first wastes an API round-trip and burns
+/// rate-limit tokens twice before inevitably falling back to multipart upload.
+fn item_needs_direct_upload(item: &MediaItemPayload) -> bool {
+    matches!(
+        item.media_ref(),
+        MediaRef::Source(url) if is_http_url(url) && x_media::site::needs_media_headers(url)
+    )
+}
+
+/// True when a batch contains a header-gated source URL and has no cached
+/// Telegram file ids (which `send_batch_via_upload` cannot re-upload).
+fn batch_needs_direct_upload(
+    batch: &[MediaItemPayload],
+    needs_upload: fn(&MediaItemPayload) -> bool,
+) -> bool {
+    batch.iter().any(needs_upload)
+        && batch
+            .iter()
+            .all(|item| !matches!(item.media_ref(), MediaRef::FileId(_)))
+}
+
 /// Sends the media batches starting at `task.batch_index`, extending
 /// `sent_message_ids`. Returns all sent message ids on full success; on
 /// failure returns a [`SendError`] whose task carries the resumed state.
 pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
+    send_media_sequence_with(ctx, task, item_needs_direct_upload).await
+}
+
+async fn send_media_sequence_with(
+    ctx: &AppContext<'_>,
+    task: &Task,
+    needs_direct_upload: fn(&MediaItemPayload) -> bool,
+) -> Result<Vec<i64>, SendError> {
     let Task::SendMediaSequence {
         meta,
         media_batches,
@@ -547,6 +578,29 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
         } else {
             None
         };
+        if batch_needs_direct_upload(batch, needs_direct_upload) {
+            log::debug!(
+                "batch {idx} for [key={}] chat={chat_id} requires site headers; uploading directly",
+                log_key(&meta.source_url)
+            );
+            match send_batch_via_upload(
+                ctx.sender,
+                chat_id,
+                reply_to,
+                batch,
+                caption,
+                updated_sequence_task(task, idx, sent.clone()),
+            )
+            .await
+            {
+                Ok(messages) => {
+                    collect_file_ids(&messages, batch, &mut cached_media);
+                    sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let items = match build_media_group(batch, caption) {
             Ok(items) => items,
             Err(message) => {
@@ -609,8 +663,75 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
     Ok(sent)
 }
 
-/// Sends a lone animation (gif), URL first with the download fallback.
+async fn send_animation_via_upload(
+    ctx: &AppContext<'_>,
+    task: &Task,
+    meta: &SendMeta,
+    animation: &MediaItemPayload,
+    caption: &str,
+) -> Result<Vec<i64>, SendError> {
+    let (media_url, has_spoiler) = match animation {
+        MediaItemPayload::Animation { has_spoiler, .. } => (item_url(animation), *has_spoiler),
+        MediaItemPayload::Photo { .. } | MediaItemPayload::Video { .. } => {
+            unreachable!("SendAnimation carries an Animation payload")
+        }
+    };
+    let key = log_key(&meta.source_url);
+    // Single-item local preparation — the same pipeline the media group
+    // fallback uses (download with the upload-cap check, downscale/transcode
+    // photos, smaller-URL fallback). Animations have no smaller variant, so an
+    // oversized file surfaces as a permanent error here.
+    match prepare_upload_item(animation.clone(), 0, None, &key).await {
+        Ok(prepared) => {
+            let PreparedItem {
+                media, keep_alive, ..
+            } = prepared;
+            let PreparedMedia::GroupItem(boxed) = media else {
+                unreachable!("an Animation payload prepares to InputMedia::Animation")
+            };
+            let InputMedia::Animation(animation) = *boxed else {
+                unreachable!("an Animation payload prepares to InputMedia::Animation")
+            };
+            // Hold the temp file until the request completes.
+            let _keep_alive = keep_alive;
+            match ctx
+                .sender
+                .send_animation(
+                    ChatId(meta.chat_id),
+                    MessageId(meta.reply_to_message_id as i32),
+                    caption,
+                    has_spoiler,
+                    animation.media,
+                )
+                .await
+            {
+                Ok(message) => {
+                    let id = message.id.0 as i64;
+                    cache_animation_send(ctx, task, &message, media_url).await;
+                    Ok(vec![id])
+                }
+                Err(e) => Err(classify_to_send_error(
+                    &e,
+                    task.clone(),
+                    "media fetch failed",
+                )),
+            }
+        }
+        Err(e) => Err(SendError::from_fallback(e, task.clone())),
+    }
+}
+
+/// Sends a lone animation (gif), URL first with the download fallback (or
+/// direct upload when the source host requires site-specific headers).
 pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
+    send_animation_with(ctx, task, item_needs_direct_upload).await
+}
+
+async fn send_animation_with(
+    ctx: &AppContext<'_>,
+    task: &Task,
+    needs_direct_upload: fn(&MediaItemPayload) -> bool,
+) -> Result<Vec<i64>, SendError> {
     let Task::SendAnimation { meta, animation } = task else {
         unreachable!("send_animation requires a SendAnimation task")
     };
@@ -627,6 +748,13 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
             unreachable!("SendAnimation carries an Animation payload")
         }
     };
+    if needs_direct_upload(animation) {
+        log::debug!(
+            "animation for [key={}] chat={chat_id} requires site headers; uploading directly",
+            log_key(&meta.source_url)
+        );
+        return send_animation_via_upload(ctx, task, meta, animation, &caption).await;
+    }
     // The payload knows whether its media is a URL/path or a cached file id
     // (this used to go through `input_file_for`, which treated a file id as a
     // local path and answered "local media file missing").
@@ -656,54 +784,12 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
             Ok(vec![id])
         }
         Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
-            let key = log_key(&meta.source_url);
             log::warn!(
-                "Telegram could not fetch animation URL for [key={key}] chat={chat_id} ({}), downloading and reuploading",
+                "Telegram could not fetch animation URL for [key={}] chat={chat_id} ({}), downloading and reuploading",
+                log_key(&meta.source_url),
                 crate::handlers::log_escape(&api.to_string())
             );
-            // Single-item local preparation — the same pipeline the media
-            // group fallback uses (download with the upload-cap check,
-            // downscale/transcode photos, smaller-URL fallback). Animations
-            // have no smaller variant, so an oversized file surfaces as a
-            // permanent error here.
-            match prepare_upload_item(animation.clone(), 0, None, &key).await {
-                Ok(prepared) => {
-                    let PreparedItem {
-                        media, keep_alive, ..
-                    } = prepared;
-                    let PreparedMedia::GroupItem(boxed) = media else {
-                        unreachable!("an Animation payload prepares to InputMedia::Animation")
-                    };
-                    let InputMedia::Animation(animation) = *boxed else {
-                        unreachable!("an Animation payload prepares to InputMedia::Animation")
-                    };
-                    // Hold the temp file until the request completes.
-                    let _keep_alive = keep_alive;
-                    match ctx
-                        .sender
-                        .send_animation(
-                            ChatId(chat_id),
-                            MessageId(reply_to as i32),
-                            &caption,
-                            has_spoiler,
-                            animation.media,
-                        )
-                        .await
-                    {
-                        Ok(message) => {
-                            let id = message.id.0 as i64;
-                            cache_animation_send(ctx, task, &message, media_url).await;
-                            Ok(vec![id])
-                        }
-                        Err(e) => Err(classify_to_send_error(
-                            &e,
-                            task.clone(),
-                            "media fetch failed",
-                        )),
-                    }
-                }
-                Err(e) => Err(SendError::from_fallback(e, task.clone())),
-            }
+            send_animation_via_upload(ctx, task, meta, animation, &caption).await
         }
         Err(e) => Err(classify_to_send_error(
             &e,
@@ -2304,6 +2390,81 @@ mod tests {
             classify_request_error(&req_err),
             Classification::Retryable { .. }
         ));
+    }
+
+    #[test]
+    fn direct_upload_predicate_matches_only_header_gated_source_urls() {
+        let pximg = photo_item(
+            "https://i.pximg.net/img-original/img/2026/01/01/1_p0.jpg",
+            false,
+            false,
+        );
+        let twimg = photo_item("https://pbs.twimg.com/media/1.jpg", false, false);
+        let local = photo_item("/tmp/tgxmb-1/media.jpg", false, false);
+        let cached = photo_item("AgAC-file-id", false, true);
+
+        assert!(item_needs_direct_upload(&pximg));
+        assert!(!item_needs_direct_upload(&twimg));
+        assert!(!item_needs_direct_upload(&local));
+        assert!(!item_needs_direct_upload(&cached));
+
+        assert!(batch_needs_direct_upload(
+            &[twimg.clone(), pximg.clone()],
+            item_needs_direct_upload
+        ));
+        assert!(!batch_needs_direct_upload(
+            &[twimg, local],
+            item_needs_direct_upload
+        ));
+        assert!(
+            !batch_needs_direct_upload(&[cached, pximg], item_needs_direct_upload),
+            "batches carrying Telegram file ids must never route into upload fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_gated_media_skips_initial_url_send_for_group_and_animation() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo_file = dir.path().join("media.jpg");
+        std::fs::write(&photo_file, b"not-a-real-jpeg").unwrap();
+        let gif_file = dir.path().join("gif.mp4");
+        std::fs::write(&gif_file, b"not-a-real-mp4").unwrap();
+
+        // Only ONE GroupOk outcome is scripted: attempting a URL send before
+        // upload would fail or make a second call.
+        let group_sender = MockSender::scripted(vec![Outcome::GroupOk], media_fetch_error);
+        let stores = TestStores::new();
+        let group_ctx = stores.ctx(&group_sender);
+        let group_task = sequence_task(photo_file.to_str().unwrap());
+        send_media_sequence_with(&group_ctx, &group_task, |_| true)
+            .await
+            .expect("direct upload group send should succeed on first API call");
+        assert_eq!(group_sender.calls(), vec!["send_media_group"]);
+
+        let anim_sender = MockSender::scripted(vec![Outcome::AnimationOk], media_fetch_error);
+        let anim_ctx = stores.ctx(&anim_sender);
+        let anim_task = Task::SendAnimation {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://www.pixiv.net/artworks/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+                locale: None,
+            },
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::Source(gif_file.to_string_lossy().into_owned()),
+                has_spoiler: false,
+            },
+        };
+        send_animation_with(&anim_ctx, &anim_task, |_| true)
+            .await
+            .expect("direct upload animation send should succeed on first API call");
+        assert_eq!(anim_sender.calls(), vec!["send_animation"]);
     }
 
     #[tokio::test]
