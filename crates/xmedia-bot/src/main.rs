@@ -373,17 +373,23 @@ async fn main() {
     let bot = send::BOT.clone();
     let ctx = crate::ctx::AppContext::from_statics(&bot);
 
-    // Register the command list with Telegram (client `/` menu).
-    if let Err(e) = handlers::register_commands(&bot).await {
+    log_effective_config(&log_filter);
+
+    // Run independent startup I/O concurrently (command menu & descriptions,
+    // bot username lookup, and site login checks) before launching URL workers
+    // and startup repair.
+    let (register_res, me_res, ()) = tokio::join!(
+        handlers::register_commands(&bot),
+        bot.get_me(),
+        validate_sites(&ctx),
+    );
+    if let Err(e) = register_res {
         log::warn!("failed to register commands: {e}");
     }
-    match bot.get_me().await {
+    match me_res {
         Ok(me) => handlers::set_bot_username(me.username().to_string()),
         Err(e) => log::warn!("failed to fetch bot username: {e}"),
     }
-
-    log_effective_config(&log_filter);
-    validate_sites(&ctx).await;
 
     handlers::start_url_workers().await;
     log::info!("url workers started");
@@ -409,6 +415,48 @@ async fn main() {
 
 /// How often [`periodic_sweep`] runs.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Maximum concurrent `edit_message_text` calls during one sweep tick so a
+/// large burst of expired prompts does not stall the sweep loop serially.
+const SWEEP_EDIT_CONCURRENCY: usize = 8;
+
+async fn edit_expired_prompt(
+    ctx: &crate::ctx::AppContext<'_>,
+    chat_id: i64,
+    prompt_message_id: i64,
+    prompt_locale: Option<i18n::Locale>,
+) {
+    // Rewritten in place, not announced: the sweep is a background timer, and a
+    // fresh message would wake the chat up to a full TTL later about a prompt
+    // the user already walked away from. The edit drops the buttons too. If the
+    // prompt was already deleted this fails with a 400 "message to edit not
+    // found" — log and ignore.
+    let locale = i18n::resolve_background_locale(ctx, Some(chat_id), prompt_locale).await;
+    if let Err(e) = ctx
+        .sender
+        .edit_message_text(
+            ChatId(chat_id),
+            MessageId(prompt_message_id as i32),
+            send::edit_prompt_expired_text(locale),
+        )
+        .await
+    {
+        let err_text = e.to_string();
+        let level = if err_text
+            .to_ascii_lowercase()
+            .contains("message to edit not found")
+        {
+            log::Level::Debug
+        } else {
+            log::Level::Warn
+        };
+        log::log!(
+            level,
+            "edit-expiry sweep: failed to edit prompt chat={chat_id} prompt={prompt_message_id}: {}",
+            crate::handlers::log_escape(&err_text)
+        );
+    }
+}
 
 /// The background sweep: rewrites the expired edit prompts in place, prunes the
 /// link cache, the idle rate-limit buckets and the idle inline-query entries,
@@ -468,36 +516,17 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
                 );
             }
         }
-        for (chat_id, prompt_message_id, prompt_locale) in removed {
-            // Rewritten in place, not announced: the sweep is a background
-            // timer, and a fresh message would wake the chat up to a full TTL
-            // later about a prompt the user already walked away from. The edit
-            // drops the buttons too. If the prompt was already deleted this
-            // fails with a 400 "message to edit not found" — log and ignore.
-            let locale = i18n::resolve_background_locale(&ctx, Some(chat_id), prompt_locale).await;
-            if let Err(e) = ctx
-                .sender
-                .edit_message_text(
-                    ChatId(chat_id),
-                    MessageId(prompt_message_id as i32),
-                    send::edit_prompt_expired_text(locale),
-                )
-                .await
-            {
-                let err_text = e.to_string();
-                let level = if err_text
-                    .to_ascii_lowercase()
-                    .contains("message to edit not found")
-                {
-                    log::Level::Debug
-                } else {
-                    log::Level::Warn
-                };
-                log::log!(
-                    level,
-                    "edit-expiry sweep: failed to edit prompt chat={chat_id} prompt={prompt_message_id}: {}",
-                    crate::handlers::log_escape(&err_text)
-                );
+        if !removed.is_empty() {
+            let edits: Vec<_> = removed
+                .into_iter()
+                .map(|(chat_id, prompt_message_id, prompt_locale)| {
+                    edit_expired_prompt(&ctx, chat_id, prompt_message_id, prompt_locale)
+                })
+                .collect();
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = handlers::run_bounded(SWEEP_EDIT_CONCURRENCY, edits) => {}
             }
         }
     }
@@ -673,8 +702,10 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
 
+        let mut edited = sender.edited_texts();
+        edited.sort_by_key(|(chat_id, prompt_id, _)| (*chat_id, *prompt_id));
         assert_eq!(
-            sender.edited_texts(),
+            edited,
             vec![
                 (
                     1,

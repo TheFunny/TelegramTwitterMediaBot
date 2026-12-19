@@ -361,56 +361,79 @@ pub(super) async fn reply_to_cmd(
 /// Registers the bot's command list with Telegram so clients show it in the
 /// `/` menu (Bot API `setMyCommands`), plus its profile description texts, for
 /// the unscoped default locale (`en`) and each localized Telegram language.
+///
+/// Runs all locales and each locale's three Bot API calls concurrently so
+/// startup pays one round-trip instead of `3 * Locale::ALL.len()` serial calls.
 pub async fn register_commands(bot: &Bot) -> Result<(), RequestError> {
+    let mut set = tokio::task::JoinSet::new();
     for &locale in Locale::ALL {
-        let commands = localized_bot_commands(locale);
-        let description = crate::tr!(locale, "bot.description");
-        let short_description = crate::tr!(locale, "bot.short_description");
-        match locale.telegram_lang_code() {
-            None => {
-                bot.set_my_commands(commands.clone()).await?;
-                log::info!("registered {} default commands", commands.len());
-                if let Err(e) = bot.set_my_description().description(description).await {
-                    log::warn!("failed to set the bot description: {e}");
+        let bot = bot.clone();
+        set.spawn(async move {
+            let commands = localized_bot_commands(locale);
+            let cmd_count = commands.len();
+            let description = crate::tr!(locale, "bot.description");
+            let short_description = crate::tr!(locale, "bot.short_description");
+            match locale.telegram_lang_code() {
+                None => {
+                    let (cmd_res, desc_res, short_res) = tokio::join!(
+                        bot.set_my_commands(commands),
+                        bot.set_my_description().description(description),
+                        bot.set_my_short_description()
+                            .short_description(short_description),
+                    );
+                    if let Err(e) = desc_res {
+                        log::warn!("failed to set the bot description: {e}");
+                    }
+                    if let Err(e) = short_res {
+                        log::warn!("failed to set the bot short description: {e}");
+                    }
+                    cmd_res?;
+                    log::info!("registered {cmd_count} default commands");
+                    Ok(())
                 }
-                if let Err(e) = bot
-                    .set_my_short_description()
-                    .short_description(short_description)
-                    .await
-                {
-                    log::warn!("failed to set the bot short description: {e}");
+                Some(lang) => {
+                    let (cmd_res, desc_res, short_res) = tokio::join!(
+                        bot.set_my_commands(commands).language_code(lang),
+                        bot.set_my_description()
+                            .description(description)
+                            .language_code(lang),
+                        bot.set_my_short_description()
+                            .short_description(short_description)
+                            .language_code(lang),
+                    );
+                    match cmd_res {
+                        Ok(_) => log::info!("registered {cmd_count} commands for language {lang}"),
+                        Err(e) => {
+                            log::warn!("failed to register commands for language {lang}: {e}");
+                        }
+                    }
+                    if let Err(e) = desc_res {
+                        log::warn!("failed to set bot description for language {lang}: {e}");
+                    }
+                    if let Err(e) = short_res {
+                        log::warn!("failed to set bot short description for language {lang}: {e}");
+                    }
+                    Ok(())
                 }
             }
-            Some(lang) => {
-                if let Err(e) = bot
-                    .set_my_commands(commands.clone())
-                    .language_code(lang)
-                    .await
-                {
-                    log::warn!("failed to register commands for language {lang}: {e}");
-                } else {
-                    log::info!("registered {} commands for language {lang}", commands.len());
-                }
-                if let Err(e) = bot
-                    .set_my_description()
-                    .description(description)
-                    .language_code(lang)
-                    .await
-                {
-                    log::warn!("failed to set bot description for language {lang}: {e}");
-                }
-                if let Err(e) = bot
-                    .set_my_short_description()
-                    .short_description(short_description)
-                    .language_code(lang)
-                    .await
-                {
-                    log::warn!("failed to set bot short description for language {lang}: {e}");
+        });
+    }
+    let mut first_err = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
+            Err(e) => log::warn!("command registration task panicked: {e}"),
         }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

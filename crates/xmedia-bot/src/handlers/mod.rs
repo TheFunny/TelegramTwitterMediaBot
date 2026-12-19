@@ -18,7 +18,7 @@ pub use callback::callback_query_handler;
 pub use commands::register_commands;
 pub use inline::inline_query_handler;
 pub(crate) use inline::{prune_idle_states, state_count as inline_state_count};
-pub(crate) use repair::repair_lost_local_media;
+pub(crate) use repair::{repair_lost_local_media, run_bounded};
 /// The resolved `$DATA_DIR/task_queue.db` path, for the startup config line.
 pub(crate) use statics::db_path;
 pub use statics::{CHAT_STORE, CONFIG, DB, LINK_CACHE, TASK_QUEUE};

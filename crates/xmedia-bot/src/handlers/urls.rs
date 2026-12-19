@@ -30,7 +30,22 @@ static IN_FLIGHT_FETCHES: LazyLock<parking_lot::Mutex<HashMap<String, SharedFetc
 /// A fetched post (or the error that stopped it), shared as-is: the error side
 /// is not `Clone`, so callers read it through the `Arc` — the same shape the
 /// send paths use for `&Fetched`.
-type FetchOutcome = Result<Option<x_media::site::Fetched>, x_media::site::FetchError>;
+pub(super) type FetchOutcome = Result<Option<x_media::site::Fetched>, x_media::site::FetchError>;
+
+/// Runs `x_media::site::fetch(url)` coalesced with any concurrent in-flight
+/// fetch for the same normalized `cache_key` (used by both the URL pipeline and
+/// startup repair).
+pub(super) async fn fetch_shared(
+    url: &str,
+    cache_key: Option<&str>,
+) -> std::sync::Arc<FetchOutcome> {
+    match cache_key {
+        Some(key) => shared_fetch(&IN_FLIGHT_FETCHES, key, || x_media::site::fetch(url)).await,
+        // A URL no site claims (reached only through `/test`): nothing to key
+        // the sharing on, and the dispatcher answers without a request.
+        None => std::sync::Arc::new(x_media::site::fetch(url).await),
+    }
+}
 
 /// The channel a sharer publishes its result on, and waiters subscribe to.
 type SharedFetch<T> = tokio::sync::broadcast::Sender<std::sync::Arc<T>>;
@@ -817,12 +832,7 @@ async fn url_media_inner(
     log::trace!("fetching {}", super::log_escape(url));
     // One fetch per post at a time: a concurrent duplicate of this link waits
     // for *this* fetch instead of running its own.
-    let outcome = match cache_key.as_deref() {
-        Some(key) => shared_fetch(&IN_FLIGHT_FETCHES, key, || x_media::site::fetch(url)).await,
-        // A URL no site claims (reached only through `/test`): nothing to key
-        // the sharing on, and the dispatcher answers without a request.
-        None => std::sync::Arc::new(x_media::site::fetch(url).await),
-    };
+    let outcome = fetch_shared(url, cache_key.as_deref()).await;
     match &*outcome {
         // Unsupported links are ignored silently (Python parity).
         Ok(None) => {

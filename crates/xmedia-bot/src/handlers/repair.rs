@@ -5,7 +5,7 @@
 //! from their post instead of dead-lettering the user's link.
 
 use super::log_key;
-use super::urls::{cached_snapshot, media_to_payload};
+use super::urls::{cached_snapshot, fetch_shared, media_to_payload};
 use crate::ctx::AppContext;
 use crate::link_cache::CachedPost;
 use crate::send::{self, MediaItemPayload, Task};
@@ -62,44 +62,53 @@ fn apply_refresh(task: &Task, fresh: &Refetched) -> Option<Task> {
 /// Fetches the post again and maps it into [`Refetched`]: the same mapping the
 /// fresh-fetch path uses (per-site caption format from the chat, render fields
 /// for the link-cache snapshot), so a repaired task looks like a first send.
-async fn refetch(
-    ctx: &AppContext<'_>,
-    chat_id: i64,
-    url: &str,
-) -> Result<Option<Refetched>, x_media::site::FetchError> {
-    let Some(fetched) = x_media::site::fetch(url).await? else {
-        return Ok(None);
+/// Shares `IN_FLIGHT_FETCHES` so multiple queued tasks for the same post only
+/// trigger one upstream fetch/encode.
+async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetched> {
+    let key = x_media::site::cache_key(url);
+    let outcome = fetch_shared(url, key.as_deref()).await;
+    let fetched = match outcome.as_ref() {
+        Ok(Some(fetched)) => fetched,
+        Ok(None) => return None,
+        Err(e) => {
+            log::debug!(
+                "startup repair: refetch error for [key={}] chat={chat_id}: {}",
+                log_key(url),
+                super::log_escape(&e.to_string())
+            );
+            return None;
+        }
     };
     if fetched.media.is_empty() {
-        return Ok(None);
+        return None;
     }
     let chat_data = ctx.chat_store.get(chat_id).await;
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
-    let cache_data = cached_snapshot(&fetched);
+    let cache_data = cached_snapshot(fetched);
     let items: Vec<MediaItemPayload> = fetched
         .media
         .iter()
         .filter_map(|media| media_to_payload(media, fetched.sensitive))
         .collect();
     if items.is_empty() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(Refetched {
+    Some(Refetched {
         caption,
         items,
         cache_data,
         keep_alive: fetched.keep_alive(),
-    }))
+    })
 }
 
 const REPAIR_CONCURRENCY: usize = 4;
 const PER_TASK_REPAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 const REPAIR_OVERALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Polls up to `concurrency` futures concurrently while preserving `&AppContext<'_>`
-/// borrowing without requiring `'static`.
-async fn run_bounded<T, F>(concurrency: usize, futs: Vec<F>) -> Vec<T>
+/// Polls up to `concurrency` futures concurrently while preserving borrowed
+/// references (such as `&AppContext<'_>`) without requiring `'static`.
+pub(crate) async fn run_bounded<T, F>(concurrency: usize, futs: Vec<F>) -> Vec<T>
 where
     F: std::future::Future<Output = T>,
 {
@@ -131,6 +140,12 @@ where
     results
 }
 
+fn drop_keep_alive_bg(keep_alive: Option<std::sync::Arc<tempfile::TempDir>>) {
+    if let Some(dir) = keep_alive {
+        tokio::task::spawn_blocking(move || drop(dir));
+    }
+}
+
 async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool, rusqlite::Error> {
     let (Some(url), Some(chat_id)) = (task.source_url().map(str::to_string), task.chat_id()) else {
         return Ok(false);
@@ -144,14 +159,13 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
                     PER_TASK_REPAIR_TIMEOUT.as_secs(),
                     log_key(&url)
                 );
-                Err(x_media::site::FetchError::Transient(
-                    "startup repair timed out".into(),
-                ))
+                None
             }
         };
     match refetched {
-        Ok(Some(fresh)) => {
+        Some(fresh) => {
             let Some(updated) = apply_refresh(&task, &fresh) else {
+                drop_keep_alive_bg(fresh.keep_alive);
                 return Ok(false);
             };
             let updated = serde_json::to_value(&updated).expect("task serializes");
@@ -167,16 +181,18 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
                     Ok(true)
                 }
                 Ok(false) => {
+                    drop_keep_alive_bg(fresh.keep_alive);
                     log::warn!("startup repair: queue row {id} disappeared before rewrite");
                     Ok(false)
                 }
                 Err(e) => {
+                    drop_keep_alive_bg(fresh.keep_alive);
                     log::error!("startup repair: queue row {id} rewrite failed: {e}");
                     Err(e)
                 }
             }
         }
-        Ok(None) | Err(_) => {
+        None => {
             let (notify_chat_id, notify_message_id) = task.notify_target();
             log::warn!(
                 "startup repair: [key={}] for chat={chat_id} needed a re-fetch and none was possible",
@@ -209,20 +225,30 @@ pub(crate) async fn repair_lost_local_media(
     ctx: &AppContext<'_>,
 ) -> Result<usize, rusqlite::Error> {
     let rows = ctx.task_queue.runnable_rows().await?;
-    let mut jobs = Vec::new();
-    for (id, payload) in rows {
-        let Ok(task) = serde_json::from_str::<Task>(&payload) else {
-            continue;
-        };
-        if !needs_refetch(&task) {
-            continue;
+    // `needs_refetch` checks `Path::exists()` on disk; filter all rows off the
+    // async worker thread in one blocking batch.
+    let repairable = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (id, payload) in rows {
+            let Ok(task) = serde_json::from_str::<Task>(&payload) else {
+                continue;
+            };
+            if needs_refetch(&task) {
+                out.push((id, task));
+            }
         }
-        jobs.push(repair_one(ctx, id, task));
-    }
-    if jobs.is_empty() {
+        out
+    })
+    .await
+    .unwrap_or_default();
+    if repairable.is_empty() {
         return Ok(0);
     }
-    let total_jobs = jobs.len();
+    let total_jobs = repairable.len();
+    let jobs: Vec<_> = repairable
+        .into_iter()
+        .map(|(id, task)| repair_one(ctx, id, task))
+        .collect();
     let Ok(outcomes) = tokio::time::timeout(
         REPAIR_OVERALL_TIMEOUT,
         run_bounded(REPAIR_CONCURRENCY, jobs),
@@ -478,5 +504,33 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_bounded_runs_concurrently_up_to_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let futs: Vec<_> = (0..6usize)
+            .map(|i| {
+                let active = &active;
+                let peak = &peak;
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    i
+                }
+            })
+            .collect();
+
+        let started = tokio::time::Instant::now();
+        let mut results = run_bounded(3, futs).await;
+        results.sort_unstable();
+        assert_eq!(results, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        // 6 items of 50ms at concurrency 3 finish in ~100ms, not 300ms serial.
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(100));
     }
 }
