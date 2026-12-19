@@ -290,7 +290,7 @@ impl PixivAPI {
         if !response.status().is_success() {
             return Err(PixivError::Status(response.status().as_u16()));
         }
-        let json: serde_json::Value = crate::site::response_json(response, "pixiv")
+        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv")
             .await
             .map_err(map_response_error)?;
         if json.get("error").is_some() {
@@ -300,9 +300,10 @@ impl PixivAPI {
             )));
         }
         let illust = json
-            .get("illust")
+            .get_mut("illust")
+            .map(serde_json::Value::take)
             .ok_or_else(|| PixivError::Api("missing illust in response".to_string()))?;
-        Ok(serde_json::from_value(illust.clone())?)
+        Ok(serde_json::from_value(illust)?)
     }
 
     pub async fn fetch(&self, illust_id: u64) -> Result<Illustration, FetchError> {
@@ -347,7 +348,7 @@ impl PixivAPI {
         if !response.status().is_success() {
             return Err(PixivError::Status(response.status().as_u16()));
         }
-        let json: serde_json::Value = crate::site::response_json(response, "pixiv")
+        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv")
             .await
             .map_err(map_response_error)?;
         if json.get("error").is_some() {
@@ -357,9 +358,10 @@ impl PixivAPI {
             )));
         }
         let metadata = json
-            .get("ugoira_metadata")
+            .get_mut("ugoira_metadata")
+            .map(serde_json::Value::take)
             .ok_or_else(|| PixivError::Api("missing ugoira_metadata".to_string()))?;
-        Ok(serde_json::from_value(metadata.clone())?)
+        Ok(serde_json::from_value(metadata)?)
     }
 
     /// Downloads the frame zip and encodes one MP4 via ffmpeg. Returns the
@@ -428,6 +430,9 @@ impl PixivAPI {
                 let mut unpacked = 0u64;
                 let mut extracted: HashMap<String, PathBuf> = HashMap::new();
                 let mut fallback_order: Vec<PathBuf> = Vec::with_capacity(archive.len());
+                // Reuse one frame buffer across the whole archive so a
+                // multi-hundred-frame ugoira does not allocate/free per frame.
+                let mut frame_buf = Vec::new();
                 for i in 0..archive.len() {
                     let entry = archive.by_index(i).map_err(|e| e.to_string())?;
                     if entry.is_dir() {
@@ -443,21 +448,21 @@ impl PixivAPI {
                             .filter(|n| !n.is_empty())
                             .map(str::to_string)
                     });
-                    let mut bytes = Vec::new();
+                    frame_buf.clear();
                     entry
                         .take(64 * 1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)
+                        .read_to_end(&mut frame_buf)
                         .map_err(|e| e.to_string())?;
-                    if bytes.len() > 64 * 1024 * 1024 {
+                    if frame_buf.len() > 64 * 1024 * 1024 {
                         return Err(format!("frame {i} exceeds size cap"));
                     }
                     unpacked = unpacked
-                        .checked_add(bytes.len() as u64)
+                        .checked_add(frame_buf.len() as u64)
                         .ok_or_else(|| "ugoira unpacked size overflow".to_string())?;
                     check_ugoira_archive_size(archive.len(), unpacked)?;
-                    let extension = if bytes.starts_with(b"\x89PNG") {
+                    let extension = if frame_buf.starts_with(b"\x89PNG") {
                         "png"
-                    } else if bytes.starts_with(b"GIF8") {
+                    } else if frame_buf.starts_with(b"GIF8") {
                         "gif"
                     } else {
                         "jpg"
@@ -465,7 +470,7 @@ impl PixivAPI {
                     let path = frames_dir
                         .path()
                         .join(format!("img_{:05}.{extension}", fallback_order.len()));
-                    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    std::fs::write(&path, &frame_buf).map_err(|e| e.to_string())?;
                     if let Some(file_name) = sanitized_name {
                         extracted.insert(file_name, path.clone());
                     }

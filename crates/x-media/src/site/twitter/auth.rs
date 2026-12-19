@@ -60,7 +60,9 @@ fn variables(id: &str) -> Value {
     })
 }
 
-fn features() -> Value {
+/// Serialized GraphQL `features` parameter for `TweetDetail` (static; built
+/// once instead of allocating a 31-key JSON map on every request).
+static FEATURES_JSON: LazyLock<String> = LazyLock::new(|| {
     json!({
         "rweb_video_screen_enabled": false,
         "profile_label_improvements_pcf_label_in_post_enabled": true,
@@ -94,7 +96,8 @@ fn features() -> Value {
         "responsive_web_grok_image_annotation_enabled": true,
         "responsive_web_enhance_cards_enabled": false,
     })
-}
+    .to_string()
+});
 
 /// Whether the authenticated fallback is available.
 pub fn enabled() -> bool {
@@ -111,13 +114,14 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
         .map(|_| format!("{:02x}", rand::random::<u8>()))
         .collect();
 
+    let vars = variables(id).to_string();
     let response = crate::site::CLIENT
         .get(format!(
             "https://x.com/i/api/graphql/{TWEET_DETAIL_QUERY_ID}/TweetDetail"
         ))
         .query(&[
-            ("variables", variables(id).to_string()),
-            ("features", features().to_string()),
+            ("variables", vars.as_str()),
+            ("features", FEATURES_JSON.as_str()),
         ])
         .header("authorization", PUBLIC_BEARER)
         .header("x-csrf-token", &ct0)
@@ -136,8 +140,8 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     }
     let text = crate::site::response_text(response, "twitter auth").await?;
     let json: Value = serde_json::from_str(&text)?;
-    let result = parse_tweet_result(&json, id)?;
-    let syndication_shape = to_syndication_shape(&result).ok_or_else(|| {
+    let result = parse_tweet_result(json, id)?;
+    let syndication_shape = to_syndication_shape(result).ok_or_else(|| {
         FetchError::Json(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "missing tweet fields in GraphQL response",
@@ -194,7 +198,7 @@ pub(super) fn classify_graphql_errors(errors: &[Value]) -> FetchError {
 
 /// Locates the tweet for `id` in a `TweetDetail` response and unwraps
 /// visibility wrappers / retweets, mirroring nazurin's `_process_response`.
-fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
+fn parse_tweet_result(mut json: Value, id: &str) -> Result<Value, FetchError> {
     if let Some(errors) = json.get("errors").and_then(|e| e.as_array())
         && !errors.is_empty()
     {
@@ -204,22 +208,22 @@ fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
     }
 
     let instructions = json
-        .pointer("/data/threaded_conversation_with_injections_v2/instructions")
-        .and_then(|v| v.as_array())
+        .pointer_mut("/data/threaded_conversation_with_injections_v2/instructions")
+        .and_then(Value::as_array_mut)
         .ok_or(FetchError::NotFound)?;
     for instruction in instructions {
         if instruction.get("type").and_then(|t| t.as_str()) != Some("TimelineAddEntries") {
             continue;
         }
         let entries = instruction
-            .get("entries")
-            .and_then(|e| e.as_array())
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
             .ok_or(FetchError::NotFound)?;
         let wanted = format!("tweet-{id}");
         for entry in entries {
             if entry.get("entryId").and_then(|i| i.as_str()) == Some(wanted.as_str()) {
                 let result = entry
-                    .pointer("/content/itemContent/tweet_results/result")
+                    .pointer_mut("/content/itemContent/tweet_results/result")
                     .ok_or(FetchError::NotFound)?;
                 return normalize_tweet_result(result);
             }
@@ -230,18 +234,18 @@ fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
 
 /// Unwraps TweetTombstone/TweetUnavailable errors, the
 /// TweetWithVisibilityResults wrapper and retweets, returning the
-/// `{core, legacy, ...}` tweet object.
-fn normalize_tweet_result(result: &Value) -> Result<Value, FetchError> {
+/// `{core, legacy, ...}` tweet object without cloning the JSON subtree.
+fn normalize_tweet_result(result: &mut Value) -> Result<Value, FetchError> {
     let tweet = unwrap_tweet_result(result)?;
     // A retweet's media lives on the original tweet, which may itself be
     // wrapped (e.g. TweetWithVisibilityResults) or tombstoned.
-    if let Some(original) = tweet.pointer("/legacy/retweeted_status_result/result") {
-        return Ok(unwrap_tweet_result(original)?.clone());
+    if let Some(original) = tweet.pointer_mut("/legacy/retweeted_status_result/result") {
+        return Ok(unwrap_tweet_result(original)?.take());
     }
-    Ok(tweet.clone())
+    Ok(tweet.take())
 }
 
-fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
+fn unwrap_tweet_result(mut result: &mut Value) -> Result<&mut Value, FetchError> {
     loop {
         match result.get("__typename").and_then(|t| t.as_str()) {
             Some("TweetTombstone") => {
@@ -264,67 +268,103 @@ fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
         }
 
         // TweetWithVisibilityResults (e.g. limited replies) nests the real tweet.
-        let Some(inner) = result.get("tweet") else {
+        if result.get("tweet").is_none() {
             return Ok(result);
-        };
-        result = inner;
+        }
+        result = result.get_mut("tweet").expect("checked present");
     }
 }
 
+fn take_user_field(user: &mut Value, field: &str) -> Option<Value> {
+    if let Some(v) = user
+        .get_mut("core")
+        .and_then(|c| c.get_mut(field))
+        .filter(|v| !v.is_null())
+    {
+        return Some(v.take());
+    }
+    if let Some(v) = user
+        .get_mut("legacy")
+        .and_then(|l| l.get_mut(field))
+        .filter(|v| !v.is_null())
+    {
+        return Some(v.take());
+    }
+    user.get_mut(field)
+        .filter(|v| !v.is_null())
+        .map(Value::take)
+}
+
 /// Maps a GraphQL `{core, legacy, ...}` tweet onto the syndication JSON
-/// shape [`Tweet::from_syndication_value`] parses, so the existing text /
-/// media handling (t.co expansion, `name=orig`, mp4 variant) is reused.
-pub(super) fn to_syndication_shape(tweet: &Value) -> Option<Value> {
-    let legacy = tweet.get("legacy")?;
-    let user = tweet.pointer("/core/user_results/result")?;
+/// shape [`Tweet::from_syndication_value`] parses, moving subtrees out with
+/// `Value::take` instead of cloning them.
+pub(super) fn to_syndication_shape(mut tweet: Value) -> Option<Value> {
+    if !tweet.get("legacy").is_some_and(Value::is_object) {
+        return None;
+    }
     // Newer TweetDetail responses moved `name` and `screen_name` from
     // `user_results.result.legacy` into `user_results.result.core`; check
     // `core` first and fall back to `legacy` (matching nazurin's
     // `normalize_user`) so both API shapes parse cleanly.
-    let user_field = |field: &str| {
-        user.get("core")
-            .and_then(|c| c.get(field))
-            .filter(|v| !v.is_null())
-            .or_else(|| {
-                user.get("legacy")
-                    .and_then(|l| l.get(field))
-                    .filter(|v| !v.is_null())
-            })
-            .or_else(|| user.get(field).filter(|v| !v.is_null()))
+    let (name, screen_name) = {
+        let user = tweet.pointer_mut("/core/user_results/result")?;
+        let name = take_user_field(user, "name")?;
+        let screen_name = take_user_field(user, "screen_name")?;
+        (name, screen_name)
     };
-    let name = user_field("name")?;
-    let screen_name = user_field("screen_name")?;
-    let note = tweet.pointer("/note_tweet/note_tweet_results/result");
-    let note_text = note
-        .and_then(|n| n.get("text"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(Value::from);
-    let entities = if note_text.is_some() {
-        note.and_then(|n| n.get("entity_set"))
-            .filter(|v| !v.is_null())
-            .or_else(|| legacy.get("entities"))
-    } else {
-        legacy.get("entities")
-    };
-    let text = note_text.or_else(|| legacy.get("full_text").cloned());
-    let entities = entities
-        .filter(|v| v.is_object())
-        .cloned()
+    let (note_text, note_entities) =
+        match tweet.pointer_mut("/note_tweet/note_tweet_results/result") {
+            Some(note) => {
+                let text = note
+                    .get_mut("text")
+                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    .map(Value::take);
+                let entities = if text.is_some() {
+                    note.get_mut("entity_set")
+                        .filter(|v| v.is_object())
+                        .map(Value::take)
+                } else {
+                    None
+                };
+                (text, entities)
+            }
+            None => (None, None),
+        };
+    let mut legacy = tweet.get_mut("legacy")?.take();
+    let id_str = legacy
+        .get_mut("id_str")
+        .filter(|v| !v.is_null())
+        .map(Value::take)
+        .or_else(|| tweet.get_mut("rest_id").map(Value::take))
+        .unwrap_or(Value::Null);
+    let text = note_text
+        .or_else(|| legacy.get_mut("full_text").map(Value::take))
+        .unwrap_or(Value::Null);
+    let possibly_sensitive = legacy
+        .get_mut("possibly_sensitive")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
+    let entities = note_entities
+        .or_else(|| {
+            legacy
+                .get_mut("entities")
+                .filter(|v| v.is_object())
+                .map(Value::take)
+        })
         .unwrap_or_else(|| json!({}));
     let media_details = legacy
-        .pointer("/extended_entities/media")
+        .pointer_mut("/extended_entities/media")
         .filter(|v| v.is_array())
-        .cloned()
+        .map(Value::take)
         .unwrap_or_else(|| json!([]));
     Some(json!({
-        "id_str": legacy.get("id_str").or_else(|| tweet.get("rest_id")),
+        "id_str": id_str,
         "text": text,
         "user": {
             "name": name,
             "screen_name": screen_name,
         },
-        "possibly_sensitive": legacy.get("possibly_sensitive"),
+        "possibly_sensitive": possibly_sensitive,
         "entities": entities,
         "mediaDetails": media_details,
     }))
@@ -395,8 +435,8 @@ mod tests {
     #[test]
     fn parses_graphql_tweet_into_fetched() {
         let json = conversation(tweet_result());
-        let result = parse_tweet_result(&json, "2083868672721039569").unwrap();
-        let shape = to_syndication_shape(&result).unwrap();
+        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
+        let shape = to_syndication_shape(result).unwrap();
         let tweet = Tweet::from_syndication_value(shape).unwrap();
         let fetched: crate::site::Fetched = tweet.into();
 
@@ -429,7 +469,7 @@ mod tests {
         let mut rt = tweet_result();
         rt["legacy"]["retweeted_status_result"] = json!({ "result": original });
         let json = conversation(rt);
-        let result = parse_tweet_result(&json, "2083868672721039569").unwrap();
+        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
         assert!(result.pointer("/legacy/retweeted_status_result").is_none());
         assert_eq!(
             result.pointer("/legacy/id_str").unwrap(),
@@ -441,7 +481,7 @@ mod tests {
     fn missing_entry_maps_to_not_found() {
         let json = conversation(json!({ "__typename": "Tweet" }));
         assert!(matches!(
-            parse_tweet_result(&json, "999"),
+            parse_tweet_result(json, "999"),
             Err(FetchError::NotFound)
         ));
     }
@@ -454,7 +494,7 @@ mod tests {
         });
         let json = conversation(tombstone);
         assert!(matches!(
-            parse_tweet_result(&json, "2083868672721039569"),
+            parse_tweet_result(json, "2083868672721039569"),
             Err(FetchError::NotFound)
         ));
     }
@@ -464,7 +504,7 @@ mod tests {
         let inner = tweet_result();
         let wrapped = json!({ "__typename": "TweetWithVisibilityResults", "tweet": inner });
         let json = conversation(wrapped);
-        let result = parse_tweet_result(&json, "2083868672721039569").unwrap();
+        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
         assert_eq!(result.get("__typename").unwrap(), "Tweet");
     }
 
@@ -485,7 +525,7 @@ mod tests {
         ] {
             let mut raw = tweet_result();
             raw["core"]["user_results"]["result"] = user_result;
-            let shape = to_syndication_shape(&raw).unwrap();
+            let shape = to_syndication_shape(raw).unwrap();
             let tweet = Tweet::from_syndication_value(shape).unwrap();
             let fetched: crate::site::Fetched = tweet.into();
             assert_eq!(
@@ -504,16 +544,16 @@ mod tests {
         });
         let mut rt = tweet_result();
         rt["legacy"]["retweeted_status_result"] = json!({ "result": wrapped_original });
-        let result = parse_tweet_result(&conversation(rt), "2083868672721039569").unwrap();
+        let result = parse_tweet_result(conversation(rt), "2083868672721039569").unwrap();
         assert_eq!(result.get("__typename").unwrap(), "Tweet");
-        assert!(to_syndication_shape(&result).is_some());
+        assert!(to_syndication_shape(result).is_some());
 
         let mut rt_tombstone = tweet_result();
         rt_tombstone["legacy"]["retweeted_status_result"] = json!({
             "result": { "__typename": "TweetTombstone", "tombstone": {} }
         });
         assert!(matches!(
-            parse_tweet_result(&conversation(rt_tombstone), "2083868672721039569"),
+            parse_tweet_result(conversation(rt_tombstone), "2083868672721039569"),
             Err(FetchError::NotFound)
         ));
     }
@@ -521,33 +561,33 @@ mod tests {
     #[test]
     fn graphql_errors_are_classified_by_meaning() {
         assert!(matches!(
-            parse_tweet_result(&json!({ "errors": [{ "message": "NsfwLoggedOut" }] }), "1"),
+            parse_tweet_result(json!({ "errors": [{ "message": "NsfwLoggedOut" }] }), "1"),
             Err(FetchError::Blocked)
         ));
         assert!(matches!(
             parse_tweet_result(
-                &json!({ "errors": [{ "code": 88, "message": "Rate limit exceeded" }] }),
+                json!({ "errors": [{ "code": 88, "message": "Rate limit exceeded" }] }),
                 "1"
             ),
             Err(FetchError::Transient(_))
         ));
         assert!(matches!(
             parse_tweet_result(
-                &json!({ "errors": [{ "code": 32, "message": "Could not authenticate you" }] }),
+                json!({ "errors": [{ "code": 32, "message": "Could not authenticate you" }] }),
                 "1"
             ),
             Err(FetchError::Blocked)
         ));
         assert!(matches!(
             parse_tweet_result(
-                &json!({ "errors": [{ "code": 144, "message": "No status found with that ID." }] }),
+                json!({ "errors": [{ "code": 144, "message": "No status found with that ID." }] }),
                 "1"
             ),
             Err(FetchError::NotFound)
         ));
         assert!(matches!(
             parse_tweet_result(
-                &json!({ "errors": [{ "code": 999, "message": "Query: Unspecified" }] }),
+                json!({ "errors": [{ "code": 999, "message": "Query: Unspecified" }] }),
                 "1"
             ),
             Err(FetchError::Site {
@@ -558,7 +598,7 @@ mod tests {
 
         let mut ok_with_empty_errors = conversation(tweet_result());
         ok_with_empty_errors["errors"] = json!([]);
-        assert!(parse_tweet_result(&ok_with_empty_errors, "2083868672721039569").is_ok());
+        assert!(parse_tweet_result(ok_with_empty_errors, "2083868672721039569").is_ok());
     }
 
     #[test]
@@ -578,7 +618,7 @@ mod tests {
                 }
             }
         });
-        let shape = to_syndication_shape(&tweet).unwrap();
+        let shape = to_syndication_shape(tweet).unwrap();
         let parsed = Tweet::from_syndication_value(shape).unwrap();
         let fetched: crate::site::Fetched = parsed.into();
         assert_eq!(
@@ -596,7 +636,7 @@ mod tests {
             .remove("extended_entities");
         tweet["legacy"].as_object_mut().unwrap().remove("entities");
         tweet["legacy"]["full_text"] = json!("plain text tweet");
-        let shape = to_syndication_shape(&tweet).unwrap();
+        let shape = to_syndication_shape(tweet).unwrap();
         let parsed = Tweet::from_syndication_value(shape).unwrap();
         let fetched: crate::site::Fetched = parsed.into();
         assert_eq!(fetched.content, "plain text tweet");

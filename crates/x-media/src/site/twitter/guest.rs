@@ -57,7 +57,9 @@ fn variables(id: &str) -> Value {
     })
 }
 
-fn features() -> Value {
+/// Serialized GraphQL `features` parameter for `TweetResultByRestId` (static;
+/// built once instead of allocating a 24-key JSON map on every request).
+static FEATURES_JSON: LazyLock<String> = LazyLock::new(|| {
     json!({
         "creator_subscriptions_tweet_preview_api_enabled": true,
         "communities_web_enable_tweet_community_results_fetch": true,
@@ -83,16 +85,19 @@ fn features() -> Value {
         "responsive_web_graphql_timeline_navigation_enabled": true,
         "responsive_web_enhance_cards_enabled": false,
     })
-}
+    .to_string()
+});
 
-fn field_toggles() -> Value {
+/// Serialized GraphQL `fieldToggles` parameter (static).
+static FIELD_TOGGLES_JSON: LazyLock<String> = LazyLock::new(|| {
     json!({
         "withArticleRichContentState": true,
         "withArticlePlainText": false,
         "withGrokAnalyze": false,
         "withDisallowedReplyControls": false,
     })
-}
+    .to_string()
+});
 
 fn parse_guest_token(body: &str) -> Result<String, FetchError> {
     let json: Value = serde_json::from_str(body)?;
@@ -167,14 +172,15 @@ fn is_nsfw_logged_out_errors(errors: &[Value]) -> bool {
 }
 
 async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
+    let vars = variables(id).to_string();
     let response = match crate::site::CLIENT
         .get(format!(
             "https://api.x.com/graphql/{TWEET_RESULT_BY_REST_ID_QUERY_ID}/TweetResultByRestId"
         ))
         .query(&[
-            ("variables", variables(id).to_string()),
-            ("features", features().to_string()),
-            ("fieldToggles", field_toggles().to_string()),
+            ("variables", vars.as_str()),
+            ("features", FEATURES_JSON.as_str()),
+            ("fieldToggles", FIELD_TOGGLES_JSON.as_str()),
         ])
         .header("authorization", PUBLIC_BEARER)
         .header("x-guest-token", guest_token)
@@ -219,8 +225,8 @@ async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
         return GuestAttempt::RefreshToken(err);
     }
 
-    let tweet = parse_guest_tweet_result(&json).and_then(|result| {
-        let shape = to_syndication_shape(&result).ok_or_else(|| {
+    let tweet = parse_guest_tweet_result(json).and_then(|result| {
+        let shape = to_syndication_shape(result).ok_or_else(|| {
             FetchError::Json(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "missing tweet fields in guest GraphQL response",
@@ -259,7 +265,7 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
 ///   reason, or `TweetUnavailable` with an NSFW/age reason → `Sensitive`.
 /// - `TweetTombstone` with a deletion/suspension reason or other
 ///   `TweetUnavailable` → `NotFound`.
-fn parse_guest_tweet_result(json: &Value) -> Result<Value, FetchError> {
+fn parse_guest_tweet_result(mut json: Value) -> Result<Value, FetchError> {
     if let Some(errors) = json.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
@@ -271,26 +277,26 @@ fn parse_guest_tweet_result(json: &Value) -> Result<Value, FetchError> {
         return Err(err);
     }
 
-    let Some(tweet_result) = json.pointer("/data/tweetResult") else {
+    let Some(tweet_result) = json.pointer_mut("/data/tweetResult") else {
         return Err(FetchError::Transient(
             "unexpected guest GraphQL body".to_string(),
         ));
     };
-    let Some(result) = tweet_result.get("result") else {
+    let Some(result) = tweet_result.get_mut("result") else {
         return Err(FetchError::NotFound);
     };
     normalize_guest_tweet_result(result)
 }
 
-fn normalize_guest_tweet_result(result: &Value) -> Result<Value, FetchError> {
+fn normalize_guest_tweet_result(result: &mut Value) -> Result<Value, FetchError> {
     let tweet = unwrap_guest_tweet_result(result)?;
-    if let Some(original) = tweet.pointer("/legacy/retweeted_status_result/result") {
-        return Ok(unwrap_guest_tweet_result(original)?.clone());
+    if let Some(original) = tweet.pointer_mut("/legacy/retweeted_status_result/result") {
+        return Ok(unwrap_guest_tweet_result(original)?.take());
     }
-    Ok(tweet.clone())
+    Ok(tweet.take())
 }
 
-fn unwrap_guest_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
+fn unwrap_guest_tweet_result(mut result: &mut Value) -> Result<&mut Value, FetchError> {
     loop {
         match result.get("__typename").and_then(Value::as_str) {
             Some("TweetTombstone") => {
@@ -319,10 +325,10 @@ fn unwrap_guest_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
             _ => {}
         }
 
-        let Some(inner) = result.get("tweet") else {
+        if result.get("tweet").is_none() {
             return Ok(result);
-        };
-        result = inner;
+        }
+        result = result.get_mut("tweet").expect("checked present");
     }
 }
 
@@ -381,8 +387,8 @@ mod tests {
 
     #[test]
     fn parses_guest_graphql_tweet_into_fetched() {
-        let result = parse_guest_tweet_result(&envelope(tweet_result())).unwrap();
-        let shape = to_syndication_shape(&result).unwrap();
+        let result = parse_guest_tweet_result(envelope(tweet_result())).unwrap();
+        let shape = to_syndication_shape(result).unwrap();
         let tweet = Tweet::from_syndication_value(shape).unwrap();
         let fetched: crate::site::Fetched = tweet.into();
         assert_eq!(
@@ -396,11 +402,11 @@ mod tests {
     #[test]
     fn empty_tweet_result_is_not_found_while_missing_envelope_is_transient() {
         assert!(matches!(
-            parse_guest_tweet_result(&json!({ "data": { "tweetResult": {} } })),
+            parse_guest_tweet_result(json!({ "data": { "tweetResult": {} } })),
             Err(FetchError::NotFound)
         ));
         assert!(matches!(
-            parse_guest_tweet_result(&json!({ "foo": 1 })),
+            parse_guest_tweet_result(json!({ "foo": 1 })),
             Err(FetchError::Transient(_))
         ));
     }
@@ -409,18 +415,18 @@ mod tests {
     fn bare_and_age_restricted_tombstones_map_to_sensitive() {
         // Real guest response for withheld/NSFW live tweets (`2087851366253555752`).
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({ "__typename": "TweetTombstone" }))),
+            parse_guest_tweet_result(envelope(json!({ "__typename": "TweetTombstone" }))),
             Err(FetchError::Sensitive)
         ));
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({
+            parse_guest_tweet_result(envelope(json!({
                 "__typename": "TweetTombstone",
                 "tombstone": {}
             }))),
             Err(FetchError::Sensitive)
         ));
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({
+            parse_guest_tweet_result(envelope(json!({
                 "__typename": "TweetTombstone",
                 "tombstone": { "text": { "text": "Age-restricted adult content" } }
             }))),
@@ -431,7 +437,7 @@ mod tests {
     #[test]
     fn deleted_tombstone_maps_to_not_found() {
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({
+            parse_guest_tweet_result(envelope(json!({
                 "__typename": "TweetTombstone",
                 "tombstone": { "text": { "text": "This Post was deleted by the Post author." } }
             }))),
@@ -442,14 +448,14 @@ mod tests {
     #[test]
     fn unavailable_distinguishes_nsfw_logged_out_from_deleted() {
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({
+            parse_guest_tweet_result(envelope(json!({
                 "__typename": "TweetUnavailable",
                 "reason": "NsfwLoggedOut"
             }))),
             Err(FetchError::Sensitive)
         ));
         assert!(matches!(
-            parse_guest_tweet_result(&envelope(json!({
+            parse_guest_tweet_result(envelope(json!({
                 "__typename": "TweetUnavailable",
                 "reason": "Suspended"
             }))),
@@ -460,7 +466,7 @@ mod tests {
     #[test]
     fn top_level_nsfw_logged_out_error_maps_to_sensitive_and_bad_guest_token_detected() {
         assert!(matches!(
-            parse_guest_tweet_result(&json!({ "errors": [{ "message": "NsfwLoggedOut" }] })),
+            parse_guest_tweet_result(json!({ "errors": [{ "message": "NsfwLoggedOut" }] })),
             Err(FetchError::Sensitive)
         ));
         assert!(is_bad_guest_token_errors(&[json!({
@@ -479,12 +485,12 @@ mod tests {
             "__typename": "TweetWithVisibilityResults",
             "tweet": tweet_result()
         });
-        let result = parse_guest_tweet_result(&envelope(wrapped)).unwrap();
+        let result = parse_guest_tweet_result(envelope(wrapped)).unwrap();
         assert_eq!(result.get("__typename").unwrap(), "Tweet");
 
         let mut rt = tweet_result();
         rt["legacy"]["retweeted_status_result"] = json!({ "result": tweet_result() });
-        let result = parse_guest_tweet_result(&envelope(rt)).unwrap();
+        let result = parse_guest_tweet_result(envelope(rt)).unwrap();
         assert!(result.pointer("/legacy/retweeted_status_result").is_none());
     }
 }
