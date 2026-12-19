@@ -181,15 +181,9 @@ pub(super) fn supported_sites_list(locale: Locale) -> String {
     }
 }
 
-/// Runs one parsed command. Takes its context (stores + the sender) and the
-/// `Bot`, the same shape [`crate::handlers::handle_message`] uses: `bot` is
-/// only for the calls the [`MediaSender`] surface does not carry (channel
-/// admin lookups, group member lookups).
-///
-/// [`MediaSender`]: crate::media_sender::MediaSender
+/// Runs one parsed command using only the injected [`AppContext`].
 pub(crate) async fn execute_command(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     command: Command,
 ) -> Result<(), RequestError> {
@@ -217,25 +211,23 @@ pub(crate) async fn execute_command(
             Ok(())
         }
         Command::Language(arg) => {
-            config::handle_language(ctx, bot, message, arg, user_lang, locale).await
+            config::handle_language(ctx, message, arg, user_lang, locale).await
         }
         Command::SetForwardChannel(channel) => {
-            config::handle_set_forward_channel(ctx, bot, message, channel, locale).await
+            config::handle_set_forward_channel(ctx, message, channel, locale).await
         }
         Command::RemoveForwardChannel => {
-            config::handle_remove_forward_channel(ctx, bot, message, locale).await
+            config::handle_remove_forward_channel(ctx, message, locale).await
         }
         Command::EditBeforeForward => {
-            config::handle_edit_before_forward(ctx, bot, message, locale).await
+            config::handle_edit_before_forward(ctx, message, locale).await
         }
-        Command::SetTemplate(name) => {
-            config::handle_set_template(ctx, bot, message, name, locale).await
-        }
+        Command::SetTemplate(name) => config::handle_set_template(ctx, message, name, locale).await,
         Command::RemoveTemplate(name) => {
-            config::handle_remove_template(ctx, bot, message, name, locale).await
+            config::handle_remove_template(ctx, message, name, locale).await
         }
         Command::Settings => config::handle_settings(ctx, message, locale).await,
-        Command::SetFormat(arg) => config::handle_set_format(ctx, bot, message, arg, locale).await,
+        Command::SetFormat(arg) => config::handle_set_format(ctx, message, arg, locale).await,
         Command::BotDict => admin::handle_bot_dict(ctx, message, locale).await,
         Command::Status => admin::handle_status(ctx, message, locale).await,
         Command::RecheckPixiv => admin::handle_recheck_pixiv(ctx, message, locale).await,
@@ -252,19 +244,10 @@ pub(super) fn is_bot_admin(ctx: &AppContext<'_>, message: &Message) -> bool {
         .is_some_and(|user| ctx.config.admin_ids.contains(&(user.id.0 as i64)))
 }
 
-pub(super) fn is_chat_admin_member(member: &teloxide::types::ChatMember) -> bool {
-    matches!(
-        member.kind,
-        teloxide::types::ChatMemberKind::Owner(_)
-            | teloxide::types::ChatMemberKind::Administrator(_)
-    )
-}
-
 /// Gate for commands that mutate a chat's settings: always allowed in private
 /// chats or for bot admins; groups/supergroups require group admin status.
 pub(super) async fn require_chat_admin(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     locale: Locale,
 ) -> Result<bool, RequestError> {
@@ -282,9 +265,9 @@ pub(super) async fn require_chat_admin(
             .await?;
             return Ok(false);
         };
-        match bot.get_chat_member(message.chat.id, sender.id).await {
-            Ok(member) if is_chat_admin_member(&member) => return Ok(true),
-            Ok(_) => {
+        match ctx.sender.is_chat_admin(message.chat.id, sender.id).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {
                 reply(
                     ctx.sender,
                     message.chat.id.0,
@@ -489,7 +472,6 @@ mod tests {
     use crate::ctx::test_support::{TestStores, api_error};
     use crate::i18n::Locale;
     use crate::media_sender::test_support::{MockSender, Outcome};
-    use teloxide::Bot;
     use teloxide::utils::command::{BotCommands, ParseError};
     use x_media::site::FORMAT_PLACEHOLDERS;
 
@@ -498,10 +480,9 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let message = message_from(5, "/settings");
 
-        execute_command(&ctx, &bot, &message, Command::Settings)
+        execute_command(&ctx, &message, Command::Settings)
             .await
             .unwrap();
         assert!(
@@ -512,7 +493,6 @@ mod tests {
 
         execute_command(
             &ctx,
-            &bot,
             &message,
             Command::SetFormat("twitter {author}: {content}".into()),
         )
@@ -522,7 +502,7 @@ mod tests {
             stores.chat_store().get(1).await.format_for("twitter"),
             "{author}: {content}"
         );
-        execute_command(&ctx, &bot, &message, Command::SetFormat("twitter -".into()))
+        execute_command(&ctx, &message, Command::SetFormat("twitter -".into()))
             .await
             .unwrap();
         assert_eq!(stores.chat_store().get(1).await.format_for("twitter"), "");

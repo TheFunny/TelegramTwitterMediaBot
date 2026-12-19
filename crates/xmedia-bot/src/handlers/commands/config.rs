@@ -7,9 +7,9 @@ use super::{
 };
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale_from};
+use crate::media_sender::ChannelValidation;
 use crate::state::ChatData;
 use teloxide::RequestError;
-use teloxide::prelude::*;
 use teloxide::types::{ChatId, Message, Recipient};
 use x_media::site::FORMAT_PLACEHOLDERS;
 
@@ -107,7 +107,6 @@ fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> S
 
 pub(super) async fn handle_language(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     arg: String,
     user_lang: Option<&str>,
@@ -133,7 +132,7 @@ pub(super) async fn handle_language(
         };
         return reply_to_cmd(ctx, message, text).await;
     }
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     if arg.eq_ignore_ascii_case("auto") || arg == "-" {
@@ -205,74 +204,43 @@ enum SetForwardChannelError {
 }
 
 async fn validate_forward_channel(
-    bot: &Bot,
+    ctx: &AppContext<'_>,
     message: &Message,
     channel: String,
 ) -> Result<i64, SetForwardChannelError> {
     if channel.is_empty() {
         return Err(SetForwardChannelError::EmptyParameter);
     }
+    let Some(sender) = message.from.as_ref() else {
+        return Err(SetForwardChannelError::NotAdmin);
+    };
     let channel = match channel.parse::<i64>() {
         Ok(id) => Recipient::Id(ChatId(id)),
         Err(_) => Recipient::ChannelUsername(channel),
     };
-    let chat = match bot.get_chat(channel.clone()).await {
-        Err(e) => {
-            log::warn!(
-                "Failed to get channel {}: {}",
-                crate::handlers::log_escape(&channel.to_string()),
-                e
-            );
-            return Err(SetForwardChannelError::NotBotAdmin(e));
-        }
-        Ok(chat) => chat,
-    };
-    if !chat.is_channel() {
-        return Err(SetForwardChannelError::NotChannel);
+    match ctx
+        .sender
+        .validate_forward_channel(channel, sender.id)
+        .await
+    {
+        Ok(ChannelValidation::Valid { channel_id }) => Ok(channel_id),
+        Ok(ChannelValidation::NotChannel) => Err(SetForwardChannelError::NotChannel),
+        Ok(ChannelValidation::SenderNotAdmin) => Err(SetForwardChannelError::NotAdmin),
+        Ok(ChannelValidation::BotCannotPost) => Err(SetForwardChannelError::NotBotCanPost),
+        Err(e) => Err(SetForwardChannelError::NotBotAdmin(e)),
     }
-    let channel_id = chat.id.0;
-    let Some(sender) = message.from.as_ref() else {
-        return Err(SetForwardChannelError::NotAdmin);
-    };
-    match bot.get_chat_administrators(channel.clone()).await {
-        Err(e) => {
-            log::warn!(
-                "Failed to get channel administrators {}: {}",
-                crate::handlers::log_escape(&channel.to_string()),
-                e
-            );
-            return Err(SetForwardChannelError::NotBotAdmin(e));
-        }
-        Ok(admins) => {
-            if !admins.iter().any(|admin| admin.user.id == sender.id) {
-                return Err(SetForwardChannelError::NotAdmin);
-            }
-            let bot_id = match bot.get_me().await {
-                Ok(me) => me.user.id,
-                Err(e) => return Err(SetForwardChannelError::NotBotAdmin(e)),
-            };
-            let bot_ok = admins
-                .iter()
-                .any(|admin| admin.user.id == bot_id && admin.can_post_messages());
-            if !bot_ok {
-                return Err(SetForwardChannelError::NotBotCanPost);
-            }
-        }
-    }
-    Ok(channel_id)
 }
 
 pub(super) async fn handle_set_forward_channel(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     channel: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
-    let result = match validate_forward_channel(bot, message, channel).await {
+    let result = match validate_forward_channel(ctx, message, channel).await {
         Ok(channel_id) => {
             let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
             match ctx
@@ -315,11 +283,10 @@ pub(super) async fn handle_set_forward_channel(
 
 pub(super) async fn handle_remove_forward_channel(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     let text = match ctx
@@ -345,11 +312,10 @@ pub(super) async fn handle_remove_forward_channel(
 
 pub(super) async fn handle_edit_before_forward(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     let text = match ctx
@@ -377,12 +343,11 @@ pub(super) async fn handle_edit_before_forward(
 
 pub(super) async fn handle_set_template(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     name: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
@@ -439,12 +404,11 @@ pub(super) async fn handle_set_template(
 
 pub(super) async fn handle_remove_template(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     name: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
@@ -493,12 +457,11 @@ pub(super) async fn handle_settings(
 
 pub(super) async fn handle_set_format(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: &Message,
     arg: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    if !require_chat_admin(ctx, bot, message, locale).await? {
+    if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
     let chat_id = message.chat.id.0;
@@ -573,7 +536,7 @@ pub(super) async fn handle_set_format(
 #[cfg(test)]
 mod tests {
     use super::super::test_helpers::{group_message, message_from};
-    use super::super::{Command, execute_command, is_chat_admin_member};
+    use super::super::{Command, execute_command};
     use super::{
         MAX_SETTINGS_CHARS, MAX_TEMPLATE_BODY_CHARS, MAX_TEMPLATES, settings_text,
         unknown_placeholder,
@@ -581,8 +544,8 @@ mod tests {
     use crate::ctx::test_support::{TestStores, api_error};
     use crate::i18n::Locale;
     use crate::media_sender::test_support::{MockSender, Outcome};
+    use crate::media_sender::{ChannelValidation, is_chat_admin_member};
     use crate::state::ChatData;
-    use teloxide::Bot;
     use teloxide::types::Message;
 
     #[test]
@@ -642,7 +605,6 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::MessageOk; 4], || api_error("boom"));
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let message = |reply: &str| {
             serde_json::from_value::<Message>(serde_json::json!({
                 "message_id": 2,
@@ -661,20 +623,20 @@ mod tests {
         };
         let short = message("before [] after");
 
-        execute_command(&ctx, &bot, &short, Command::SetTemplate("漢".repeat(22)))
+        execute_command(&ctx, &short, Command::SetTemplate("漢".repeat(22)))
             .await
             .unwrap();
         assert!(sender.messages()[0].contains("name is too long"));
         assert!(stores.chat_store().get(1).await.template.is_empty());
 
         let long_body = message(&format!("{} []", "<".repeat(MAX_TEMPLATE_BODY_CHARS)));
-        execute_command(&ctx, &bot, &long_body, Command::SetTemplate("long".into()))
+        execute_command(&ctx, &long_body, Command::SetTemplate("long".into()))
             .await
             .unwrap();
         assert!(sender.messages()[1].contains("Template is too long"));
         assert!(stores.chat_store().get(1).await.template.is_empty());
 
-        execute_command(&ctx, &bot, &short, Command::SetTemplate("ok".into()))
+        execute_command(&ctx, &short, Command::SetTemplate("ok".into()))
             .await
             .unwrap();
         stores
@@ -686,7 +648,7 @@ mod tests {
             })
             .await
             .unwrap();
-        execute_command(&ctx, &bot, &short, Command::SetTemplate("overflow".into()))
+        execute_command(&ctx, &short, Command::SetTemplate("overflow".into()))
             .await
             .unwrap();
         assert!(sender.messages().last().unwrap().contains("maximum"));
@@ -731,10 +693,9 @@ mod tests {
             .await
             .unwrap();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let message = message_from(5, "/remove_forward_channel");
 
-        execute_command(&ctx, &bot, &message, Command::RemoveForwardChannel)
+        execute_command(&ctx, &message, Command::RemoveForwardChannel)
             .await
             .unwrap();
 
@@ -759,7 +720,6 @@ mod tests {
             .await
             .unwrap();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let anon = group_message(-100, None, "/set_format");
 
         for cmd in [
@@ -769,7 +729,7 @@ mod tests {
             Command::SetTemplate("x".into()),
             Command::RemoveTemplate("tpl".into()),
         ] {
-            execute_command(&ctx, &bot, &anon, cmd).await.unwrap();
+            execute_command(&ctx, &anon, cmd).await.unwrap();
         }
         assert_eq!(
             sender.messages(),
@@ -781,14 +741,9 @@ mod tests {
         assert!(stored.template.contains_key("tpl"));
 
         let admin = group_message(-100, Some(5), "/set_format twitter {url}");
-        execute_command(
-            &ctx,
-            &bot,
-            &admin,
-            Command::SetFormat("twitter {url}".into()),
-        )
-        .await
-        .unwrap();
+        execute_command(&ctx, &admin, Command::SetFormat("twitter {url}".into()))
+            .await
+            .unwrap();
         assert_eq!(
             stores.chat_store().get(-100).await.format_for("twitter"),
             "{url}"
@@ -855,7 +810,6 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::MessageOk; 8], || api_error("boom"));
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
 
         // Auto-detect from Telegram user language_code ("zh-hans").
         let zh_user: Message = serde_json::from_value(serde_json::json!({
@@ -866,7 +820,7 @@ mod tests {
             "text": "/language",
         }))
         .unwrap();
-        execute_command(&ctx, &bot, &zh_user, Command::Language(String::new()))
+        execute_command(&ctx, &zh_user, Command::Language(String::new()))
             .await
             .unwrap();
         assert!(
@@ -876,7 +830,7 @@ mod tests {
         );
 
         // Explicitly switch to English; confirmation comes back in English immediately.
-        execute_command(&ctx, &bot, &zh_user, Command::Language("en".into()))
+        execute_command(&ctx, &zh_user, Command::Language("en".into()))
             .await
             .unwrap();
         assert_eq!(stores.chat_store().get(1).await.language, Some(Locale::En));
@@ -887,7 +841,7 @@ mod tests {
         );
 
         // Subsequent commands respect chat override even though user language_code is zh-hans.
-        execute_command(&ctx, &bot, &zh_user, Command::Start)
+        execute_command(&ctx, &zh_user, Command::Start)
             .await
             .unwrap();
         assert!(
@@ -897,14 +851,14 @@ mod tests {
         );
 
         // Unknown language code is rejected without modifying chat state.
-        execute_command(&ctx, &bot, &zh_user, Command::Language("xx".into()))
+        execute_command(&ctx, &zh_user, Command::Language("xx".into()))
             .await
             .unwrap();
         assert!(sender.messages()[3].contains("Unknown language"));
         assert_eq!(stores.chat_store().get(1).await.language, Some(Locale::En));
 
         // Reset back to auto: replies in the now-auto-detected zh-CN.
-        execute_command(&ctx, &bot, &zh_user, Command::Language("auto".into()))
+        execute_command(&ctx, &zh_user, Command::Language("auto".into()))
             .await
             .unwrap();
         assert_eq!(stores.chat_store().get(1).await.language, None);
@@ -916,7 +870,7 @@ mod tests {
 
         // In a group, anonymous/non-admin users cannot change language.
         let anon_group = group_message(-100, None, "/language zh-CN");
-        execute_command(&ctx, &bot, &anon_group, Command::Language("zh-CN".into()))
+        execute_command(&ctx, &anon_group, Command::Language("zh-CN".into()))
             .await
             .unwrap();
         assert_eq!(
@@ -924,5 +878,106 @@ mod tests {
             "Only group administrators can change chat settings."
         );
         assert_eq!(stores.chat_store().get(-100).await.language, None);
+    }
+
+    #[tokio::test]
+    async fn group_admin_check_uses_sender_lookup_and_handles_member_admin_and_error() {
+        let sender = MockSender::scripted(
+            vec![
+                Outcome::ChatAdmin(false),
+                Outcome::MessageOk,
+                Outcome::ChatAdminErr,
+                Outcome::MessageOk,
+                Outcome::ChatAdmin(true),
+                Outcome::MessageOk,
+            ],
+            || api_error("chat not found"),
+        );
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let member = group_message(-100, Some(99), "/set_format twitter {url}");
+
+        execute_command(&ctx, &member, Command::SetFormat("twitter {url}".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.messages()[0],
+            "Only group administrators can change chat settings."
+        );
+        assert!(
+            stores
+                .chat_store()
+                .get(-100)
+                .await
+                .format_for("twitter")
+                .is_empty()
+        );
+
+        execute_command(&ctx, &member, Command::SetFormat("twitter {url}".into()))
+            .await
+            .unwrap();
+        assert!(
+            sender.messages()[1].contains("Could not verify your group administrator status"),
+            "{:?}",
+            sender.messages()[1]
+        );
+        assert!(
+            stores
+                .chat_store()
+                .get(-100)
+                .await
+                .format_for("twitter")
+                .is_empty()
+        );
+
+        execute_command(&ctx, &member, Command::SetFormat("twitter {url}".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stores.chat_store().get(-100).await.format_for("twitter"),
+            "{url}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_forward_channel_handles_every_validation_outcome() {
+        let sender = MockSender::scripted(
+            vec![
+                Outcome::MessageOk,
+                Outcome::ChannelCheck(ChannelValidation::NotChannel),
+                Outcome::MessageOk,
+                Outcome::ChannelCheck(ChannelValidation::SenderNotAdmin),
+                Outcome::MessageOk,
+                Outcome::ChannelCheck(ChannelValidation::BotCannotPost),
+                Outcome::MessageOk,
+                Outcome::ChannelCheckErr,
+                Outcome::MessageOk,
+                Outcome::ChannelCheck(ChannelValidation::Valid {
+                    channel_id: -100777,
+                }),
+                Outcome::MessageOk,
+            ],
+            || api_error("chat not found"),
+        );
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let msg = message_from(5, "/set_forward_channel @chan");
+
+        for arg in ["", "@not_a_chan", "@not_admin", "@no_post", "@err", "@ok"] {
+            execute_command(&ctx, &msg, Command::SetForwardChannel(arg.into()))
+                .await
+                .unwrap();
+        }
+        let replies = sender.messages();
+        assert!(replies[0].contains("Usage:"), "{replies:?}");
+        assert!(replies[1].contains("channel"), "{replies:?}");
+        assert!(replies[2].contains("administrator"), "{replies:?}");
+        assert!(replies[3].contains("post"), "{replies:?}");
+        assert!(replies[4].contains("chat not found"), "{replies:?}");
+        assert_eq!(replies[5], "Forward channel set.");
+        assert_eq!(
+            stores.chat_store().get(1).await.forward_channel_id,
+            Some(-100777)
+        );
     }
 }

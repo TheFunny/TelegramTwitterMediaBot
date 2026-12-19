@@ -178,7 +178,6 @@ mod tests {
     use crate::ctx::test_support::{TestStores, api_error, cached_photo};
     use crate::media_sender::test_support::{MockSender, Outcome};
     use std::time::Duration;
-    use teloxide::Bot;
 
     #[tokio::test]
     async fn the_admin_only_commands_refuse_a_non_admin() {
@@ -187,7 +186,6 @@ mod tests {
         stores.config_mut().admin_ids = vec![5];
         stores.link_cache().put("twitter:1", &cached_photo()).await;
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let outsider = message_from(9, "/clear_cache");
 
         for command in [
@@ -195,9 +193,7 @@ mod tests {
             Command::ClearCache(String::new()),
             Command::ClearCache("https://x.com/u/status/1".into()),
         ] {
-            execute_command(&ctx, &bot, &outsider, command)
-                .await
-                .unwrap();
+            execute_command(&ctx, &outsider, command).await.unwrap();
         }
         assert_eq!(
             sender.messages(),
@@ -216,7 +212,6 @@ mod tests {
         let admin = message_from(5, "/clear_cache");
         execute_command(
             &ctx,
-            &bot,
             &admin,
             Command::ClearCache("https://x.com/u/status/1".into()),
         )
@@ -245,10 +240,9 @@ mod tests {
             .await
             .unwrap();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let admin = message_from(5, "/bot_dict");
 
-        execute_command(&ctx, &bot, &admin, Command::BotDict)
+        execute_command(&ctx, &admin, Command::BotDict)
             .await
             .unwrap();
 
@@ -264,15 +258,14 @@ mod tests {
     async fn status_and_recheck_pixiv_are_admin_only_and_report_state() {
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![42];
-        let bot = Bot::new("0:unused");
 
         let non_admin = message_from(1, "/status");
         let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
         let ctx = stores.ctx(&sender);
-        execute_command(&ctx, &bot, &non_admin, Command::Status)
+        execute_command(&ctx, &non_admin, Command::Status)
             .await
             .unwrap();
-        execute_command(&ctx, &bot, &non_admin, Command::RecheckPixiv)
+        execute_command(&ctx, &non_admin, Command::RecheckPixiv)
             .await
             .unwrap();
         assert_eq!(sender.messages(), vec!["Admin only.", "Admin only."]);
@@ -280,7 +273,7 @@ mod tests {
         let admin = message_from(42, "/status");
         let admin_sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
         let admin_ctx = stores.ctx(&admin_sender);
-        execute_command(&admin_ctx, &bot, &admin, Command::Status)
+        execute_command(&admin_ctx, &admin, Command::Status)
             .await
             .unwrap();
         let report = &admin_sender.messages()[0];

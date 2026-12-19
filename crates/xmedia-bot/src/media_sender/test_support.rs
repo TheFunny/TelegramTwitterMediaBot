@@ -26,6 +26,10 @@ pub(crate) enum Outcome {
     MessageOk,
     EditOk,
     EditErr,
+    ChatAdmin(bool),
+    ChatAdminErr,
+    ChannelCheck(ChannelValidation),
+    ChannelCheckErr,
 }
 
 /// A stand-in for `api.telegram.org` for the tests that must drive a real
@@ -605,6 +609,34 @@ impl MediaSender for MockSender {
         Box::pin(async move {
             self.calls.lock().push("send_chat_action");
             Ok(())
+        })
+    }
+
+    fn is_chat_admin(
+        &self,
+        _chat_id: ChatId,
+        _user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, RequestError>> {
+        Box::pin(async move {
+            match self.next("is_chat_admin") {
+                Outcome::ChatAdmin(is_admin) => Ok(is_admin),
+                Outcome::ChatAdminErr => Err(self.error()),
+                other => panic!("unexpected outcome {other:?} for is_chat_admin"),
+            }
+        })
+    }
+
+    fn validate_forward_channel(
+        &self,
+        _channel: Recipient,
+        _sender_id: UserId,
+    ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>> {
+        Box::pin(async move {
+            match self.next("validate_forward_channel") {
+                Outcome::ChannelCheck(result) => Ok(result),
+                Outcome::ChannelCheckErr => Err(self.error()),
+                other => panic!("unexpected outcome {other:?} for validate_forward_channel"),
+            }
         })
     }
 }

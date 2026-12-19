@@ -8,9 +8,28 @@ use teloxide::RequestError;
 use teloxide::prelude::Requester;
 use teloxide::prelude::*;
 use teloxide::types::{
-    CallbackQueryId, ChatAction, ChatId, InlineKeyboardMarkup, InlineQueryId, InlineQueryResult,
-    InputFile, InputMedia, Message, MessageId, ParseMode, ReplyParameters,
+    CallbackQueryId, ChatAction, ChatId, ChatMember, ChatMemberKind, InlineKeyboardMarkup,
+    InlineQueryId, InlineQueryResult, InputFile, InputMedia, Message, MessageId, ParseMode,
+    Recipient, ReplyParameters, UserId,
 };
+
+/// Result of verifying whether a Telegram target can be bound as a chat's
+/// forward channel for `sender_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelValidation {
+    Valid { channel_id: i64 },
+    NotChannel,
+    SenderNotAdmin,
+    BotCannotPost,
+}
+
+/// True when `member` holds group/supergroup owner or administrator status.
+pub(crate) fn is_chat_admin_member(member: &ChatMember) -> bool {
+    matches!(
+        member.kind,
+        ChatMemberKind::Owner(_) | ChatMemberKind::Administrator(_)
+    )
+}
 
 /// Boxed, `Send` future returned by a [`MediaSender`] method (`async fn` in
 /// traits is not dyn-compatible).
@@ -130,6 +149,21 @@ pub trait MediaSender: Send + Sync {
         chat_id: ChatId,
         action: ChatAction,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
+
+    /// Checks whether `user_id` is an owner or administrator of `chat_id`.
+    fn is_chat_admin(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, RequestError>>;
+
+    /// Verifies that `channel` is a Telegram channel where `sender_id` is an
+    /// administrator and this bot is an administrator with post permissions.
+    fn validate_forward_channel(
+        &self,
+        channel: Recipient,
+        sender_id: UserId,
+    ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>>;
 }
 
 impl MediaSender for Bot {
@@ -329,6 +363,64 @@ impl MediaSender for Bot {
             <Bot as Requester>::send_chat_action(self, chat_id, action)
                 .await
                 .map(|_| ())
+        })
+    }
+
+    fn is_chat_admin(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> BoxFuture<'_, Result<bool, RequestError>> {
+        Box::pin(async move {
+            let member = <Bot as Requester>::get_chat_member(self, chat_id, user_id).await?;
+            Ok(is_chat_admin_member(&member))
+        })
+    }
+
+    fn validate_forward_channel(
+        &self,
+        channel: Recipient,
+        sender_id: UserId,
+    ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>> {
+        Box::pin(async move {
+            let chat = match <Bot as Requester>::get_chat(self, channel.clone()).await {
+                Ok(chat) => chat,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to get channel {}: {}",
+                        crate::handlers::log_escape(&channel.to_string()),
+                        e
+                    );
+                    return Err(e);
+                }
+            };
+            if !chat.is_channel() {
+                return Ok(ChannelValidation::NotChannel);
+            }
+            let channel_id = chat.id.0;
+            let admins =
+                match <Bot as Requester>::get_chat_administrators(self, channel.clone()).await {
+                    Ok(admins) => admins,
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to get channel administrators {}: {}",
+                            crate::handlers::log_escape(&channel.to_string()),
+                            e
+                        );
+                        return Err(e);
+                    }
+                };
+            if !admins.iter().any(|admin| admin.user.id == sender_id) {
+                return Ok(ChannelValidation::SenderNotAdmin);
+            }
+            let me = <Bot as Requester>::get_me(self).await?;
+            let bot_ok = admins
+                .iter()
+                .any(|admin| admin.user.id == me.user.id && admin.can_post_messages());
+            if !bot_ok {
+                return Ok(ChannelValidation::BotCannotPost);
+            }
+            Ok(ChannelValidation::Valid { channel_id })
         })
     }
 }

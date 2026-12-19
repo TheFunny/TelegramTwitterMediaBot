@@ -283,19 +283,18 @@ fn message_text_preview(message: &Message) -> std::borrow::Cow<'_, str> {
         .unwrap_or_else(|| std::borrow::Cow::Borrowed("<no text>"))
 }
 
-/// The `dptree` entry point: the process-wide context, plus the bot the
-/// dispatcher handed us (used for the replies this module sends itself).
+/// The `dptree` entry point: builds the process-wide context around the bot
+/// the dispatcher handed us and delegates to [`handle_message`].
 pub async fn message_handler(bot: Bot, message: Message) -> Result<(), RequestError> {
-    handle_message(&AppContext::from_statics(&bot), &bot, message).await
+    handle_message(&AppContext::from_statics(&bot), message).await
 }
 
 /// Body of [`message_handler`], taking its context. Every branch here — the
 /// edit-reply interception, the command path, the private-chat link enqueue and
-/// the group hint — is otherwise reachable only through the process-wide
-/// statics, which is why none of them had a test.
+/// the group hint — is driven directly through [`AppContext`] without a
+/// concrete `Bot`.
 pub(crate) async fn handle_message(
     ctx: &AppContext<'_>,
-    bot: &Bot,
     message: Message,
 ) -> Result<(), RequestError> {
     let user_id = message.from.as_ref().map(|from| from.id.0 as i64);
@@ -351,7 +350,7 @@ pub(crate) async fn handle_message(
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("command text: {}", message_text_preview(&message));
         }
-        execute_command(ctx, bot, &message, command).await?;
+        execute_command(ctx, &message, command).await?;
         return respond(());
     }
     if is_private {
@@ -601,7 +600,7 @@ mod tests {
         }))
         .expect("a minimal message deserializes");
 
-        handle_message(&ctx, &bot, message).await.unwrap();
+        handle_message(&ctx, message).await.unwrap();
 
         assert_eq!(api.methods(), vec!["EditMessageCaption"]);
         let body = api.body("EditMessageCaption");
@@ -625,7 +624,7 @@ mod tests {
         }))
         .expect("a minimal group message deserializes");
 
-        handle_message(&ctx, &bot, group).await.unwrap();
+        handle_message(&ctx, group).await.unwrap();
 
         assert_eq!(api.methods(), vec!["EditMessageCaption", "SendMessage"]);
         assert_eq!(
@@ -644,7 +643,7 @@ mod tests {
         }))
         .expect("a minimal channel message deserializes");
 
-        handle_message(&ctx, &bot, channel).await.unwrap();
+        handle_message(&ctx, channel).await.unwrap();
 
         assert_eq!(
             api.methods(),
@@ -663,7 +662,7 @@ mod tests {
         }))
         .expect("a minimal group message deserializes");
 
-        handle_message(&ctx, &bot, unsupported).await.unwrap();
+        handle_message(&ctx, unsupported).await.unwrap();
 
         assert_eq!(
             api.methods(),
@@ -713,7 +712,6 @@ mod tests {
         let mut stores = TestStores::new();
         stores.config_mut().allowed_users = vec![500];
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
 
         let unauthorized: Message = serde_json::from_value(serde_json::json!({
             "message_id": 1,
@@ -723,7 +721,7 @@ mod tests {
             "text": "/help",
         }))
         .unwrap();
-        handle_message(&ctx, &bot, unauthorized).await.unwrap();
+        handle_message(&ctx, unauthorized).await.unwrap();
         assert!(
             sender.calls().is_empty(),
             "unauthorized user must be ignored"
@@ -743,10 +741,10 @@ mod tests {
             .unwrap()
         };
         for i in 1..=10 {
-            handle_message(&ctx, &bot, allowed_link(i)).await.unwrap();
+            handle_message(&ctx, allowed_link(i)).await.unwrap();
         }
         assert!(sender.messages().is_empty());
-        handle_message(&ctx, &bot, allowed_link(11)).await.unwrap();
+        handle_message(&ctx, allowed_link(11)).await.unwrap();
         assert_eq!(sender.messages().len(), 1);
         assert!(sender.messages()[0].contains("Too many requests"));
     }

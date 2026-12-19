@@ -256,7 +256,6 @@ mod tests {
     use crate::ctx::test_support::{TestStores, api_error};
     use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::send::render_caption_quoted as preview_caption;
-    use teloxide::Bot;
     use x_media::media::Media;
     use x_media::site::CaptionFields;
 
@@ -265,12 +264,10 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
         let message = message_from(5, "/debug https://example.com/x");
 
         execute_command(
             &ctx,
-            &bot,
             &message,
             Command::Debug("https://example.com/x".into()),
         )
@@ -542,12 +539,10 @@ mod tests {
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
         let ctx = stores.ctx(&sender);
-        let bot = Bot::new("42:TEST");
 
         let outsider = group_message(-100, Some(9), "/test https://x.com/u/status/1");
         execute_command(
             &ctx,
-            &bot,
             &outsider,
             Command::Test("https://x.com/u/status/1".into()),
         )
@@ -556,7 +551,7 @@ mod tests {
         assert_eq!(sender.messages(), vec!["Use /test in a private chat."]);
 
         let admin = group_message(-100, Some(5), "/test");
-        execute_command(&ctx, &bot, &admin, Command::Test(String::new()))
+        execute_command(&ctx, &admin, Command::Test(String::new()))
             .await
             .unwrap();
         assert_eq!(
