@@ -140,6 +140,7 @@ pub(crate) mod test_support {
         ctx.chat_store
             .update(1, |data| {
                 data.forward_channel_id = Some(2);
+                data.edit_before_forward = true;
                 data.template
                     .insert("tpl".to_string(), "<b>[]</b>".to_string());
                 data.edit_message.insert(

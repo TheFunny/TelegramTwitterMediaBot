@@ -304,18 +304,31 @@ async fn handle_forward(
             (answer, partial, false)
         }
     };
-    if settled {
+    let mut restored = false;
+    if !settled {
+        // Nothing was copied yet; restore the prompt so the user can retry,
+        // unless edit-before-forward or the forward channel was disabled while
+        // the copy was in flight (which cleared pending prompts).
+        if let Ok((did_restore, true)) = ctx
+            .chat_store
+            .update(chat_id, |data| {
+                if data.edit_before_forward && data.forward_channel_id.is_some() {
+                    data.edit_message.entry(prompt_message_id).or_insert(edit);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await
+        {
+            restored = did_restore;
+        }
+    }
+    let prompt_closed = settled || !restored;
+    if prompt_closed {
         let _ = ctx
             .sender
             .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-            .await;
-    } else {
-        // Nothing was copied yet; restore the prompt so the user can retry.
-        let _ = ctx
-            .chat_store
-            .update(chat_id, |data| {
-                data.edit_message.entry(prompt_message_id).or_insert(edit);
-            })
             .await;
     }
     if !acked_early {
@@ -327,7 +340,7 @@ async fn handle_forward(
         send::notify_failure(
             ctx.sender,
             Some(chat_id),
-            (!settled).then_some(prompt_message_id),
+            (!prompt_closed).then_some(prompt_message_id),
             &answer,
         )
         .await;
@@ -834,6 +847,39 @@ mod tests {
                 .edit_message
                 .contains_key(&PROMPT_ID),
             "a permanent failure that copied nothing restores the prompt for retry"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_forward_failure_does_not_resurrect_prompt_when_edit_mode_disabled() {
+        let copy_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sender = MockSender::scripted(vec![Outcome::CopyErr], permanent_error)
+            .with_copy_delay(std::time::Duration::from_secs(1))
+            .with_copy_started_notify(std::sync::Arc::clone(&copy_started));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        let forward = handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None);
+        let disable_mid_flight = async {
+            copy_started.notified().await;
+            ctx.chat_store
+                .update(1, |data| {
+                    data.edit_before_forward = false;
+                    data.edit_message.clear();
+                })
+                .await
+                .unwrap();
+        };
+        tokio::join!(forward, disable_mid_flight);
+
+        assert!(
+            ctx.chat_store.get(1).await.edit_message.is_empty(),
+            "disabling edit-before-forward mid-flight must prevent rollback from resurrecting the prompt"
+        );
+        assert_eq!(
+            sender.calls(),
+            vec!["copy_messages", "delete_message", "answer_callback_query"]
         );
     }
 }
