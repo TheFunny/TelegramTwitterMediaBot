@@ -405,9 +405,24 @@ fn encode_png(out: &mut Vec<u8>, pix: &PixBuf, w: u32, h: u32) -> Result<(), png
     let mut encoder = png::Encoder::new(out, w, h);
     encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
+    // Fast zlib compression is 3–5x faster on multi-megapixel PNGs with only a
+    // small size increase (and anything over Telegram's 10 MiB cap falls over
+    // to JPEG anyway).
+    encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(buf)?;
     Ok(())
+}
+
+fn flatten_gray_alpha_to_gray(ga: &[u8]) -> Vec<u8> {
+    ga.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|px| {
+            let (g, a) = (px[0] as u32, px[1] as u32);
+            ((g * a + 255 * (255 - a)) / 255).min(255) as u8
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -425,15 +440,7 @@ fn encode_jpeg_with_quality(pix: &PixBuf, w: u32, h: u32, quality: u8) -> Result
             .map_err(|e| format!("jpeg encode: {e}"))?,
         PixBuf::GrayAlpha(v) => {
             // JPEG has no alpha: composite onto white, output as gray.
-            let gray: Vec<u8> = v
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|px| {
-                    let (g, a) = (px[0] as u32, px[1] as u32);
-                    ((g * a + 255 * (255 - a)) / 255).min(255) as u8
-                })
-                .collect();
+            let gray = flatten_gray_alpha_to_gray(v);
             encoder
                 .encode(&gray, w as u16, h as u16, ColorType::Luma)
                 .map_err(|e| format!("jpeg encode: {e}"))?;
@@ -448,11 +455,17 @@ fn encode_jpeg_with_quality(pix: &PixBuf, w: u32, h: u32, quality: u8) -> Result
 /// Encodes `pix` as JPEG under `max_bytes`, stepping quality down (`90 -> 80
 /// -> 70`) and then downscaling iteratively if the byte cap is still exceeded.
 fn encode_jpeg_under_cap(
-    mut pix: PixBuf,
+    pix: PixBuf,
     mut w: u32,
     mut h: u32,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, String> {
+    // Flatten GrayAlpha once up front instead of re-flattening on every
+    // quality step and downscaling a 2-channel buffer unnecessarily.
+    let mut pix = match pix {
+        PixBuf::GrayAlpha(v) => PixBuf::Gray(flatten_gray_alpha_to_gray(&v)),
+        other => other,
+    };
     let mut last_len = 0u64;
     for quality in JPEG_QUALITY_STEPS {
         let out = encode_jpeg_with_quality(&pix, w, h, quality)?;

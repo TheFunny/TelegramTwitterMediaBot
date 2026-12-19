@@ -93,6 +93,10 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
+/// Tile edge length for cache-friendly transposed EXIF rotations (5..=8):
+/// a 32×32 RGB tile (~3 KiB) fits comfortably inside L1 data cache.
+const TRANSPOSE_TILE: usize = 32;
+
 /// Applies the EXIF orientation (`2..=8`) to a tightly packed 3-byte RGB buffer
 /// and returns the reoriented `(pixels, width, height)`.
 pub(super) fn apply_exif_orientation_rgb(
@@ -105,28 +109,169 @@ pub(super) fn apply_exif_orientation_rgb(
         return (pixels, w, h);
     }
     let (uw, uh) = (w as usize, h as usize);
-    if pixels.len() != uw.saturating_mul(uh).saturating_mul(3) {
+    let row_bytes = uw.saturating_mul(3);
+    if pixels.len() != row_bytes.saturating_mul(uh) {
         return (pixels, w, h);
     }
     let (nw, nh) = if orientation >= 5 { (h, w) } else { (w, h) };
-    let unw = nw as usize;
     let mut out = vec![0u8; pixels.len()];
-    for y in 0..uh {
-        for x in 0..uw {
-            let (dx, dy) = match orientation {
-                2 => (uw - 1 - x, y),
-                3 => (uw - 1 - x, uh - 1 - y),
-                4 => (x, uh - 1 - y),
-                5 => (y, x),
-                6 => (uh - 1 - y, x),
-                7 => (uh - 1 - y, uw - 1 - x),
-                8 => (y, uw - 1 - x),
-                _ => (x, y),
-            };
-            let src = (y * uw + x) * 3;
-            let dst = (dy * unw + dx) * 3;
-            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+    match orientation {
+        // Horizontal flip: reverse pixels within each row.
+        2 => {
+            for (src_row, dst_row) in pixels
+                .chunks_exact(row_bytes)
+                .zip(out.chunks_exact_mut(row_bytes))
+            {
+                let src_px = src_row.as_chunks::<3>().0;
+                let dst_px = dst_row.as_chunks_mut::<3>().0;
+                for (dst, src) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+                    *dst = *src;
+                }
+            }
         }
+        // 180° rotation: reverse both row order and pixel order within each row.
+        3 => {
+            for (src_row, dst_row) in pixels
+                .chunks_exact(row_bytes)
+                .zip(out.chunks_exact_mut(row_bytes).rev())
+            {
+                let src_px = src_row.as_chunks::<3>().0;
+                let dst_px = dst_row.as_chunks_mut::<3>().0;
+                for (dst, src) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+                    *dst = *src;
+                }
+            }
+        }
+        // Vertical flip: copy whole rows in reverse order.
+        4 => {
+            for (src_row, dst_row) in pixels
+                .chunks_exact(row_bytes)
+                .zip(out.chunks_exact_mut(row_bytes).rev())
+            {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        // Transpose: (x, y) -> (y, x).
+        5 => {
+            for by in (0..uh).step_by(TRANSPOSE_TILE) {
+                let y_end = (by + TRANSPOSE_TILE).min(uh);
+                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
+                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
+                    for y in by..y_end {
+                        let src_row = y * uw;
+                        for x in bx..x_end {
+                            let src = (src_row + x) * 3;
+                            let dst = (x * uh + y) * 3;
+                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                        }
+                    }
+                }
+            }
+        }
+        // Rotate 90° CW: (x, y) -> (uh - 1 - y, x).
+        6 => {
+            for by in (0..uh).step_by(TRANSPOSE_TILE) {
+                let y_end = (by + TRANSPOSE_TILE).min(uh);
+                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
+                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
+                    for y in by..y_end {
+                        let src_row = y * uw;
+                        let dx = uh - 1 - y;
+                        for x in bx..x_end {
+                            let src = (src_row + x) * 3;
+                            let dst = (x * uh + dx) * 3;
+                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                        }
+                    }
+                }
+            }
+        }
+        // Transverse: (x, y) -> (uh - 1 - y, uw - 1 - x).
+        7 => {
+            for by in (0..uh).step_by(TRANSPOSE_TILE) {
+                let y_end = (by + TRANSPOSE_TILE).min(uh);
+                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
+                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
+                    for y in by..y_end {
+                        let src_row = y * uw;
+                        let dx = uh - 1 - y;
+                        for x in bx..x_end {
+                            let src = (src_row + x) * 3;
+                            let dst = ((uw - 1 - x) * uh + dx) * 3;
+                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                        }
+                    }
+                }
+            }
+        }
+        // Rotate 270° CW: (x, y) -> (y, uw - 1 - x).
+        8 => {
+            for by in (0..uh).step_by(TRANSPOSE_TILE) {
+                let y_end = (by + TRANSPOSE_TILE).min(uh);
+                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
+                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
+                    for y in by..y_end {
+                        let src_row = y * uw;
+                        for x in bx..x_end {
+                            let src = (src_row + x) * 3;
+                            let dst = ((uw - 1 - x) * uh + y) * 3;
+                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                        }
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
     }
     (out, nw, nh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_orient(pixels: &[u8], w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+        if !(2..=8).contains(&orientation) {
+            return (pixels.to_vec(), w, h);
+        }
+        let (uw, uh) = (w as usize, h as usize);
+        let (nw, nh) = if orientation >= 5 { (h, w) } else { (w, h) };
+        let unw = nw as usize;
+        let mut out = vec![0u8; pixels.len()];
+        for y in 0..uh {
+            for x in 0..uw {
+                let (dx, dy) = match orientation {
+                    2 => (uw - 1 - x, y),
+                    3 => (uw - 1 - x, uh - 1 - y),
+                    4 => (x, uh - 1 - y),
+                    5 => (y, x),
+                    6 => (uh - 1 - y, x),
+                    7 => (uh - 1 - y, uw - 1 - x),
+                    8 => (y, uw - 1 - x),
+                    _ => (x, y),
+                };
+                let src = (y * uw + x) * 3;
+                let dst = (dy * unw + dx) * 3;
+                out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+            }
+        }
+        (out, nw, nh)
+    }
+
+    #[test]
+    fn optimized_exif_orientations_match_reference_across_tile_boundaries() {
+        // Non-square dimensions crossing multiple 32x32 tile edges + remainders.
+        let (w, h) = (70u32, 45u32);
+        let mut src = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                src.extend_from_slice(&[x as u8, y as u8, ((x + y) % 251) as u8]);
+            }
+        }
+        for orientation in 1..=8 {
+            let expected = reference_orient(&src, w, h, orientation);
+            let actual = apply_exif_orientation_rgb(src.clone(), w, h, orientation);
+            assert_eq!(actual, expected, "mismatch for orientation {orientation}");
+        }
+    }
 }
