@@ -28,9 +28,9 @@ pub use singleflight::SingleFlight;
 pub(crate) use statics::db_path;
 pub use statics::{
     CHAT_STORE, CONFIG, DB, INLINE_DEBOUNCE, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS, SINGLEFLIGHT,
-    TASK_QUEUE, TELEMETRY,
+    TASK_QUEUE, TELEMETRY, URL_WORKERS,
 };
-pub use url_workers::{start_url_workers, status as url_worker_status, stop_url_workers};
+pub use url_workers::UrlWorkerPool;
 
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
@@ -41,7 +41,7 @@ use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, Message, MessageId};
 use teloxide::utils::command::BotCommands;
-use url_workers::{URL_JOBS, UrlJob};
+use url_workers::{EnqueueError, UrlJob};
 
 static BOT_USERNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -386,12 +386,6 @@ pub(crate) async fn handle_message(
                     break;
                 }
             }
-            // Clone out of the lock: the parking_lot guard is !Send and must
-            // not be held across the await below.
-            let Some(tx) = URL_JOBS.lock().clone() else {
-                log::warn!("url workers not started; dropping link");
-                break;
-            };
             let job = UrlJob {
                 chat_id,
                 reply_to_message_id,
@@ -400,11 +394,16 @@ pub(crate) async fn handle_message(
                 cached,
                 user_lang: user_lang.map(str::to_string),
             };
-            // A closed channel means the workers are stopping (shutdown):
-            // report the dropped link instead of losing it silently.
-            if tx.send(job).await.is_err() {
-                log::warn!("url workers stopped; dropping link");
-                break;
+            match ctx.url_workers.enqueue(job).await {
+                Ok(()) => {}
+                Err(EnqueueError::NotStarted) => {
+                    log::warn!("url workers not started; dropping link");
+                    break;
+                }
+                Err(EnqueueError::Stopped) => {
+                    log::warn!("url workers stopped; dropping link");
+                    break;
+                }
             }
         }
     } else if (message.chat.is_group() || message.chat.is_supergroup())

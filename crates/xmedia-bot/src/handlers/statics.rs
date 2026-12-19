@@ -4,6 +4,7 @@
 
 use super::inline_debounce::InlineDebounce;
 use super::singleflight::SingleFlight;
+use super::url_workers::UrlWorkerPool;
 use crate::config::Config;
 use crate::db::{self};
 use crate::link_cache::LinkCache;
@@ -45,3 +46,4 @@ pub static RATE_LIMITERS: LazyLock<RateLimiters> = LazyLock::new(RateLimiters::n
 pub static INLINE_DEBOUNCE: LazyLock<InlineDebounce> = LazyLock::new(InlineDebounce::new);
 pub static SINGLEFLIGHT: LazyLock<SingleFlight> = LazyLock::new(SingleFlight::new);
 pub static KEEP_ALIVE: LazyLock<KeepAliveRegistry> = LazyLock::new(KeepAliveRegistry::new);
+pub static URL_WORKERS: LazyLock<UrlWorkerPool> = LazyLock::new(UrlWorkerPool::new);

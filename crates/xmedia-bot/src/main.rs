@@ -336,7 +336,7 @@ async fn graceful_shutdown(
         let _ = stop_tx.send(true);
         let _ = queue_bootstrap.await;
         TASK_QUEUE.stop().await;
-        handlers::stop_url_workers().await;
+        ctx.url_workers.stop().await;
         ctx.notify_admins("Shutting down...").await;
     };
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown)
@@ -391,7 +391,7 @@ async fn main() {
         Err(e) => log::warn!("failed to fetch bot username: {e}"),
     }
 
-    handlers::start_url_workers().await;
+    ctx.url_workers.start().await;
     log::info!("url workers started");
 
     log::info!(
@@ -559,7 +559,7 @@ async fn health_handler() -> (
     String,
 ) {
     let db_ok = handlers::DB.health_check().await;
-    let (workers_running, _) = handlers::url_worker_status();
+    let (workers_running, _) = handlers::URL_WORKERS.status();
     let (status, body) = build_health_response(db_ok, workers_running, queue_state_label());
     (
         status,

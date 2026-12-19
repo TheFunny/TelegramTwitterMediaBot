@@ -121,7 +121,7 @@ async fn build_status_report(ctx: &AppContext<'_>) -> String {
     let db_ok = snap.ok;
     let queue_state = crate::queue_state_label();
     let (pending, in_progress, done) = (snap.pending, snap.in_progress, snap.done);
-    let (workers_running, workers_queued) = crate::handlers::url_worker_status();
+    let (workers_running, workers_queued) = ctx.url_workers.status();
     let cache_entries = snap.cache_entries;
     let (chat_cache, chat_locks) = ctx.chat_store.cache_stats();
     let live_edits = snap.live_edits;
