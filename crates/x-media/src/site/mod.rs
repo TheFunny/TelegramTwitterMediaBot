@@ -19,6 +19,7 @@ mod error;
 mod ffmpeg;
 pub mod misskey;
 pub mod pixiv;
+mod token_cache;
 pub mod twitter;
 
 pub use caption::{
@@ -36,6 +37,7 @@ pub(crate) use ffmpeg::{
     EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, escape_concat_path, ffmpeg_missing,
     ffmpeg_threads_arg, probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
 };
+pub(crate) use token_cache::ExpiringToken;
 
 /// Owned raw (unescaped) metadata for a fetched post. Passed into
 /// [`Fetched::from_meta`] by site adapters so every adapter shares one

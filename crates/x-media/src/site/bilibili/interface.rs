@@ -35,8 +35,9 @@ use super::{model, ticket};
 use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, PostMeta, Site, SiteFuture, compose_text};
 use regex::Regex;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use tokio::sync::OnceCell;
 
 const API_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail";
 
@@ -87,10 +88,10 @@ pub(crate) fn cookie_configured() -> bool {
 }
 
 /// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Populated once on
-/// the first successful fetch (lock-free atomic load thereafter) so a transient
-/// startup/network hiccup can recover on a later request while avoiding extra
-/// round trips and per-request clones once cookies are obtained.
-static BUVID: OnceLock<String> = OnceLock::new();
+/// the first successful fetch under single-flight initialization (lock-free
+/// atomic load thereafter) so a transient startup/network hiccup can recover on
+/// a later request while avoiding duplicate cold-start fingerprint calls.
+static BUVID: OnceCell<String> = OnceCell::const_new();
 
 /// Registry entry for the bilibili adapter (see [`crate::site::Site`]).
 pub struct BilibiliSite;
@@ -177,20 +178,20 @@ async fn cookie() -> Option<String> {
 }
 
 async fn cached_buvid() -> Option<&'static str> {
-    if let Some(cookie) = BUVID.get() {
-        return Some(cookie.as_str());
-    }
-    let fetched = match fetch_buvid().await {
-        Ok(Some(cookie)) => cookie,
-        Ok(None) => return None,
-        Err(e) => {
-            log::debug!("bilibili fingerprint unavailable: {e}");
-            return None;
-        }
-    };
-    // A caller that got there first wins (`get_or_init`): two requests racing
-    // the first time cost a duplicate fingerprint call, never a wrong cookie.
-    Some(BUVID.get_or_init(|| fetched).as_str())
+    BUVID
+        .get_or_try_init(|| async {
+            match fetch_buvid().await {
+                Ok(Some(cookie)) => Ok(cookie),
+                Ok(None) => Err(()),
+                Err(e) => {
+                    log::debug!("bilibili fingerprint unavailable: {e}");
+                    Err(())
+                }
+            }
+        })
+        .await
+        .ok()
+        .map(String::as_str)
 }
 
 fn assemble_cookie(buvid: Option<&str>, web_ticket: Option<&str>) -> Option<String> {

@@ -8,10 +8,10 @@
 //! ticket endpoint never breaks fetches.
 
 use super::model;
-use crate::site::FetchError;
+use crate::site::{ExpiringToken, FetchError};
 use std::fmt::Write;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TICKET_URL: &str =
     "https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket";
@@ -21,12 +21,7 @@ const DEFAULT_TTL_SECS: u64 = 259_200; // 3 days
 const REFRESH_MARGIN_SECS: u64 = 3_600; // renew 1 hour before expiry
 const MIN_VALID_SECS: u64 = 60;
 
-struct CachedTicket {
-    token: Arc<str>,
-    refresh_at: Instant,
-}
-
-static TICKET: RwLock<Option<CachedTicket>> = RwLock::new(None);
+static TICKET: ExpiringToken<Arc<str>> = ExpiringToken::new();
 
 /// Pure-Rust SHA-256 (FIPS 180-4 / RFC 6234).
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -214,54 +209,26 @@ pub(super) async fn fetch_web_ticket(
     Ok(parse_web_ticket(&ticket, now_unix))
 }
 
-fn read_cached_ticket(cache: &RwLock<Option<CachedTicket>>, now: Instant) -> Option<Arc<str>> {
-    let guard = cache.read().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .filter(|ticket| now < ticket.refresh_at)
-        .map(|ticket| Arc::clone(&ticket.token))
-}
-
-fn store_cached_ticket(
-    cache: &RwLock<Option<CachedTicket>>,
-    token: String,
-    refresh_at: Instant,
-) -> Option<Arc<str>> {
-    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-    let replace = match guard.as_ref() {
-        None => true,
-        Some(existing) => existing.refresh_at < refresh_at,
-    };
-    if replace {
-        *guard = Some(CachedTicket {
-            token: Arc::from(token),
-            refresh_at,
-        });
-    }
-    guard.as_ref().map(|t| Arc::clone(&t.token))
-}
-
-/// Returns a cached `bili_ticket` token, refreshing it automatically before
-/// expiry. Never holds the lock across the network call; the read fast path
-/// shares a lightweight `RwLock` read guard and clones an `Arc<str>`.
+/// Returns a cached `bili_ticket` token, refreshing it automatically under a
+/// single-flight lock before expiry. The read fast path shares a short-lived
+/// `RwLock` read guard and clones an `Arc<str>`.
 pub(super) async fn cached_web_ticket(
     user_agent: &str,
     referer: &str,
     origin: &str,
 ) -> Option<Arc<str>> {
-    if let Some(token) = read_cached_ticket(&TICKET, Instant::now()) {
-        return Some(token);
-    }
-    let (token, valid_for) = match fetch_web_ticket(user_agent, referer, origin).await {
-        Ok(Some(res)) => res,
-        Ok(None) => return None,
-        Err(e) => {
-            log::debug!("bilibili web ticket unavailable: {e}");
-            return None;
-        }
-    };
-    let refresh_at = Instant::now() + valid_for;
-    store_cached_ticket(&TICKET, token, refresh_at)
+    TICKET
+        .get_or_refresh_opt(|| async {
+            match fetch_web_ticket(user_agent, referer, origin).await {
+                Ok(Some((token, valid_for))) => Some((Arc::from(token), valid_for)),
+                Ok(None) => None,
+                Err(e) => {
+                    log::debug!("bilibili web ticket unavailable: {e}");
+                    None
+                }
+            }
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -360,34 +327,6 @@ mod tests {
             let parsed: model::WebTicket = serde_json::from_value(bad).unwrap();
             assert_eq!(parse_web_ticket(&parsed, 1), None);
         }
-    }
-
-    #[test]
-    fn ticket_cache_hits_before_refresh_and_keeps_fresher_entry() {
-        let cache = RwLock::new(None);
-        let now = Instant::now();
-        assert!(read_cached_ticket(&cache, now).is_none());
-
-        let first = store_cached_ticket(&cache, "tok-1".into(), now + Duration::from_secs(60))
-            .expect("first token stored");
-        assert_eq!(first.as_ref(), "tok-1");
-
-        // Live hit shares the same Arc<str> allocation.
-        let hit = read_cached_ticket(&cache, now + Duration::from_secs(59)).expect("cache hit");
-        assert!(Arc::ptr_eq(&first, &hit));
-
-        // At/past refresh_at is treated as expired.
-        assert!(read_cached_ticket(&cache, now + Duration::from_secs(60)).is_none());
-
-        // An older expiry must not overwrite a fresher cached ticket.
-        let kept = store_cached_ticket(&cache, "tok-old".into(), now + Duration::from_secs(30))
-            .expect("keeps fresher token");
-        assert_eq!(kept.as_ref(), "tok-1");
-
-        // A strictly fresher expiry replaces the old ticket.
-        let newer = store_cached_ticket(&cache, "tok-2".into(), now + Duration::from_secs(120))
-            .expect("replaces with fresher token");
-        assert_eq!(newer.as_ref(), "tok-2");
     }
 
     #[tokio::test]

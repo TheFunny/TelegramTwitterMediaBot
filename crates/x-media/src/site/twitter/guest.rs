@@ -23,11 +23,11 @@
 //!   update [`TWEET_RESULT_BY_REST_ID_QUERY_ID`] (see FxEmbed/FxEmbed).
 
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::site::FetchError;
+use crate::site::{ExpiringToken, FetchError};
 
 use super::auth::{PUBLIC_BEARER, classify_graphql_errors, to_syndication_shape};
 use super::interface::Tweet;
@@ -40,13 +40,7 @@ const TWEET_RESULT_BY_REST_ID_QUERY_ID: &str = "f2sagi1jweVHFkTUIHzmMQ";
 /// Proactively refresh guest tokens before X's ~3h server-side expiry.
 const GUEST_TOKEN_TTL: Duration = Duration::from_secs(2 * 3600);
 
-struct CachedGuestToken {
-    token: String,
-    expires_at: Instant,
-}
-
-static GUEST_TOKEN: LazyLock<tokio::sync::Mutex<Option<CachedGuestToken>>> =
-    LazyLock::new(Default::default);
+static GUEST_TOKEN: ExpiringToken<String> = ExpiringToken::new();
 
 fn variables(id: &str) -> Value {
     json!({
@@ -125,26 +119,16 @@ async fn activate_guest_token() -> Result<String, FetchError> {
 }
 
 async fn get_guest_token() -> Result<String, FetchError> {
-    let mut guard = GUEST_TOKEN.lock().await;
-    let now = Instant::now();
-    if let Some(cached) = guard.as_ref()
-        && now < cached.expires_at
-    {
-        return Ok(cached.token.clone());
-    }
-    let token = activate_guest_token().await?;
-    *guard = Some(CachedGuestToken {
-        token: token.clone(),
-        expires_at: Instant::now() + GUEST_TOKEN_TTL,
-    });
-    Ok(token)
+    GUEST_TOKEN
+        .get_or_refresh(|| async {
+            let token = activate_guest_token().await?;
+            Ok((token, GUEST_TOKEN_TTL))
+        })
+        .await
 }
 
-async fn invalidate_guest_token(stale: &str) {
-    let mut guard = GUEST_TOKEN.lock().await;
-    if guard.as_ref().is_some_and(|cached| cached.token == stale) {
-        *guard = None;
-    }
+fn invalidate_guest_token(stale: &str) {
+    GUEST_TOKEN.invalidate_if_eq(stale);
 }
 
 enum GuestAttempt {
@@ -245,7 +229,7 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     match fetch_once_with_token(id, &token).await {
         GuestAttempt::Done(result) => result,
         GuestAttempt::RefreshToken(_first_err) => {
-            invalidate_guest_token(&token).await;
+            invalidate_guest_token(&token);
             let fresh_token = get_guest_token().await?;
             match fetch_once_with_token(id, &fresh_token).await {
                 GuestAttempt::Done(result) => result,

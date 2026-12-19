@@ -6,14 +6,14 @@
 use super::interface::Illustration;
 use super::model::{IllustrationModel, UgoiraFrameModel, UgoiraMetadataModel};
 use crate::media::{Media, MediaSource};
-use crate::site::FetchError;
+use crate::site::{ExpiringToken, FetchError};
 use std::collections::HashMap;
 use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const AUTH_TOKEN_URL: &str = "https://oauth.secure.pixiv.net/auth/token";
 const APP_API_URL: &str = "https://app-api.pixiv.net";
@@ -163,66 +163,58 @@ fn build_ugoira_concat_list(
 /// Native pixiv app-API client.
 pub struct PixivAPI {
     refresh_token: String,
-    access_token: tokio::sync::Mutex<Option<(String, SystemTime)>>,
+    access_token: ExpiringToken<String>,
 }
 
 impl PixivAPI {
     pub fn new(refresh_token: String) -> Self {
         Self {
             refresh_token,
-            access_token: tokio::sync::Mutex::new(None),
+            access_token: ExpiringToken::new(),
         }
     }
 
-    async fn invalidate_access_token(&self, failed_token: &str) {
-        let mut guard = self.access_token.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|(cached, _)| cached == failed_token)
-        {
-            *guard = None;
-        }
+    fn invalidate_access_token(&self, failed_token: &str) {
+        self.access_token.invalidate_if_eq(failed_token);
     }
 
     /// Returns a valid access token, exchanging the refresh token when none
     /// is cached or it has expired.
     pub async fn get_access_token(&self) -> Result<String, FetchError> {
-        let mut guard = self.access_token.lock().await;
-        if let Some((token, expires_at)) = guard.as_ref()
-            && *expires_at > SystemTime::now()
-        {
-            return Ok(token.clone());
-        }
-        let response = crate::site::CLIENT
-            .post(AUTH_TOKEN_URL)
-            .form(&[
-                ("client_id", CLIENT_ID),
-                ("client_secret", CLIENT_SECRET),
-                ("grant_type", "refresh_token"),
-                ("include_policy", "true"),
-                ("refresh_token", &self.refresh_token),
-            ])
-            .header("User-Agent", AUTH_USER_AGENT)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(crate::site::status_error("pixiv", &response));
-        }
-        let json: serde_json::Value = crate::site::response_json(response, "pixiv").await?;
-        let access_token = json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| pixiv_api_error(extract_api_error(&json, "invalid token response")))?
-            .to_string();
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .filter(|&sec| sec > 0)
-            .unwrap_or(3600);
-        let expires_at = SystemTime::now()
-            + Duration::from_secs(expires_in.saturating_sub(TOKEN_REFRESH_SAFE_MARGIN));
-        *guard = Some((access_token.clone(), expires_at));
-        Ok(access_token)
+        self.access_token
+            .get_or_refresh(|| async {
+                let response = crate::site::CLIENT
+                    .post(AUTH_TOKEN_URL)
+                    .form(&[
+                        ("client_id", CLIENT_ID),
+                        ("client_secret", CLIENT_SECRET),
+                        ("grant_type", "refresh_token"),
+                        ("include_policy", "true"),
+                        ("refresh_token", &self.refresh_token),
+                    ])
+                    .header("User-Agent", AUTH_USER_AGENT)
+                    .send()
+                    .await?;
+                if !response.status().is_success() {
+                    return Err(crate::site::status_error("pixiv", &response));
+                }
+                let json: serde_json::Value = crate::site::response_json(response, "pixiv").await?;
+                let access_token = json
+                    .get("access_token")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        pixiv_api_error(extract_api_error(&json, "invalid token response"))
+                    })?
+                    .to_string();
+                let expires_in = json
+                    .get("expires_in")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&sec| sec > 0)
+                    .unwrap_or(3600);
+                let ttl = Duration::from_secs(expires_in.saturating_sub(TOKEN_REFRESH_SAFE_MARGIN));
+                Ok((access_token, ttl))
+            })
+            .await
     }
 
     async fn authed_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
@@ -238,7 +230,7 @@ impl PixivAPI {
         let token = self.get_access_token().await?;
         let response = send_once(&token).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_access_token(&token).await;
+            self.invalidate_access_token(&token);
             let refreshed = self.get_access_token().await?;
             return Ok(send_once(&refreshed).await?);
         }
@@ -575,7 +567,7 @@ pub async fn recheck() -> Result<(), FetchError> {
     let Some(client) = PIXIV_CLIENT.as_ref() else {
         return Err(FetchError::Disabled { site: "pixiv" });
     };
-    *client.access_token.lock().await = None;
+    client.access_token.clear();
     client.get_access_token().await?;
     DISABLED.store(false, Ordering::Relaxed);
     Ok(())
