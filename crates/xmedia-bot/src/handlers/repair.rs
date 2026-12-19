@@ -5,7 +5,8 @@
 //! from their post instead of dead-lettering the user's link.
 
 use super::log_key;
-use super::urls::{cached_snapshot, fetch_shared, media_to_payload_with_key};
+use super::singleflight::fetch_shared;
+use super::urls::{cached_snapshot, media_to_payload_with_key};
 use crate::ctx::AppContext;
 use crate::link_cache::CachedPost;
 use crate::send::{self, MediaItemPayload, Task};

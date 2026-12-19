@@ -7,9 +7,12 @@
 //! holds the message entry point and the helpers the others share.
 
 mod callback;
+mod chat_action;
 mod commands;
+mod extract;
 mod inline;
 mod repair;
+mod singleflight;
 mod statics;
 mod url_workers;
 mod urls;
@@ -28,12 +31,12 @@ use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
 use crate::media_sender::MediaSender;
 use commands::{Command, execute_command};
+use extract::{extract_supported_urls, has_supported_url};
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, Message, MessageId};
 use teloxide::utils::command::BotCommands;
 use url_workers::{URL_JOBS, UrlJob};
-use urls::{extract_supported_urls, has_supported_url};
 
 static BOT_USERNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
