@@ -369,10 +369,48 @@ const MAX_FETCH_ATTEMPTS: u32 = 3;
 /// the fetch: a ugoira encode is a 512 MiB download plus ffmpeg, a bsky video
 /// an HLS remux, so N users meant N encodes. Every entry waits on this one
 /// gate instead; the count matches `URL_WORKERS` so the bot's own pipeline
-/// keeps its full width. A retry's backoff (1s, then 2s) holds its permit —
-/// deliberately simple: the wait is bounded by the same retries.
+/// keeps its full width. Each attempt acquires a permit and drops it before
+/// any retry backoff sleep (which can be up to [`MAX_RETRY_AFTER_SECS`] on a
+/// 429), so a rate-limited site cannot starve other sites while sleeping.
 static FETCH_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
+/// Executes `attempt_fn` up to `attempts` times under `gate`, releasing the
+/// semaphore permit before sleeping on retry backoff so a rate-limited or
+/// retrying site cannot hold a slot idle and starve unrelated sites.
+async fn run_with_retry_gate<T, F, Fut>(
+    gate: &tokio::sync::Semaphore,
+    attempts: u32,
+    is_retryable: impl Fn(&FetchError) -> bool,
+    wait_for: impl Fn(u32, &FetchError) -> Duration,
+    on_retry: impl Fn(u32, Duration, &FetchError),
+    mut attempt_fn: F,
+) -> Result<T, FetchError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, FetchError>>,
+{
+    let total_attempts = attempts.max(1);
+    for attempt in 0..total_attempts {
+        let result = {
+            let _permit = gate.acquire().await.expect("fetch gate closed");
+            attempt_fn(attempt).await
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if is_retryable(&err) && attempt + 1 < total_attempts {
+                    let wait = wait_for(attempt, &err);
+                    on_retry(attempt, wait, &err);
+                    tokio::time::sleep(wait).await;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    unreachable!("retry loop always returns")
+}
 
 async fn fetch_with_attempts(
     url: &str,
@@ -396,51 +434,46 @@ async fn fetch_with_attempts(
     if !site.enabled() {
         return Err(FetchError::Disabled { site: site.id() });
     }
-    // Gate every network attempt process-wide (see FETCH_SLOTS).
-    let _permit = FETCH_SLOTS.acquire().await.expect("fetch gate closed");
+    let total_attempts = attempts.max(1);
     let fetch = async {
-        // One hard ceiling for the whole fetch, backoff naps included (the
-        // timeout below): the idle timeouts restart on every chunk, so a
-        // drip-feeding URL could otherwise pin one fetch slot effectively
-        // forever. Generous for a genuinely large ugoira zip on a slow link
-        // — minutes, not hours — and the deadline the audit's low finding
-        // asked for.
-        for attempt in 0..attempts.max(1) {
-            let result = if inline {
-                site.fetch_inline_from_url(url).await
-            } else {
-                site.fetch_from_url(url).await
-            };
-            match result {
-                Ok(fetched) => {
-                    // Per-request detail: debug only, keyed by the post id.
-                    log::debug!(
-                        "fetched [key={}]: site {} returned {} media in {}ms",
-                        cache_key(url).unwrap_or_else(|| "?".into()),
-                        fetched.site_id,
-                        fetched.media.len(),
-                        started.elapsed().as_millis()
-                    );
-                    return Ok(Some(fetched));
+        // One hard ceiling for the whole fetch, permit waits and backoff naps
+        // included (the timeout below): the idle timeouts restart on every
+        // chunk, so a drip-feeding URL could otherwise pin one fetch slot
+        // effectively forever. Generous for a genuinely large ugoira zip on a
+        // slow link — minutes, not hours — and the deadline the audit's low
+        // finding asked for.
+        let fetched = run_with_retry_gate(
+            &FETCH_SLOTS,
+            total_attempts,
+            |err| site.is_retryable(err),
+            |attempt, err| retry_wait(attempt, rand::random::<u64>(), err),
+            |attempt, wait, err| {
+                log::debug!(
+                    "fetch attempt {}/{} failed for [key={}] (retrying in {:.1}s): {err}",
+                    attempt + 1,
+                    total_attempts,
+                    cache_key(url).unwrap_or_else(|| "?".into()),
+                    wait.as_secs_f64()
+                );
+            },
+            move |_| async move {
+                if inline {
+                    site.fetch_inline_from_url(url).await
+                } else {
+                    site.fetch_from_url(url).await
                 }
-                Err(err) => {
-                    if site.is_retryable(&err) && attempt + 1 < attempts {
-                        let wait = retry_wait(attempt, rand::random::<u64>(), &err);
-                        log::debug!(
-                            "fetch attempt {}/{} failed for [key={}] (retrying in {:.1}s): {err}",
-                            attempt + 1,
-                            attempts,
-                            cache_key(url).unwrap_or_else(|| "?".into()),
-                            wait.as_secs_f64()
-                        );
-                        tokio::time::sleep(wait).await;
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        unreachable!("retry loop always returns")
+            },
+        )
+        .await?;
+        // Per-request detail: debug only, keyed by the post id.
+        log::debug!(
+            "fetched [key={}]: site {} returned {} media in {}ms",
+            cache_key(url).unwrap_or_else(|| "?".into()),
+            fetched.site_id,
+            fetched.media.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(Some(fetched))
     };
     match tokio::time::timeout(Duration::from_secs(900), fetch).await {
         Ok(result) => result,
@@ -637,5 +670,66 @@ mod tests {
             fetch_inline("https://www.pixiv.net/artworks/1").await,
             Ok(None)
         ));
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_releases_fetch_slot_for_other_sites() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let sleeping = Arc::new(AtomicBool::new(false));
+
+        let retrying = {
+            let gate = Arc::clone(&gate);
+            let sleeping = Arc::clone(&sleeping);
+            tokio::spawn(async move {
+                run_with_retry_gate(
+                    &gate,
+                    2,
+                    |err| matches!(err, FetchError::RateLimited { .. }),
+                    |_, _| Duration::from_millis(200),
+                    |_, _, _| {
+                        sleeping.store(true, Ordering::SeqCst);
+                    },
+                    |attempt| async move {
+                        if attempt == 0 {
+                            Err(FetchError::RateLimited {
+                                site: "x",
+                                retry_after_secs: 60,
+                            })
+                        } else {
+                            Ok("retried")
+                        }
+                    },
+                )
+                .await
+            })
+        };
+
+        while !sleeping.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        // While the rate-limited fetch is sleeping on its 200ms backoff,
+        // another fetch must acquire the sole permit immediately instead of
+        // starving until the sleep ends.
+        let other = tokio::time::timeout(
+            Duration::from_millis(50),
+            run_with_retry_gate(
+                &gate,
+                1,
+                |_| false,
+                |_, _| Duration::ZERO,
+                |_, _, _| {},
+                |_| async { Ok::<_, FetchError>("other") },
+            ),
+        )
+        .await
+        .expect("permit must be released during retry backoff sleep")
+        .unwrap();
+        assert_eq!(other, "other");
+
+        assert_eq!(retrying.await.unwrap().unwrap(), "retried");
     }
 }
