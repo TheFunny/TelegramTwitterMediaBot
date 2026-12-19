@@ -82,7 +82,7 @@ cargo run -p xmedia-bot
 |---|---|---|
 | `TELOXIDE_TOKEN` | — | Bot token（必填） |
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv 刷新令牌；未设置则禁用 Pixiv |
-| `TWITTER_AUTH_TOKEN` | — | x.com 登录态 Cookie `auth_token`，用于获取 NSFW 推文及在匿名 syndication 接口受限时回退至 GraphQL |
+| `TWITTER_AUTH_TOKEN` | — | x.com 登录态 Cookie `auth_token`，用于获取 NSFW 推文及在匿名访客接口受限时回退至登录态 GraphQL |
 | `BILIBILI_COOKIE` | — | B 站完整 Cookie 串（`SESSDATA=…; bili_jct=…`），仅出口 IP 持续风控（`-352`/412）时需要 |
 | `BOT_ADMIN` | — | 管理员聊天 ID（逗号分隔），用于接收启停通知、风控/鉴权告警与管理员命令 |
 | `ALLOWED_USERS` / `ALLOWED_CHATS` | — | 允许使用机器人的用户 ID / 聊天 ID 白名单（逗号分隔）；两者均未设置时不限制，管理员始终不受限制 |

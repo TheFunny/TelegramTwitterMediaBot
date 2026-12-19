@@ -1,4 +1,5 @@
 mod auth;
+mod guest;
 mod interface;
 mod model;
 

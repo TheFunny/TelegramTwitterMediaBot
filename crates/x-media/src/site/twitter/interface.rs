@@ -61,15 +61,15 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         .map(Into::into)
 }
 
-/// Whether a syndication error should fall back to the authenticated GraphQL
-/// `TweetDetail` endpoint when `TWITTER_AUTH_TOKEN` is configured.
+/// Whether an anonymous guest-GraphQL error should fall back to the
+/// authenticated `TweetDetail` endpoint when `TWITTER_AUTH_TOKEN` is configured.
 ///
 /// `NotFound` stays final — a deleted or invalid tweet will not exist on
-/// GraphQL either, so spending logged-in rate-limit quota on it is wasteful.
-/// Withheld (`Sensitive`), blocked/risk-controlled (`Blocked` / `RiskControl`),
-/// rate-limited, transient, transport, and unexpected-payload errors all fall
-/// back so a syndication outage or 403 block does not break X fetching while
-/// auth is configured.
+/// `TweetDetail` either, so spending logged-in rate-limit quota on it is
+/// wasteful. Withheld (`Sensitive`), blocked/risk-controlled (`Blocked` /
+/// `RiskControl`), rate-limited, transient, transport, and unexpected-payload
+/// errors all fall back so a guest-endpoint outage or block does not break X
+/// fetching while auth is configured.
 fn should_fallback_to_auth(err: &FetchError) -> bool {
     matches!(
         err,
@@ -87,7 +87,7 @@ fn should_fallback_to_auth(err: &FetchError) -> bool {
 async fn fetch_with_fallback<'a, S, SFut, A, AFut>(
     id: &'a str,
     auth_enabled: bool,
-    syndication: S,
+    primary: S,
     auth_fetch: A,
 ) -> Result<Tweet, FetchError>
 where
@@ -96,20 +96,18 @@ where
     A: FnOnce(&'a str) -> AFut,
     AFut: std::future::Future<Output = Result<Tweet, FetchError>>,
 {
-    match syndication(id).await {
+    match primary(id).await {
         Ok(tweet) => Ok(tweet),
         Err(err) if should_fallback_to_auth(&err) => {
             if auth_enabled {
-                log::debug!(
-                    "twitter syndication failed for {id} ({err}); falling back to auth GraphQL"
-                );
+                log::debug!("twitter guest fetch failed for {id} ({err}); falling back to auth");
                 match auth_fetch(id).await {
                     Ok(tweet) => Ok(tweet),
                     // Preserve auth's own error class (deleted/tombstoned,
                     // expired token -> Blocked, rate-limited -> retryable).
                     Err(auth_err) => {
                         log::warn!(
-                            "twitter auth fallback failed for {id} (syndication: {err}): {auth_err}"
+                            "twitter auth fallback failed for {id} (guest: {err}): {auth_err}"
                         );
                         Err(auth_err)
                     }
@@ -121,7 +119,7 @@ where
                     );
                 } else {
                     log::debug!(
-                        "twitter syndication failed for {id} ({err}); set TWITTER_AUTH_TOKEN to enable GraphQL fallback"
+                        "twitter guest fetch failed for {id} ({err}); set TWITTER_AUTH_TOKEN to enable authenticated fallback"
                     );
                 }
                 Err(err)
@@ -131,111 +129,12 @@ where
     }
 }
 
-/// Fetches a tweet from the syndication endpoint. Deleted/blocked tweets
-/// surface as `FetchError::NotFound`; withheld content (empty tombstone,
-/// age-restricted) as `FetchError::Sensitive`.
+/// Fetches a tweet anonymously via X's guest-token GraphQL endpoint
+/// (`TweetResultByRestId`). Deleted/missing tweets surface as
+/// `FetchError::NotFound`; withheld content (NSFW / age-restricted tombstone)
+/// as `FetchError::Sensitive`.
 pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
-    let id_num = id.parse::<u64>().map_err(|_| FetchError::NotFound)?;
-    let response = crate::site::CLIENT
-        .get(format!(
-            "https://cdn.syndication.twimg.com/tweet-result?id={id}&lang=en&token={}",
-            syndication_token(id_num)
-        ))
-        .send()
-        .await?;
-    // 404/410 = gone (permanent); 429/5xx = transient and retried by fetch.
-    let status = response.status();
-    if !status.is_success() {
-        return Err(crate::site::status_error("twitter", &response));
-    }
-    let text = crate::site::response_text(response, "twitter").await?;
-    // Classify before building the tweet (see [`parse_syndication_body`]), and
-    // build it from the value that classification already parsed: this used to
-    // scan and allocate the whole body twice.
-    let body = parse_syndication_body(&text)?;
-    Tweet::from_syndication_value(body).map_err(FetchError::Json)
-}
-
-/// Parses and classifies a syndication response body. `Ok` carries the parsed
-/// body on for the caller to build the tweet from — the same value, so the
-/// text is never parsed twice; `Err` carries the permanent error class:
-/// - `NotFound`: an `errors` array (deleted/blocked) or a `TweetTombstone`
-///   **with a reason** — "This Post was deleted by the Post author." /
-///   "This Post is from a suspended account." (the tweet is gone).
-/// - `Sensitive`: content withheld **without a deletion reason** — the empty
-///   `{}` shape or an *empty* `TweetTombstone` (`{"__typename":
-///   "TweetTombstone","tombstone":{}}`). Live tweets in restricted contexts
-///   surface this way; treating them as deleted is a regression (a normal
-///   tweet must not report "deleted"). Age-restricted tombstones route here
-///   too so the logged-in GraphQL fallback can fetch the real tweet.
-/// - `Json`: an unparseable body.
-fn parse_syndication_body(text: &str) -> Result<serde_json::Value, FetchError> {
-    let body: serde_json::Value = serde_json::from_str(text)?;
-    if body.get("errors").is_some() {
-        return Err(FetchError::NotFound);
-    }
-    if let Some(tombstone) = body.get("tombstone") {
-        // Only a tombstone with an explicit reason means the tweet is gone;
-        // a missing reason (empty `tombstone: {}`) or an age-restricted
-        // reason means the tweet exists but is withheld.
-        let reason = tombstone
-            .get("text")
-            .and_then(|t| t.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("");
-        if reason.is_empty() || reason.to_ascii_lowercase().contains("age-restricted") {
-            return Err(FetchError::Sensitive);
-        }
-        return Err(FetchError::NotFound);
-    }
-    if body.get("id_str").is_none() {
-        // Syndication answers an empty `{}` for withheld (NSFW /
-        // age-restricted) tweets: the documented case, kept as `Sensitive`
-        // because it is what triggers the logged-in auth fallback.
-        if body.as_object().is_some_and(|object| object.is_empty()) {
-            return Err(FetchError::Sensitive);
-        }
-        // Any other shape is not a tweet: an interstitial, a truncated body,
-        // a change on their side. Reporting that as withheld content told the
-        // user to set TWITTER_AUTH_TOKEN for something auth cannot fix.
-        return Err(FetchError::Transient(
-            "unexpected syndication body".to_string(),
-        ));
-    }
-    Ok(body)
-}
-
-/// The syndication token: JS `((id / 1e15) * PI).toString(36)` (the
-/// `replace('0.','')` is a no-op for realistic tweet ids). The endpoint
-/// currently serves public tweets regardless of the token; the formula is
-/// kept for parity with the known-good client behavior.
-fn syndication_token(id: u64) -> String {
-    let value = (id as f64 / 1e15) * std::f64::consts::PI;
-    let integer = value.trunc() as u64;
-    let mut fraction = value.fract();
-    let mut digits = String::new();
-    if integer == 0 {
-        digits.push('0');
-    } else {
-        let mut n = integer;
-        let mut buf = Vec::new();
-        while n > 0 {
-            buf.push(char::from_digit((n % 36) as u32, 36).unwrap());
-            n /= 36;
-        }
-        digits.extend(buf.into_iter().rev());
-    }
-    digits.push('.');
-    for _ in 0..10 {
-        fraction *= 36.0;
-        let digit = fraction.trunc() as u32;
-        digits.push(char::from_digit(digit.min(35), 36).unwrap());
-        fraction -= digit as f64;
-        if fraction == 0.0 {
-            break;
-        }
-    }
-    digits
+    super::guest::fetch(id).await
 }
 
 #[derive(Debug)]
@@ -759,100 +658,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn syndication_token_matches_js_formula() {
-        // JS: ((861627479294746624 / 1e15) * PI).toString(36) == "236.vrsocvda".
-        // This loop truncates ten base-36 fraction digits instead of rendering
-        // the shortest round-tripping one, so it agrees with JS on the stem and
-        // diverges in the tail (`…d9ui` vs `…da`). Pinned exactly, because the
-        // token is a fixed function of the id: a stub or a wrong constant must
-        // not pass. The endpoint currently serves public tweets regardless of
-        // the token, which is why the tail is left as is.
-        assert_eq!(syndication_token(861627479294746624), "236.vrsocvd9ui");
-    }
-
-    #[test]
-    fn syndication_tombstone_maps_to_not_found() {
-        // Deleted tweets answer HTTP 200 with a TweetTombstone carrying a
-        // reason (no `errors`, no `id_str`); they must not fall through to
-        // Sensitive, which would make the bot reply "No media found" for a
-        // deleted tweet.
-        let raw = serde_json::json!({
-            "__typename": "TweetTombstone",
-            "tombstone": {
-                "text": { "rtl": false, "text": "This Post was deleted by the Post author. Learn more" }
-            }
-        });
-        assert!(matches!(
-            parse_syndication_body(&raw.to_string()),
-            Err(FetchError::NotFound)
-        ));
-    }
-
-    #[test]
-    fn syndication_empty_tombstone_maps_to_sensitive() {
-        // Regression: live tweets in restricted contexts answer with an
-        // EMPTY tombstone (`{"__typename":"TweetTombstone","tombstone":{}}`)
-        // — no deletion reason. They must not be reported as deleted.
-        let raw = serde_json::json!({ "__typename": "TweetTombstone", "tombstone": {} });
-        assert!(matches!(
-            parse_syndication_body(&raw.to_string()),
-            Err(FetchError::Sensitive)
-        ));
-    }
-
-    #[test]
-    fn syndication_age_restricted_tombstone_maps_to_sensitive() {
-        // An age-restricted tombstone withholds a live tweet; route it to
-        // the logged-in fallback instead of reporting it as gone.
-        let raw = serde_json::json!({
-            "__typename": "TweetTombstone",
-            "tombstone": {
-                "text": { "rtl": false, "text": "Age-restricted adult content" }
-            }
-        });
-        assert!(matches!(
-            parse_syndication_body(&raw.to_string()),
-            Err(FetchError::Sensitive)
-        ));
-    }
-
-    #[test]
-    fn syndication_errors_maps_to_not_found() {
-        // The classic gone shape: {"errors": [...]}.
-        let raw = serde_json::json!({ "errors": [{ "message": "Couldn't find Tweet" }] });
-        assert!(matches!(
-            parse_syndication_body(&raw.to_string()),
-            Err(FetchError::NotFound)
-        ));
-    }
-
-    #[test]
-    fn syndication_empty_object_maps_to_sensitive() {
-        // NSFW / age-restricted withholding: an empty `{}`.
-        assert!(matches!(
-            parse_syndication_body("{}"),
-            Err(FetchError::Sensitive)
-        ));
-    }
-
-    #[test]
-    fn syndication_unexpected_shape_is_transient_not_withheld() {
-        // A 200 that is not a tweet at all (an interstitial, a truncated
-        // body) must not be reported as withheld content: that message tells
-        // the user to set TWITTER_AUTH_TOKEN, which cannot fix it.
-        match parse_syndication_body("{\"foo\":1}") {
-            Err(FetchError::Transient(_)) => {}
-            other => panic!("expected Transient, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn syndication_tweet_body_passes() {
-        let raw = fixture(serde_json::json!([]));
-        assert!(parse_syndication_body(&raw.to_string()).is_ok());
-    }
-
     fn sample_tweet(id: &str, text: &str) -> Tweet {
         Tweet {
             id: id.to_string(),
@@ -980,23 +785,23 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "live network: requires outbound HTTPS to cdn.syndication.twimg.com"]
+    #[ignore = "live network: requires outbound HTTPS to api.x.com"]
     async fn live_fetch_with_photos() {
         let fetched = fetch("861627479294746624").await.unwrap();
         assert_eq!(fetched.media.len(), 4);
     }
 
     #[tokio::test]
-    #[ignore = "live network: requires outbound HTTPS to cdn.syndication.twimg.com"]
+    #[ignore = "live network: requires outbound HTTPS to api.x.com"]
     async fn live_fetch_text_only() {
         let fetched = fetch("1992471125734142256").await.unwrap();
         assert!(fetched.media.is_empty());
     }
 
     #[tokio::test]
-    #[ignore = "live network: requires outbound HTTPS to cdn.syndication.twimg.com"]
+    #[ignore = "live network: requires outbound HTTPS to api.x.com"]
     async fn live_fetch_deleted_tweet_is_not_found() {
-        // Deleted tweet: the syndication endpoint answers with errors.
+        // Deleted / non-existent tweet: guest GraphQL answers empty `tweetResult: {}`.
         let result = fetch("0").await;
         assert!(
             matches!(result, Err(FetchError::NotFound)),
@@ -1005,11 +810,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "live network: requires outbound HTTPS to cdn.syndication.twimg.com"]
+    #[ignore = "live network: requires outbound HTTPS to api.x.com"]
     async fn live_fetch_tombstone_deleted_tweet_is_not_found() {
-        // Regression: a real deleted tweet answering with a TweetTombstone
-        // (HTTP 200, no errors/id_str) used to surface as Sensitive and
-        // degrade to an empty result ("No media found").
+        // Regression: a real deleted tweet must map to NotFound, not Sensitive.
         let result = fetch("2085948045967986859").await;
         assert!(
             matches!(result, Err(FetchError::NotFound)),
@@ -1018,11 +821,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "live network: requires outbound HTTPS to cdn.syndication.twimg.com"]
+    #[ignore = "live network: requires outbound HTTPS to api.x.com"]
     async fn live_fetch_empty_tombstone_is_sensitive() {
-        // Regression: a LIVE tweet (verified via a third-party API) answers
-        // syndication with an empty TweetTombstone; it must surface as
-        // Sensitive (withheld), never as NotFound (deleted).
+        // Regression: a LIVE withheld tweet answers guest GraphQL with a bare
+        // TweetTombstone; it must surface as Sensitive (withheld), never as
+        // NotFound (deleted).
         let result = fetch("2087851366253555752").await;
         assert!(
             matches!(result, Err(FetchError::Sensitive)),

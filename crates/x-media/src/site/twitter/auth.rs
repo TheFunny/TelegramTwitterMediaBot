@@ -1,10 +1,10 @@
-//! Authenticated fallback for tweets the public syndication endpoint cannot
-//! serve (NSFW / age-restricted withholding, HTTP 403 blocks, rate limits, or
-//! syndication outages).
+//! Authenticated fallback for tweets the anonymous guest GraphQL endpoint
+//! (`TweetResultByRestId`) cannot serve (NSFW / age-restricted withholding,
+//! blocks, rate limits, or guest-endpoint outages).
 //!
-//! Mirrors nazurin's web API client ([`web.py`]) and is used whenever
-//! syndication fails with a fallback-eligible error (anything other than
-//! [`FetchError::NotFound`]): the private GraphQL `TweetDetail` endpoint,
+//! Mirrors nazurin's web API client ([`web.py`]) and is used whenever the
+//! anonymous guest fetch fails with a fallback-eligible error (anything other
+//! than [`FetchError::NotFound`]): the private GraphQL `TweetDetail` endpoint,
 //! authenticated with a browser session cookie from `TWITTER_AUTH_TOKEN` (the
 //! `auth_token` cookie value of a logged-in x.com session). A fresh random
 //! `ct0` is generated per call; X checks that the `x-csrf-token` header matches
@@ -41,8 +41,9 @@ static AUTH_TOKEN: LazyLock<Option<String>> = LazyLock::new(|| {
         .filter(|s| !s.is_empty())
 });
 
-/// Public "logged in" client token used by the x.com web app.
-const LOGGED_IN_BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+/// Public web client Bearer token shared by anonymous guest and logged-in
+/// x.com GraphQL requests.
+pub(super) const PUBLIC_BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 
 /// `TweetDetail` query id (from nazurin; updated 2026-11).
 const TWEET_DETAIL_QUERY_ID: &str = "dQDdKtt882nl-Km98FJGSQ";
@@ -118,7 +119,7 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
             ("variables", variables(id).to_string()),
             ("features", features().to_string()),
         ])
-        .header("authorization", LOGGED_IN_BEARER)
+        .header("authorization", PUBLIC_BEARER)
         .header("x-csrf-token", &ct0)
         .header("x-twitter-auth-type", "OAuth2Session")
         .header("cookie", format!("auth_token={token}; ct0={ct0}"))
@@ -145,7 +146,7 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     Tweet::from_syndication_value(syndication_shape).map_err(FetchError::Json)
 }
 
-fn classify_graphql_errors(errors: &[Value]) -> FetchError {
+pub(super) fn classify_graphql_errors(errors: &[Value]) -> FetchError {
     let messages: Vec<&str> = errors
         .iter()
         .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
@@ -273,7 +274,7 @@ fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
 /// Maps a GraphQL `{core, legacy, ...}` tweet onto the syndication JSON
 /// shape [`Tweet::from_syndication_value`] parses, so the existing text /
 /// media handling (t.co expansion, `name=orig`, mp4 variant) is reused.
-fn to_syndication_shape(tweet: &Value) -> Option<Value> {
+pub(super) fn to_syndication_shape(tweet: &Value) -> Option<Value> {
     let legacy = tweet.get("legacy")?;
     let user = tweet.pointer("/core/user_results/result")?;
     // Newer TweetDetail responses moved `name` and `screen_name` from
@@ -317,7 +318,7 @@ fn to_syndication_shape(tweet: &Value) -> Option<Value> {
         .cloned()
         .unwrap_or_else(|| json!([]));
     Some(json!({
-        "id_str": legacy.get("id_str"),
+        "id_str": legacy.get("id_str").or_else(|| tweet.get("rest_id")),
         "text": text,
         "user": {
             "name": name,
