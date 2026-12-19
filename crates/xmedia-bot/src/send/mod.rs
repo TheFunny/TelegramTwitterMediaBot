@@ -50,7 +50,8 @@ const SEND_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 fn build_send_client() -> reqwest::Client {
     let mut builder = teloxide::net::default_reqwest_settings()
         .connect_timeout(SEND_CONNECT_TIMEOUT)
-        .timeout(SEND_REQUEST_TIMEOUT);
+        .timeout(SEND_REQUEST_TIMEOUT)
+        .http2_adaptive_window(true);
     // Match `teloxide::net::client_from_env`: honour `TELOXIDE_PROXY`, treating
     // a blank value as unset (consistent with `Config::load` and `x-media`).
     if let Some(proxy) = std::env::var("TELOXIDE_PROXY")

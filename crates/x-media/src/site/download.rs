@@ -30,6 +30,23 @@ const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// away.
 pub(crate) const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Caps eager `Vec::with_capacity` from an untrusted `Content-Length` header
+/// so a server advertising a huge body cannot force a massive upfront
+/// allocation before sending bytes, while still avoiding repeated doubling
+/// reallocations on typical responses.
+const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Write buffer size for streaming downloads to disk ([`download_media_to_file`]):
+/// coalesces small TLS/HTTP chunks (typically 8–16 KiB) so `tokio::fs::File`
+/// does not dispatch a `spawn_blocking` write on every chunk.
+const FILE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+fn prealloc_capacity(content_length: Option<u64>, max_bytes: u64) -> usize {
+    content_length
+        .map(|len| len.min(max_bytes).min(MAX_PREALLOC_BYTES as u64) as usize)
+        .unwrap_or(0)
+}
+
 /// The error a download reports when it spends its whole budget without
 /// finishing. Retryable: the transfer may simply have been unlucky, and a retry
 /// of the post restarts the download.
@@ -52,7 +69,9 @@ fn redirect_url_allowed(url: &url::Url, restrict_to_media_cdns: bool) -> bool {
 fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true);
     // Redirects stay allowed for expected targets, while media downloads are
     // further locked to allowlisted CDN hosts so a third-party response cannot
     // introduce an arbitrary host.
@@ -171,7 +190,10 @@ pub(crate) async fn send_json_response(
             error: "site response exceeds JSON size cap".into(),
         });
     }
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(prealloc_capacity(
+        response.content_length(),
+        crate::site::MAX_SITE_JSON_BYTES as u64,
+    ));
     while let Some(chunk) = next_chunk(&mut response).await? {
         if body.len().saturating_add(chunk.len()) > crate::site::MAX_SITE_JSON_BYTES {
             return Err(FetchError::Site {
@@ -274,7 +296,7 @@ pub async fn download_media_limited(
         return Err(FetchError::TooLarge);
     }
     let mut response = response;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(prealloc_capacity(response.content_length(), max_bytes));
     let started = std::time::Instant::now();
     while let Some(chunk) = next_chunk(&mut response).await? {
         if started.elapsed() > total {
@@ -300,7 +322,7 @@ pub async fn download_media_to_file(
     max_bytes: u64,
     out: &mut tokio::fs::File,
 ) -> Result<u64, FetchError> {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncWriteExt, BufWriter};
     let response = send_download(media_request(url)?).await?;
     if let Some(len) = response.content_length()
         && len > max_bytes
@@ -308,6 +330,7 @@ pub async fn download_media_to_file(
         return Err(FetchError::TooLarge);
     }
     let mut response = response;
+    let mut writer = BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, out);
     let mut total: u64 = 0;
     let started = std::time::Instant::now();
     while let Some(chunk) = next_chunk(&mut response).await? {
@@ -318,8 +341,9 @@ pub async fn download_media_to_file(
         if total > max_bytes {
             return Err(FetchError::TooLarge);
         }
-        out.write_all(&chunk).await.map_err(FetchError::Io)?;
+        writer.write_all(&chunk).await.map_err(FetchError::Io)?;
     }
+    writer.flush().await.map_err(FetchError::Io)?;
     Ok(total)
 }
 
@@ -466,5 +490,18 @@ mod tests {
             assert!(!redirect_url_allowed(&parsed, false), "{unsafe_url}");
             assert!(!redirect_url_allowed(&parsed, true), "{unsafe_url}");
         }
+    }
+
+    #[test]
+    fn prealloc_capacity_respects_bounds_and_untrusted_content_length() {
+        assert_eq!(prealloc_capacity(None, 1024), 0);
+        assert_eq!(prealloc_capacity(Some(512), 1024), 512);
+        assert_eq!(prealloc_capacity(Some(4096), 1024), 1024);
+        assert_eq!(
+            prealloc_capacity(Some(50 * 1024 * 1024), u64::MAX),
+            MAX_PREALLOC_BYTES
+        );
+        let _site = build_client(Some(Duration::from_secs(5)), false);
+        let _media = build_client(None, true);
     }
 }
