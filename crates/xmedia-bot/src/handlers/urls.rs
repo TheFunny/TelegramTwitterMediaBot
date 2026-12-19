@@ -476,13 +476,11 @@ pub(crate) async fn url_media_job(ctx: &AppContext<'_>, job: UrlJob) {
 /// download-and-reupload fallback routinely takes longer. The pipeline updates
 /// `hint` when it knows what it is sending.
 ///
-/// No action is ever awaited *ahead* of the pipeline: doing that held the loop
-/// — and with it the fetch the user is waiting for — for a Telegram round trip,
-/// once before the pipeline was polled at all and again every
-/// [`ACTION_REFRESH`]. The in-flight send is held and polled *beside* the
-/// pipeline instead: the opening indicator still goes out before the pipeline's
-/// own first call (that is what it is for), but a slow API can no longer delay
-/// anything but the next indicator.
+/// The first indicator is delayed by [`ACTION_INITIAL_DELAY`] so sub-second
+/// link-cache hits (and ignored links) finish without spending an extra Bot API
+/// request or global rate-limit token. Once armed, each in-flight send is
+/// polled *beside* the pipeline rather than ahead of it, so a slow API can no
+/// longer delay anything but the next indicator.
 async fn run_with_chat_action<F: Future<Output = ()>>(
     sender: &dyn MediaSender,
     chat_id: i64,
@@ -497,16 +495,17 @@ async fn run_with_chat_action<F: Future<Output = ()>>(
             super::log_escape(&e.to_string())
         );
     };
-    // The guard is released before the await: a parking_lot guard held across
-    // it makes the future !Send, and the URL workers spawn these.
-    let mut action = Some(sender.send_chat_action(ChatId(chat_id), hint.lock().action()));
+    let mut action = None;
+    let timer = tokio::time::sleep(ACTION_INITIAL_DELAY);
+    tokio::pin!(timer);
     tokio::pin!(pipeline);
     loop {
         tokio::select! {
-            // `biased` fixes the order below: the indicator is polled ahead of
-            // the pipeline, and a finished pipeline returns without arming the
-            // refresh timer (no stray actions).
+            // `biased` fixes the order below: a finished pipeline returns
+            // immediately without arming or emitting a stray action, then any
+            // in-flight action finishes before the next tick fires.
             biased;
+            () = &mut pipeline => return,
             // `select!` evaluates every branch's future expression eagerly, so
             // the `None` case is an inert block: the guard is what keeps it
             // from being polled (and from unwrapping a `None`).
@@ -516,10 +515,14 @@ async fn run_with_chat_action<F: Future<Output = ()>>(
                     warn(e);
                 }
             }
-            () = &mut pipeline => return,
-            () = tokio::time::sleep(ACTION_REFRESH) => {
+            () = &mut timer => {
+                timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + ACTION_REFRESH);
                 // One action in flight at a time: re-arming while the previous
                 // send is still unanswered would drop it mid-request.
+                // The guard is released before the await: a parking_lot guard
+                // held across it makes the future !Send.
                 if action.is_none() {
                     action = Some(sender.send_chat_action(ChatId(chat_id), hint.lock().action()));
                 }
@@ -527,6 +530,12 @@ async fn run_with_chat_action<F: Future<Output = ()>>(
         }
     }
 }
+
+/// Grace period before emitting the first `send_chat_action`: fast link-cache
+/// hits finish within this window and skip the redundant API call + rate-limit
+/// token; slower fetches/uploads also benefit because `hint` may already have
+/// flipped from `Typing` to `UploadPhoto`/`UploadVideo`.
+const ACTION_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// How often the chat-action indicator is refreshed while a pipeline runs.
 /// Telegram's indicator lasts ~5s; refreshing slightly inside that keeps it
@@ -881,10 +890,7 @@ mod tests {
 
         // The cached file id went out as a group send; the permanent failure
         // then triggered the fire-and-forget reply (its mock error is fine).
-        assert_eq!(
-            sender.calls(),
-            vec!["send_chat_action", "send_media_group", "send_message"]
-        );
+        assert_eq!(sender.calls(), vec!["send_media_group", "send_message"]);
         // The entry is degraded, not dropped: the next request re-sends from
         // the source URL without a fetch.
         let entry = stores
@@ -919,7 +925,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
+        assert_eq!(sender.calls(), vec!["send_media_group"]);
         // Still cached, still degraded: a degraded entry keeps serving.
         let entry = stores
             .link_cache()
@@ -954,7 +960,7 @@ mod tests {
 
         assert_eq!(
             sender.calls(),
-            vec!["send_chat_action", "send_message"],
+            vec!["send_message"],
             "no media may go out without the chat's settings; the user is told instead"
         );
     }
@@ -987,7 +993,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sender.calls(), vec!["send_chat_action", "send_animation"]);
+        assert_eq!(sender.calls(), vec!["send_animation"]);
         assert_eq!(
             sender.animation_files(),
             vec!["AgAC-gif"],
@@ -1144,9 +1150,14 @@ mod tests {
         )
         .await;
 
+        let non_action_calls: Vec<&'static str> = sender
+            .calls()
+            .into_iter()
+            .filter(|call| *call != "send_chat_action")
+            .collect();
         assert_eq!(
-            sender.calls(),
-            vec!["send_chat_action", "send_html_message"],
+            non_action_calls,
+            vec!["send_html_message"],
             "a media-less post is one HTML message, not a media send"
         );
         let text = &sender.messages()[0];
@@ -1171,7 +1182,10 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(sender.calls(), vec!["send_chat_action"]);
+        assert!(
+            sender.calls().is_empty(),
+            "unsupported URL finishes before ACTION_INITIAL_DELAY and emits nothing"
+        );
     }
 
     // ── One fetch per post ───────────────────────────────────────────────
@@ -1364,10 +1378,7 @@ mod tests {
 
         // Media group, then the edit prompt (edit-before-forward wins over the
         // channel forward, which only runs once the prompt is confirmed).
-        assert_eq!(
-            sender.calls(),
-            vec!["send_chat_action", "send_media_group", "send_message"]
-        );
+        assert_eq!(sender.calls(), vec!["send_media_group", "send_message"]);
     }
 
     #[tokio::test]
@@ -1390,7 +1401,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
+        assert_eq!(sender.calls(), vec!["send_media_group"]);
         // The send is otherwise ordinary: the post stays cached (this is also
         // the retention control for the eviction case above).
         assert!(
@@ -1542,7 +1553,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
+        assert_eq!(sender.calls(), vec!["send_media_group"]);
     }
 
     #[test]
@@ -1618,6 +1629,31 @@ mod tests {
             .filter(|call| **call == "send_chat_action")
             .count();
         assert_eq!(actions, 3, "expected the initial action plus two refreshes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_pipeline_skips_chat_action_and_slow_pipeline_sends_after_delay() {
+        let fast_sender = MockSender::scripted(vec![], permanent_error);
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        run_with_chat_action(&fast_sender, 1, &hint, async {
+            tokio::time::sleep(ACTION_INITIAL_DELAY - Duration::from_millis(1)).await;
+        })
+        .await;
+        assert!(
+            fast_sender.calls().is_empty(),
+            "a fast pipeline must not spend a send_chat_action request"
+        );
+
+        let slow_sender = MockSender::scripted(vec![], permanent_error);
+        run_with_chat_action(&slow_sender, 1, &hint, async {
+            tokio::time::sleep(ACTION_INITIAL_DELAY + Duration::from_millis(50)).await;
+        })
+        .await;
+        assert_eq!(
+            slow_sender.calls(),
+            vec!["send_chat_action"],
+            "a pipeline lasting past ACTION_INITIAL_DELAY must emit the initial indicator"
+        );
     }
 
     #[test]
