@@ -112,6 +112,47 @@ fn init_logging() -> String {
     logging::init()
 }
 
+fn startup_banner() -> String {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    format_startup_banner(
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        env!("BUILD_GIT_SHA"),
+        env!("BUILD_TARGET"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("BUILD_PROFILE"),
+        env!("BUILD_RUSTC"),
+        std::process::id(),
+        cpus,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_startup_banner(
+    pkg_name: &str,
+    version: &str,
+    git_sha: &str,
+    target: &str,
+    os: &str,
+    arch: &str,
+    profile: &str,
+    rustc: &str,
+    pid: u32,
+    cpus: usize,
+) -> String {
+    let git_suffix = if git_sha.is_empty() {
+        String::new()
+    } else {
+        format!(" ({git_sha})")
+    };
+    format!(
+        "starting {pkg_name} v{version}{git_suffix} target={target} os={os} arch={arch} profile={profile} rustc={rustc} pid={pid} cpus={cpus}"
+    )
+}
+
 fn log_effective_config(log_filter: &str) {
     // The effective tunables, so an operator can see what the process actually
     // resolved (a mistyped DATA_DIR or a forgotten TTL override is otherwise
@@ -127,8 +168,7 @@ fn log_effective_config(log_filter: &str) {
         .collect::<Vec<_>>()
         .join(", ");
     log::info!(
-        "config: v{}, log=[{log_filter}], {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, default lang {}, proxy={}, ffmpeg={}, sites=[{sites}]",
-        env!("CARGO_PKG_VERSION"),
+        "config: log=[{log_filter}], {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, default lang {}, proxy={}, ffmpeg={}, sites=[{sites}]",
         CONFIG.admin_ids.len(),
         crate::handlers::db_path().display(),
         CONFIG.edit_message_ttl.as_secs(),
@@ -313,7 +353,7 @@ async fn graceful_shutdown(
 async fn main() {
     dotenv().ok();
     let log_filter = init_logging();
-    log::info!("starting bot");
+    log::info!("{}", startup_banner());
 
     // Temp media (downloaded files, ugoira/remux dirs) is cleaned up by
     // `TempDir`/`NamedTempFile` on drop — which a killed process never runs.
@@ -697,6 +737,58 @@ mod tests {
         assert!(
             stopped_body.contains(r#""status":"unhealthy""#),
             "{stopped_body}"
+        );
+    }
+
+    #[test]
+    fn startup_banner_includes_version_arch_and_optional_git_sha() {
+        let with_sha = format_startup_banner(
+            "xmedia-bot",
+            "1.11.2",
+            "d1e0b01",
+            "aarch64-apple-darwin",
+            "macos",
+            "aarch64",
+            "debug",
+            "1.95.0",
+            42,
+            8,
+        );
+        assert_eq!(
+            with_sha,
+            "starting xmedia-bot v1.11.2 (d1e0b01) target=aarch64-apple-darwin os=macos arch=aarch64 profile=debug rustc=1.95.0 pid=42 cpus=8"
+        );
+
+        let without_sha = format_startup_banner(
+            "xmedia-bot",
+            "1.11.2",
+            "",
+            "x86_64-unknown-linux-gnu",
+            "linux",
+            "x86_64",
+            "release",
+            "1.95.0",
+            1,
+            4,
+        );
+        assert_eq!(
+            without_sha,
+            "starting xmedia-bot v1.11.2 target=x86_64-unknown-linux-gnu os=linux arch=x86_64 profile=release rustc=1.95.0 pid=1 cpus=4"
+        );
+
+        let live = startup_banner();
+        assert!(live.contains(env!("CARGO_PKG_VERSION")), "{live}");
+        assert!(
+            live.contains(&format!("os={}", std::env::consts::OS)),
+            "{live}"
+        );
+        assert!(
+            live.contains(&format!("arch={}", std::env::consts::ARCH)),
+            "{live}"
+        );
+        assert!(
+            live.contains(&format!("target={}", env!("BUILD_TARGET"))),
+            "{live}"
         );
     }
 }
