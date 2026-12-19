@@ -1,4 +1,5 @@
 mod auth;
+mod graphql;
 mod guest;
 mod interface;
 mod model;

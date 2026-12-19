@@ -10,13 +10,13 @@
 //!    `x-guest-token`. Each guest token carries ~500 req / 15 min; on 401/403/429
 //!    or a bad-guest-token GraphQL error (code 239), the cached token is
 //!    invalidated and refreshed once automatically.
-//! 3. Reuse [`super::auth::to_syndication_shape`] and
-//!    [`super::interface::Tweet::from_syndication_value`] for text/media
-//!    normalization. Deleted/missing tweets (`tweetResult: {}`) map to
-//!    [`FetchError::NotFound`]; logged-out withholding (`TweetTombstone`
-//!    without a deletion reason, or `TweetUnavailable` with `NsfwLoggedOut`)
-//!    maps to [`FetchError::Sensitive`] so the caller can fall back to the
-//!    authenticated `TweetDetail` endpoint when `TWITTER_AUTH_TOKEN` is set.
+//! 3. Reuse [`super::graphql::normalize_tweet_result`] and
+//!    [`super::graphql::extract_tweet`] for text/media normalization.
+//!    Deleted/missing tweets (`tweetResult: {}`) map to [`FetchError::NotFound`];
+//!    logged-out withholding (`TweetTombstone` without a deletion reason, or
+//!    `TweetUnavailable` with `NsfwLoggedOut`) maps to [`FetchError::Sensitive`]
+//!    so the caller can fall back to the authenticated `TweetDetail` endpoint
+//!    when `TWITTER_AUTH_TOKEN` is set.
 //!
 //! # Caveats
 //! - X occasionally rotates GraphQL query IDs; if requests start returning 404,
@@ -29,7 +29,10 @@ use serde_json::{Value, json};
 
 use crate::site::{ExpiringToken, FetchError};
 
-use super::auth::{PUBLIC_BEARER, classify_graphql_errors, to_syndication_shape};
+use super::graphql::{
+    PUBLIC_BEARER, TombstonePolicy, classify_graphql_errors, extract_tweet, features_json_with,
+    graphql_request, normalize_tweet_result,
+};
 use super::interface::Tweet;
 
 const GUEST_ACTIVATE_URL: &str = "https://api.x.com/1.1/guest/activate.json";
@@ -52,34 +55,12 @@ fn variables(id: &str) -> Value {
 }
 
 /// Serialized GraphQL `features` parameter for `TweetResultByRestId` (static;
-/// built once instead of allocating a 24-key JSON map on every request).
+/// built once instead of allocating a 23-key JSON map on every request).
 static FEATURES_JSON: LazyLock<String> = LazyLock::new(|| {
-    json!({
-        "creator_subscriptions_tweet_preview_api_enabled": true,
-        "communities_web_enable_tweet_community_results_fetch": true,
-        "c9s_tweet_anatomy_moderator_badge_enabled": true,
-        "articles_preview_enabled": true,
-        "responsive_web_edit_tweet_api_enabled": true,
-        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
-        "view_counts_everywhere_api_enabled": true,
-        "longform_notetweets_consumption_enabled": true,
-        "responsive_web_twitter_article_tweet_consumption_enabled": true,
-        "tweet_awards_web_tipping_enabled": false,
-        "creator_subscriptions_quote_tweet_preview_enabled": false,
-        "freedom_of_speech_not_reach_fetch_enabled": true,
-        "standardized_nudges_misinfo": true,
-        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
-        "rweb_video_timestamps_enabled": true,
-        "longform_notetweets_rich_text_read_enabled": true,
-        "longform_notetweets_inline_media_enabled": true,
-        "rweb_tipjar_consumption_enabled": true,
-        "responsive_web_graphql_exclude_directive_enabled": true,
-        "verified_phone_label_enabled": false,
-        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": false,
-        "responsive_web_graphql_timeline_navigation_enabled": true,
-        "responsive_web_enhance_cards_enabled": false,
-    })
-    .to_string()
+    features_json_with(&[
+        ("rweb_video_timestamps_enabled", true),
+        ("responsive_web_graphql_exclude_directive_enabled", true),
+    ])
 });
 
 /// Serialized GraphQL `fieldToggles` parameter (static).
@@ -157,22 +138,17 @@ fn is_nsfw_logged_out_errors(errors: &[Value]) -> bool {
 
 async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
     let vars = variables(id).to_string();
-    let response = match crate::site::CLIENT
-        .get(format!(
-            "https://api.x.com/graphql/{TWEET_RESULT_BY_REST_ID_QUERY_ID}/TweetResultByRestId"
-        ))
-        .query(&[
-            ("variables", vars.as_str()),
-            ("features", FEATURES_JSON.as_str()),
-            ("fieldToggles", FIELD_TOGGLES_JSON.as_str()),
-        ])
-        .header("authorization", PUBLIC_BEARER)
-        .header("x-guest-token", guest_token)
-        .header("x-twitter-client-language", "en")
-        .header("x-twitter-active-user", "yes")
-        .header("referer", "https://x.com/")
-        .send()
-        .await
+    let response = match graphql_request(format!(
+        "https://api.x.com/graphql/{TWEET_RESULT_BY_REST_ID_QUERY_ID}/TweetResultByRestId"
+    ))
+    .query(&[
+        ("variables", vars.as_str()),
+        ("features", FEATURES_JSON.as_str()),
+        ("fieldToggles", FIELD_TOGGLES_JSON.as_str()),
+    ])
+    .header("x-guest-token", guest_token)
+    .send()
+    .await
     {
         Ok(resp) => resp,
         Err(e) => return GuestAttempt::Done(Err(e.into())),
@@ -209,15 +185,7 @@ async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
         return GuestAttempt::RefreshToken(err);
     }
 
-    let tweet = parse_guest_tweet_result(json).and_then(|result| {
-        let shape = to_syndication_shape(result).ok_or_else(|| {
-            FetchError::Json(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing tweet fields in guest GraphQL response",
-            )))
-        })?;
-        Tweet::from_syndication_value(shape).map_err(FetchError::Json)
-    });
+    let tweet = parse_guest_tweet_result(json).and_then(extract_tweet);
     GuestAttempt::Done(tweet)
 }
 
@@ -269,51 +237,7 @@ fn parse_guest_tweet_result(mut json: Value) -> Result<Value, FetchError> {
     let Some(result) = tweet_result.get_mut("result") else {
         return Err(FetchError::NotFound);
     };
-    normalize_guest_tweet_result(result)
-}
-
-fn normalize_guest_tweet_result(result: &mut Value) -> Result<Value, FetchError> {
-    let tweet = unwrap_guest_tweet_result(result)?;
-    if let Some(original) = tweet.pointer_mut("/legacy/retweeted_status_result/result") {
-        return Ok(unwrap_guest_tweet_result(original)?.take());
-    }
-    Ok(tweet.take())
-}
-
-fn unwrap_guest_tweet_result(mut result: &mut Value) -> Result<&mut Value, FetchError> {
-    loop {
-        match result.get("__typename").and_then(Value::as_str) {
-            Some("TweetTombstone") => {
-                let reason = result
-                    .pointer("/tombstone/text/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if reason.is_empty() || reason.to_ascii_lowercase().contains("age-restricted") {
-                    return Err(FetchError::Sensitive);
-                }
-                log::debug!("twitter guest fetch: tombstone: {reason}");
-                return Err(FetchError::NotFound);
-            }
-            Some("TweetUnavailable") => {
-                let reason = result
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let lower = reason.to_ascii_lowercase();
-                if lower.contains("nsfw") || lower.contains("age") {
-                    return Err(FetchError::Sensitive);
-                }
-                log::debug!("twitter guest fetch: tweet unavailable: {reason}");
-                return Err(FetchError::NotFound);
-            }
-            _ => {}
-        }
-
-        if result.get("tweet").is_none() {
-            return Ok(result);
-        }
-        result = result.get_mut("tweet").expect("checked present");
-    }
+    normalize_tweet_result(result, TombstonePolicy::Guest)
 }
 
 #[cfg(test)]
@@ -372,8 +296,7 @@ mod tests {
     #[test]
     fn parses_guest_graphql_tweet_into_fetched() {
         let result = parse_guest_tweet_result(envelope(tweet_result())).unwrap();
-        let shape = to_syndication_shape(result).unwrap();
-        let tweet = Tweet::from_syndication_value(shape).unwrap();
+        let tweet = extract_tweet(result).unwrap();
         let fetched: crate::site::Fetched = tweet.into();
         assert_eq!(
             fetched.source_url,

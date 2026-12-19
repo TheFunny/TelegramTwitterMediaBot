@@ -162,32 +162,26 @@ impl Tweet {
         crate::site::caption(&self.url(), &self.author_url(), &self.author, &self.text)
     }
 
-    /// Builds a tweet from an already-parsed syndication body. Takes the value
-    /// rather than JSON text so a caller that had to parse it anyway (the
-    /// fetch path classifies the raw shape; the auth fallback builds the shape
-    /// itself) does not pay for a second scan — `from_value` moves the strings
-    /// out instead.
-    pub fn from_syndication_value(body: serde_json::Value) -> Result<Self, serde_json::Error> {
-        let json: model::SyndicationTweet = serde_json::from_value(body)?;
-        let id = json.id_str;
+    /// Builds a normalized tweet from an extracted GraphQL [`model::TweetPayload`].
+    pub(super) fn from_payload(payload: model::TweetPayload) -> Self {
+        let id = payload.id_str;
         // Expand the user's t.co short links to their real destinations and
         // strip the appended media short link, mirroring FxEmbed's linkFixer
         // (no display_text_range arithmetic — see expand_links).
-        let text = expand_links(&json.text, &json.entities.urls);
-        // Twitter APIs (syndication AND GraphQL full_text) return the text
-        // pre-escaped for HTML (`&gt;` `&lt;` `&amp;` `&#39;` …): decode it so
-        // the stored text is raw. The caption's own escaping then produces
-        // the rendered form exactly once — without this, `&gt;^ω^&lt;` would
-        // be double-escaped to `&amp;gt;^ω^&amp;lt;` and the sent message
-        // would show literal `&gt;^ω^&lt;`.
+        let text = expand_links(&payload.text, &payload.urls);
+        // Twitter GraphQL `full_text` arrives pre-escaped for HTML (`&gt;`
+        // `&lt;` `&amp;` `&#39;` …): decode it so the stored text is raw. The
+        // caption's own escaping then produces the rendered form exactly once —
+        // without this, `&gt;^ω^&lt;` would be double-escaped to
+        // `&amp;gt;^ω^&amp;lt;` and the sent message would show literal
+        // `&gt;^ω^&lt;`.
         let text = decode_html_entities(&text).into_owned();
-        // `name` is the display name, `screen_name` the handle (Python's
-        // vxtwitter mapping: author = display name, author_id = handle).
+        // `name` is the display name, `screen_name` the handle.
         // Display names can carry the same pre-escaped entities.
-        let author = decode_html_entities(&json.user.name).into_owned();
-        let author_id = json.user.screen_name;
+        let author = decode_html_entities(&payload.author_name).into_owned();
+        let author_id = payload.author_screen_name;
         let mut media = vec![];
-        for item in json.media_details {
+        for item in payload.media {
             match item.media_type.as_str() {
                 "photo" => media.push(photo_fallback(item.media_url_https)),
                 "video" => media.push(match mp4_variants(&item) {
@@ -208,15 +202,14 @@ impl Tweet {
                 _ => {}
             }
         }
-        let sensitive = json.possibly_sensitive.unwrap_or(false);
-        Ok(Self {
+        Self {
             id,
             text,
             author,
             author_id,
             media,
-            sensitive,
-        })
+            sensitive: payload.possibly_sensitive,
+        }
     }
 }
 
@@ -227,7 +220,7 @@ impl Tweet {
 /// Pure content matching — no `display_text_range` arithmetic, so the
 /// endpoint's inconsistent index units (UTF-16 vs code points, see the
 /// deleted `strip_trailing_short_links`) never matter.
-fn expand_links(text: &str, urls: &[model::SyndicationEntityUrl]) -> String {
+fn expand_links(text: &str, urls: &[model::EntityUrl]) -> String {
     let mut out = text.to_string();
     for entity in urls {
         let Some(expanded) = &entity.expanded_url else {
@@ -279,7 +272,7 @@ fn photo_fallback(media_url_https: String) -> Media {
     }
 }
 
-fn mp4_variants(item: &model::SyndicationMedia) -> Option<(String, Option<String>)> {
+fn mp4_variants(item: &model::MediaEntity) -> Option<(String, Option<String>)> {
     let info = item.video_info.as_ref()?;
     let mut mp4s: Vec<(u64, &str)> = info
         .variants
@@ -333,14 +326,27 @@ impl From<Tweet> for Fetched {
 mod tests {
     use super::*;
 
-    fn fixture(media_details: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({
-            "__typename": "Tweet",
-            "id_str": "861627479294746624",
-            "text": "a & b <c>",
-            "user": { "name": "Display Name", "screen_name": "author_handle" },
-            "possibly_sensitive": true,
-            "mediaDetails": media_details
+    fn payload_with_media(media_json: serde_json::Value) -> Tweet {
+        Tweet::from_payload(model::TweetPayload {
+            id_str: "861627479294746624".into(),
+            text: "a & b <c>".into(),
+            author_name: "Display Name".into(),
+            author_screen_name: "author_handle".into(),
+            possibly_sensitive: true,
+            urls: Vec::new(),
+            media: serde_json::from_value(media_json).unwrap(),
+        })
+    }
+
+    fn text_payload(text: &str, author: &str, urls_json: serde_json::Value) -> Tweet {
+        Tweet::from_payload(model::TweetPayload {
+            id_str: "1".into(),
+            text: text.into(),
+            author_name: author.into(),
+            author_screen_name: "h".into(),
+            possibly_sensitive: false,
+            urls: serde_json::from_value(urls_json).unwrap(),
+            media: Vec::new(),
         })
     }
 
@@ -381,15 +387,11 @@ mod tests {
         // 2060196388252827954) and apostrophes as `&#39;`. Storing it raw and
         // escaping once at caption build avoids the double-escape that would
         // show literal `&gt;`/`&lt;`/`&amp;` in the sent message.
-        let raw = serde_json::json!({
-            "__typename": "Tweet",
-            "id_str": "1",
-            "text": "&gt;^ω^&lt; &amp; more &#39;quoted&#39; https://t.co/abc123",
-            "user": { "name": "O&#39;Brien", "screen_name": "h" },
-            "entities": { "urls": [] },
-            "mediaDetails": []
-        });
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
+        let tweet = text_payload(
+            "&gt;^ω^&lt; &amp; more &#39;quoted&#39; https://t.co/abc123",
+            "O&#39;Brien",
+            serde_json::json!([]),
+        );
         // The appended media short link is stripped, then entities decoded.
         assert_eq!(tweet.text, ">^ω^< & more 'quoted'");
         assert_eq!(tweet.author, "O'Brien");
@@ -421,7 +423,7 @@ mod tests {
 
     #[test]
     fn syndication_json_converts_to_fetched() {
-        let raw = fixture(serde_json::json!([
+        let tweet = payload_with_media(serde_json::json!([
             { "type": "photo", "media_url_https": "https://pbs.twimg.com/media/photo.jpg" },
             {
                 "type": "video",
@@ -434,7 +436,6 @@ mod tests {
                 }
             }
         ]));
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
         let fetched: Fetched = tweet.into();
         assert_eq!(
             fetched.source_url,
@@ -475,7 +476,7 @@ mod tests {
 
     #[test]
     fn syndication_gif_maps_to_animated() {
-        let raw = fixture(serde_json::json!([
+        let tweet = payload_with_media(serde_json::json!([
             {
                 "type": "animated_gif",
                 "media_url_https": "https://pbs.twimg.com/g.jpg",
@@ -484,13 +485,12 @@ mod tests {
                 }
             }
         ]));
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
         assert!(matches!(&tweet.media[0], Media::Animated { .. }));
     }
 
     #[test]
     fn mp4_variant_picks_highest_bitrate_and_missing_mp4_falls_back_to_image() {
-        let raw = fixture(serde_json::json!([
+        let tweet = payload_with_media(serde_json::json!([
             {
                 "type": "video",
                 "media_url_https": "https://pbs.twimg.com/thumb.jpg",
@@ -513,7 +513,6 @@ mod tests {
                 }
             }
         ]));
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
         assert_eq!(tweet.media.len(), 2);
         assert!(matches!(
             &tweet.media[0],
@@ -527,14 +526,13 @@ mod tests {
             Some("https://video.twimg.com/mid.mp4")
         );
         // Single MP4 variant has no fallback_url.
-        let single = fixture(serde_json::json!([{
+        let single_tweet = payload_with_media(serde_json::json!([{
             "type": "video",
             "media_url_https": "https://pbs.twimg.com/thumb.jpg",
             "video_info": {
                 "variants": [{ "bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/only.mp4" }]
             }
         }]));
-        let single_tweet = Tweet::from_syndication_value(single).unwrap();
         assert_eq!(single_tweet.media[0].smaller_url(), None);
         assert!(matches!(
             &tweet.media[1],
@@ -560,14 +558,7 @@ mod tests {
                 "妄想𝑨𝒅𝒅𝒊𝒄𝒕𝒊𝒐𝒏…🩷💚❤️\n#ゼンゼロ　#zzzero",
             ),
         ] {
-            let raw = serde_json::json!({
-                "__typename": "Tweet",
-                "id_str": "1",
-                "text": text,
-                "user": { "name": "N", "screen_name": "h" },
-                "mediaDetails": []
-            });
-            let tweet = Tweet::from_syndication_value(raw).unwrap();
+            let tweet = text_payload(text, "N", serde_json::json!([]));
             assert_eq!(tweet.text, visible, "left a partial link in {text:?}");
             assert!(!tweet.caption().contains("t.co"), "{text:?}");
         }
@@ -578,21 +569,15 @@ mod tests {
         // Real FloodSocial shape: the user's own link is a t.co short link in
         // the text; the entity mapping expands it, the trailing media short
         // link is stripped.
-        let raw = serde_json::json!({
-            "__typename": "Tweet",
-            "id_str": "1",
-            "text": "Test Tweet with @mentionThis $twtr https://t.co/RzmrQ6wAzD #hashtag https://t.co/9r69akA484",
-            "user": { "name": "N", "screen_name": "h" },
-            "entities": {
-                "urls": [{
-                    "url": "https://t.co/RzmrQ6wAzD",
-                    "expanded_url": "http://bit.ly/2pUk4be",
-                    "display_url": "bit.ly/2pUk4be"
-                }]
-            },
-            "mediaDetails": []
-        });
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
+        let tweet = text_payload(
+            "Test Tweet with @mentionThis $twtr https://t.co/RzmrQ6wAzD #hashtag https://t.co/9r69akA484",
+            "N",
+            serde_json::json!([{
+                "url": "https://t.co/RzmrQ6wAzD",
+                "expanded_url": "http://bit.ly/2pUk4be",
+                "display_url": "bit.ly/2pUk4be"
+            }]),
+        );
         assert_eq!(
             tweet.text,
             "Test Tweet with @mentionThis $twtr http://bit.ly/2pUk4be #hashtag"
@@ -604,14 +589,11 @@ mod tests {
     fn syndication_text_strips_unmapped_short_links() {
         // FxEmbed parity: short links without an entity mapping (appended
         // media link, embedded unmapped links) are stripped, not kept.
-        let raw = serde_json::json!({
-            "__typename": "Tweet",
-            "id_str": "1",
-            "text": "check https://t.co/abc123 #tag https://t.co/def456",
-            "user": { "name": "N", "screen_name": "h" },
-            "mediaDetails": []
-        });
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
+        let tweet = text_payload(
+            "check https://t.co/abc123 #tag https://t.co/def456",
+            "N",
+            serde_json::json!([]),
+        );
         assert_eq!(tweet.text, "check #tag");
     }
 
@@ -620,21 +602,15 @@ mod tests {
         // FxEmbed parity: a mapped link expanding to an internal
         // x.com/i/web/status/... page (reply/quote plumbing) is removed
         // instead of being shown.
-        let raw = serde_json::json!({
-            "__typename": "Tweet",
-            "id_str": "1",
-            "text": "see https://t.co/xyz1234567 for context",
-            "user": { "name": "N", "screen_name": "h" },
-            "entities": {
-                "urls": [{
-                    "url": "https://t.co/xyz1234567",
-                    "expanded_url": "https://x.com/i/web/status/9876543210",
-                    "display_url": "x.com/i/web/status/9876543210"
-                }]
-            },
-            "mediaDetails": []
-        });
-        let tweet = Tweet::from_syndication_value(raw).unwrap();
+        let tweet = text_payload(
+            "see https://t.co/xyz1234567 for context",
+            "N",
+            serde_json::json!([{
+                "url": "https://t.co/xyz1234567",
+                "expanded_url": "https://x.com/i/web/status/9876543210",
+                "display_url": "x.com/i/web/status/9876543210"
+            }]),
+        );
         assert_eq!(tweet.text, "see  for context");
         assert!(!tweet.caption().contains("t.co"));
     }
