@@ -36,7 +36,6 @@ pub(crate) use ffmpeg::{
     EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, escape_concat_path, ffmpeg_missing,
     ffmpeg_threads_arg, probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
 };
-pub use pixiv::PixivError;
 
 /// The result of fetching a post: canonical URL, HTML caption, the post's
 /// title and body, media list and spoiler flag. Produced by [`fetch`].

@@ -608,7 +608,6 @@ fn fetch_error_log_level(err: &x_media::site::FetchError) -> log::Level {
         FetchError::Blocked
         | FetchError::MediaPrep(_)
         | FetchError::Json(_)
-        | FetchError::Pixiv(_)
         | FetchError::Site { .. }
         | FetchError::Io(_) => log::Level::Error,
     }

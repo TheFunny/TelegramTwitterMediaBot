@@ -1,6 +1,6 @@
 use super::model::{IllustrationModel, ImageUrlsModel};
 use crate::media::Media;
-use crate::site::{FetchError, Fetched, PixivError, Site, SiteFuture};
+use crate::site::{FetchError, Fetched, Site, SiteFuture};
 use html_escape::{encode_double_quoted_attribute, encode_text};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -48,10 +48,6 @@ impl Site for PixivSite {
         Box::pin(async move { fetch_from_url(url).await })
     }
 
-    fn is_retryable(&self, err: &FetchError) -> bool {
-        is_retryable(err)
-    }
-
     fn media_headers(&self, url: &str) -> Option<Vec<(&'static str, String)>> {
         media_headers(url)
     }
@@ -65,7 +61,7 @@ impl Site for PixivSite {
     }
 
     fn validate(&self) -> SiteFuture<'static, (), String> {
-        Box::pin(async { startup_validation(super::api::validate().await) })
+        Box::pin(async { startup_validation(super::api::validate().await, super::api::disable) })
     }
 }
 
@@ -73,15 +69,19 @@ impl Site for PixivSite {
 /// disables pixiv only for a rejected credential. A bad *moment* — a 5xx or a
 /// network error while the container comes up — must not disable it: disabling
 /// on any error turned every later pixiv link into "support is disabled".
-/// Separate from the network call so the decision is testable.
-fn startup_validation(result: Result<(), PixivError>) -> Result<(), String> {
+/// Takes `disable` as a callback so tests can verify both branches without
+/// mutating the process-wide flag.
+fn startup_validation(
+    result: Result<(), FetchError>,
+    disable: impl FnOnce(),
+) -> Result<(), String> {
     match result {
         Ok(()) => Ok(()),
-        Err(e) if pixiv_error_is_retryable(&e) => {
+        Err(e) if PixivSite.is_retryable(&e) => {
             Err(format!("{e} (transient — pixiv stays enabled)"))
         }
         Err(e) => {
-            super::api::disable();
+            disable();
             Err(format!("{e}"))
         }
     }
@@ -103,33 +103,6 @@ pub fn cache_key(url: &str) -> Option<String> {
     PATTERN
         .captures(url)
         .map(|caps| format!("pixiv:{}", &caps[1]))
-}
-
-/// Pixiv's fetch-retry policy: transient classes only — network errors and
-/// HTTP 429/5xx. Permanent 4xx (bad/expired token, forbidden, not found),
-/// API/auth errors, unparseable bodies and missing auth are not retried.
-pub fn is_retryable(err: &FetchError) -> bool {
-    match err {
-        FetchError::Http(_)
-        | FetchError::Transient(_)
-        | FetchError::RiskControl { .. }
-        | FetchError::RateLimited { .. } => true,
-        FetchError::Pixiv(e) => pixiv_error_is_retryable(e),
-        _ => false,
-    }
-}
-
-/// The pixiv-specific half of the retry policy, shared with startup
-/// validation: a bad moment (429/5xx, a network error) is retryable, a
-/// rejected credential is not.
-fn pixiv_error_is_retryable(err: &PixivError) -> bool {
-    match err {
-        PixivError::Http(_) | PixivError::Transient(_) => true,
-        PixivError::Status(code) if *code == 429 || *code >= 500 => true,
-        PixivError::Status(_) | PixivError::Api(_) | PixivError::Json(_) | PixivError::NoAuth => {
-            false
-        }
-    }
 }
 
 /// pximg.net is hotlink-protected: downloads must carry the pixiv Referer.
@@ -461,65 +434,59 @@ mod tests {
     }
 
     #[test]
-    fn startup_validation_keeps_the_site_enabled_on_a_bad_moment() {
-        use super::super::api;
-
-        // The startup decision, not the retry policy: a 5xx/429 while the
-        // container comes up must leave pixiv enabled and say so in the message
-        // the admin gets. The rejected-credential half is not exercised here —
-        // it calls `disable()`, a process-wide flag with no reset, so a test
-        // touching it would order-couple every other pixiv test (the predicate
-        // it keys on is covered by the table below).
+    fn startup_validation_disables_only_on_permanent_failure() {
         for err in [
-            PixivError::Status(429),
-            PixivError::Status(503),
-            PixivError::Transient("frame zip download failed: transient".into()),
+            FetchError::RateLimited {
+                site: "pixiv",
+                retry_after_secs: 30,
+            },
+            FetchError::Transient("pixiv status 503".into()),
+            FetchError::Transient("frame zip download failed: transient".into()),
         ] {
-            let enabled_before = api::enabled();
-            let message = startup_validation(Err(err)).unwrap_err();
+            let mut disabled = false;
+            let message = startup_validation(Err(err), || disabled = true).unwrap_err();
             assert!(message.contains("stays enabled"), "{message}");
-            assert_eq!(
-                api::enabled(),
-                enabled_before,
-                "a bad moment must not disable the site"
-            );
+            assert!(!disabled, "a bad moment must not disable the site");
         }
-        assert!(startup_validation(Ok(())).is_ok());
+
+        for err in [
+            FetchError::Blocked,
+            FetchError::Site {
+                site: "pixiv",
+                error: "invalid_grant".into(),
+            },
+            FetchError::Disabled { site: "pixiv" },
+        ] {
+            let mut disabled = false;
+            let message = startup_validation(Err(err), || disabled = true).unwrap_err();
+            assert!(!message.contains("stays enabled"), "{message}");
+            assert!(disabled, "a permanent failure must disable the site");
+        }
+
+        let mut disabled = false;
+        assert!(startup_validation(Ok(()), || disabled = true).is_ok());
+        assert!(!disabled);
     }
 
     #[test]
     fn is_retryable_classifies_transient_and_permanent() {
-        // Transient: network errors, explicit transient, pixiv 429/5xx, and a
-        // failed media download (the frame zip's own bad moment).
-        assert!(is_retryable(&FetchError::Transient("429".into())));
-        assert!(is_retryable(&FetchError::RateLimited {
+        assert!(PixivSite.is_retryable(&FetchError::Transient("429".into())));
+        assert!(PixivSite.is_retryable(&FetchError::RateLimited {
             site: "pixiv",
-            retry_after_secs: 30
+            retry_after_secs: 30,
         }));
-        assert!(is_retryable(&FetchError::Pixiv(PixivError::Status(429))));
-        assert!(is_retryable(&FetchError::Pixiv(PixivError::Status(500))));
-        assert!(is_retryable(&FetchError::Pixiv(PixivError::Status(503))));
-        assert!(is_retryable(&FetchError::Pixiv(PixivError::Transient(
-            "frame zip download failed: transient: media status 429".into()
-        ))));
-        // Permanent: pixiv 4xx (bad/expired token, forbidden, not found),
-        // api/auth errors, unparseable bodies, not-found/blocked/sensitive.
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Status(400))));
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Status(401))));
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Status(403))));
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Status(404))));
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Api(
-            "invalid_grant".into()
-        ))));
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::NoAuth)));
+        assert!(!PixivSite.is_retryable(&FetchError::NotFound));
+        assert!(!PixivSite.is_retryable(&FetchError::Blocked));
+        assert!(!PixivSite.is_retryable(&FetchError::Sensitive));
+        assert!(!PixivSite.is_retryable(&FetchError::TooLarge));
+        assert!(!PixivSite.is_retryable(&FetchError::MediaPrep("encode".into())));
+        assert!(!PixivSite.is_retryable(&FetchError::Disabled { site: "pixiv" }));
+        assert!(!PixivSite.is_retryable(&FetchError::Site {
+            site: "pixiv",
+            error: "invalid_grant".into(),
+        }));
         let json_err = serde_json::from_str::<serde_json::Value>("x").unwrap_err();
-        assert!(!is_retryable(&FetchError::Pixiv(PixivError::Json(
-            json_err
-        ))));
-        assert!(!is_retryable(&FetchError::NotFound));
-        assert!(!is_retryable(&FetchError::Blocked));
-        assert!(!is_retryable(&FetchError::Sensitive));
-        assert!(!is_retryable(&FetchError::TooLarge));
+        assert!(!PixivSite.is_retryable(&FetchError::Json(json_err)));
     }
 
     #[test]

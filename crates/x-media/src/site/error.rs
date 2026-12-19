@@ -1,7 +1,6 @@
 //! Fetch error types and HTTP status classification shared by all site
 //! adapters and media downloads.
 
-use super::pixiv::PixivError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -10,13 +9,9 @@ pub enum FetchError {
     Http(#[from] reqwest::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("pixiv error: {0}")]
-    Pixiv(#[from] PixivError),
-    /// A site-specific error from a site that keeps its own error type.
-    /// Permanent by default (sites that need retryable site errors convert
-    /// them to [`FetchError::Http`] / [`FetchError::Transient`] before
-    /// returning). Pixiv predates this and keeps the dedicated
-    /// [`FetchError::Pixiv`] variant.
+    /// A site-specific error (permanent by default; retryable errors use
+    /// [`FetchError::Http`] / [`FetchError::Transient`] /
+    /// [`FetchError::RateLimited`] / [`FetchError::RiskControl`]).
     #[error("{site} error: {error}")]
     Site {
         site: &'static str,

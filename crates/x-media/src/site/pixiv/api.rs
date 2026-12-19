@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
-use thiserror::Error;
 
 const AUTH_TOKEN_URL: &str = "https://oauth.secure.pixiv.net/auth/token";
 const APP_API_URL: &str = "https://app-api.pixiv.net";
@@ -38,35 +37,10 @@ fn check_ugoira_archive_size(entries: usize, unpacked: u64) -> Result<(), &'stat
     Ok(())
 }
 
-#[derive(Debug, Error)]
-pub enum PixivError {
-    /// No refresh token available (PIXIV_REFRESH_TOKEN unset).
-    #[error("pixiv: no authentication")]
-    NoAuth,
-    #[error("pixiv http error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("pixiv json error: {0}")]
-    Json(#[from] serde_json::Error),
-    /// Non-2xx HTTP status from the app API. The code lets [`crate::site::fetch`]
-    /// retry only transient classes (429 / 5xx) instead of burning attempts on
-    /// permanent 4xx (bad token, forbidden, not found).
-    #[error("pixiv status {0}")]
-    Status(u16),
-    #[error("pixiv api error: {0}")]
-    Api(String),
-    /// A bad moment while preparing media: a transient download status
-    /// (429 / 5xx), a stalled transfer or a temp-file write failure. A retry
-    /// can change the answer, so the pixiv retry policy re-fetches these.
-    #[error("transient pixiv error: {0}")]
-    Transient(String),
-}
-
-fn map_response_error(error: FetchError) -> PixivError {
-    match error {
-        FetchError::Http(e) => PixivError::Http(e),
-        FetchError::Transient(message) => PixivError::Transient(message),
-        FetchError::RateLimited { .. } => PixivError::Transient("rate limited".into()),
-        other => PixivError::Api(other.to_string()),
+fn pixiv_api_error(message: impl Into<String>) -> FetchError {
+    FetchError::Site {
+        site: "pixiv",
+        error: message.into().into(),
     }
 }
 
@@ -84,13 +58,6 @@ fn extract_api_error(json: &serde_json::Value, fallback: &str) -> String {
     .find(|s| !s.is_empty())
     .unwrap_or(fallback)
     .to_string()
-}
-
-fn map_detail_error(err: PixivError) -> FetchError {
-    match err {
-        PixivError::Status(404 | 410) => FetchError::NotFound,
-        other => FetchError::Pixiv(other),
-    }
 }
 
 const TARGET_UGOIRA_BYTES: u64 = 45 * 1024 * 1024;
@@ -219,7 +186,7 @@ impl PixivAPI {
 
     /// Returns a valid access token, exchanging the refresh token when none
     /// is cached or it has expired.
-    pub async fn get_access_token(&self) -> Result<String, PixivError> {
+    pub async fn get_access_token(&self) -> Result<String, FetchError> {
         let mut guard = self.access_token.lock().await;
         if let Some((token, expires_at)) = guard.as_ref()
             && *expires_at > SystemTime::now()
@@ -239,15 +206,13 @@ impl PixivAPI {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(PixivError::Status(response.status().as_u16()));
+            return Err(crate::site::status_error("pixiv", &response));
         }
-        let json: serde_json::Value = crate::site::response_json(response, "pixiv")
-            .await
-            .map_err(map_response_error)?;
+        let json: serde_json::Value = crate::site::response_json(response, "pixiv").await?;
         let access_token = json
             .get("access_token")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PixivError::Api(extract_api_error(&json, "invalid token response")))?
+            .ok_or_else(|| pixiv_api_error(extract_api_error(&json, "invalid token response")))?
             .to_string();
         let expires_in = json
             .get("expires_in")
@@ -260,7 +225,7 @@ impl PixivAPI {
         Ok(access_token)
     }
 
-    async fn authed_get(&self, url: &str) -> Result<reqwest::Response, PixivError> {
+    async fn authed_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
         let send_once = |token: &str| {
             crate::site::CLIENT
                 .get(url)
@@ -281,20 +246,18 @@ impl PixivAPI {
     }
 
     /// Fetches illust detail from the app API.
-    pub async fn illust_detail(&self, illust_id: u64) -> Result<IllustrationModel, PixivError> {
+    pub async fn illust_detail(&self, illust_id: u64) -> Result<IllustrationModel, FetchError> {
         let response = self
             .authed_get(&format!(
                 "{APP_API_URL}/v1/illust/detail?illust_id={illust_id}"
             ))
             .await?;
         if !response.status().is_success() {
-            return Err(PixivError::Status(response.status().as_u16()));
+            return Err(crate::site::status_error("pixiv", &response));
         }
-        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv")
-            .await
-            .map_err(map_response_error)?;
+        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv").await?;
         if json.get("error").is_some() {
-            return Err(PixivError::Api(extract_api_error(
+            return Err(pixiv_api_error(extract_api_error(
                 &json,
                 "illust detail failed",
             )));
@@ -302,15 +265,12 @@ impl PixivAPI {
         let illust = json
             .get_mut("illust")
             .map(serde_json::Value::take)
-            .ok_or_else(|| PixivError::Api("missing illust in response".to_string()))?;
+            .ok_or_else(|| pixiv_api_error("missing illust in response"))?;
         Ok(serde_json::from_value(illust)?)
     }
 
     pub async fn fetch(&self, illust_id: u64) -> Result<Illustration, FetchError> {
-        let model = self
-            .illust_detail(illust_id)
-            .await
-            .map_err(map_detail_error)?;
+        let model = self.illust_detail(illust_id).await?;
         let mut illustration = Illustration::from_model(&model);
         if model.r#type == "ugoira" {
             // Real ugoira support: download the frame zip and encode an MP4.
@@ -331,7 +291,7 @@ impl PixivAPI {
                 Ok(None) => {}
                 Err(e) => {
                     log::error!("ugoira encode failed for [key=pixiv:{illust_id}]: {e}");
-                    return Err(FetchError::Pixiv(e));
+                    return Err(e);
                 }
             }
         }
@@ -339,20 +299,18 @@ impl PixivAPI {
     }
 
     /// Fetches ugoira metadata (frame zip + frame delays) from the app API.
-    pub async fn ugoira_metadata(&self, illust_id: u64) -> Result<UgoiraMetadataModel, PixivError> {
+    pub async fn ugoira_metadata(&self, illust_id: u64) -> Result<UgoiraMetadataModel, FetchError> {
         let response = self
             .authed_get(&format!(
                 "{APP_API_URL}/v1/ugoira/metadata?illust_id={illust_id}"
             ))
             .await?;
         if !response.status().is_success() {
-            return Err(PixivError::Status(response.status().as_u16()));
+            return Err(crate::site::status_error("pixiv", &response));
         }
-        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv")
-            .await
-            .map_err(map_response_error)?;
+        let mut json: serde_json::Value = crate::site::response_json(response, "pixiv").await?;
         if json.get("error").is_some() {
-            return Err(PixivError::Api(extract_api_error(
+            return Err(pixiv_api_error(extract_api_error(
                 &json,
                 "ugoira metadata failed",
             )));
@@ -360,7 +318,7 @@ impl PixivAPI {
         let metadata = json
             .get_mut("ugoira_metadata")
             .map(serde_json::Value::take)
-            .ok_or_else(|| PixivError::Api("missing ugoira_metadata".to_string()))?;
+            .ok_or_else(|| pixiv_api_error("missing ugoira_metadata"))?;
         Ok(serde_json::from_value(metadata)?)
     }
 
@@ -370,7 +328,7 @@ impl PixivAPI {
     async fn ugoira_video(
         &self,
         illust_id: u64,
-    ) -> Result<Option<(String, tempfile::TempDir)>, PixivError> {
+    ) -> Result<Option<(String, tempfile::TempDir)>, FetchError> {
         if crate::site::ffmpeg_missing() {
             return Ok(None);
         }
@@ -379,7 +337,7 @@ impl PixivAPI {
             return Ok(None);
         }
         check_ugoira_archive_size(metadata.frames.len(), 0)
-            .map_err(|e| PixivError::Api(e.to_string()))?;
+            .map_err(|e| FetchError::MediaPrep(e.to_string()))?;
         let zip_url = metadata
             .zip_url
             .clone()
@@ -393,18 +351,16 @@ impl PixivAPI {
         let zip_file = crate::site::download_to_temp_file(&zip_url, ".zip", 512 * 1024 * 1024)
             .await
             .map_err(|e| match e {
-                FetchError::Http(e) => PixivError::Http(e),
-                // A bad moment (429/5xx, a stalled transfer, a temp-file
-                // write failure) must stay retryable: folding it into Api
-                // made one hiccup permanently fail the whole ugoira post,
-                // while the bot's own upload downloads retry the same
-                // classes.
-                transient @ (FetchError::Transient(_)
-                | FetchError::RateLimited { .. }
-                | FetchError::Io(_)) => {
-                    PixivError::Transient(format!("frame zip download failed: {transient}"))
+                // Keep transient transport / rate-limit / temp-write hiccups
+                // retryable (preserving Retry-After on 429).
+                e @ (FetchError::Http(_) | FetchError::RateLimited { .. }) => e,
+                FetchError::Transient(msg) => {
+                    FetchError::Transient(format!("frame zip download failed: {msg}"))
                 }
-                other => PixivError::Api(format!("frame zip download failed: {other}")),
+                FetchError::Io(io) => {
+                    FetchError::Transient(format!("frame zip download failed: {io}"))
+                }
+                other => FetchError::MediaPrep(format!("frame zip download failed: {other}")),
             })?;
         let frames = metadata.frames;
         let duration_secs = ugoira_duration_secs(&frames);
@@ -488,12 +444,14 @@ impl PixivAPI {
         .await
         .map_err(|e| {
             log::error!("ugoira unzip worker panicked for [key=pixiv:{illust_id}]: {e}");
-            PixivError::Api(format!("ugoira worker failed: {e}"))
+            FetchError::MediaPrep(format!("ugoira worker failed: {e}"))
         })?;
         let (frames_dir, out_dir, list_path) = match unpacked {
             Ok(tuple) => tuple,
             Err(message) => {
-                return Err(PixivError::Api(format!("ugoira encode failed: {message}")));
+                return Err(FetchError::MediaPrep(format!(
+                    "ugoira encode failed: {message}"
+                )));
             }
         };
         let encode_result: Result<String, String> = async {
@@ -572,7 +530,9 @@ impl PixivAPI {
         let _ = tokio::task::spawn_blocking(move || drop(frames_dir)).await;
         match encode_result {
             Ok(output_str) => Ok(Some((output_str, out_dir))),
-            Err(message) => Err(PixivError::Api(format!("ugoira encode failed: {message}"))),
+            Err(message) => Err(FetchError::MediaPrep(format!(
+                "ugoira encode failed: {message}"
+            ))),
         }
     }
 }
@@ -610,9 +570,9 @@ pub fn disable() {
 
 /// Clears any cached token, re-exchanges `PIXIV_REFRESH_TOKEN`, and re-enables
 /// Pixiv on success.
-pub async fn recheck() -> Result<(), PixivError> {
+pub async fn recheck() -> Result<(), FetchError> {
     let Some(client) = PIXIV_CLIENT.as_ref() else {
-        return Err(PixivError::NoAuth);
+        return Err(FetchError::Disabled { site: "pixiv" });
     };
     *client.access_token.lock().await = None;
     client.get_access_token().await?;
@@ -623,9 +583,9 @@ pub async fn recheck() -> Result<(), PixivError> {
 /// Forces the refresh-token → access-token exchange now, surfacing invalid
 /// tokens and network errors. Called once at bot startup; on failure the bot
 /// calls [`disable`].
-pub async fn validate() -> Result<(), PixivError> {
+pub async fn validate() -> Result<(), FetchError> {
     match PIXIV_CLIENT.as_ref() {
-        None => Err(PixivError::NoAuth),
+        None => Err(FetchError::Disabled { site: "pixiv" }),
         Some(client) => {
             client.get_access_token().await?;
             Ok(())
@@ -637,7 +597,7 @@ pub async fn fetch(illust_id: u64) -> Result<Illustration, FetchError> {
     let client = PIXIV_CLIENT
         .as_ref()
         .filter(|_| enabled())
-        .ok_or(FetchError::Pixiv(PixivError::NoAuth))?;
+        .ok_or(FetchError::Disabled { site: "pixiv" })?;
     client.fetch(illust_id).await
 }
 
@@ -668,16 +628,7 @@ mod tests {
         dotenv().ok();
         let client = PixivAPI::new("bogus_token_for_testing".to_string());
         let result = client.get_access_token().await;
-        assert!(
-            matches!(result, Err(PixivError::Status(code)) if (400..500).contains(&code)),
-            "got {result:?}"
-        );
-    }
-
-    #[test]
-    fn response_read_transport_errors_stay_retryable() {
-        let mapped = map_response_error(FetchError::Transient("reset".into()));
-        assert!(matches!(mapped, PixivError::Transient(_)));
+        assert!(matches!(result, Err(FetchError::Blocked)), "got {result:?}");
     }
 
     #[test]
@@ -806,22 +757,6 @@ mod tests {
         assert_eq!(trim_token(Some("abc\r\n".into())).as_deref(), Some("abc"));
         assert_eq!(trim_token(Some("  \r\n ".into())), None);
         assert_eq!(trim_token(None), None);
-    }
-
-    #[test]
-    fn status_404_maps_to_not_found() {
-        assert!(matches!(
-            map_detail_error(PixivError::Status(404)),
-            FetchError::NotFound
-        ));
-        assert!(matches!(
-            map_detail_error(PixivError::Status(410)),
-            FetchError::NotFound
-        ));
-        assert!(matches!(
-            map_detail_error(PixivError::Status(403)),
-            FetchError::Pixiv(PixivError::Status(403))
-        ));
     }
 
     #[test]
