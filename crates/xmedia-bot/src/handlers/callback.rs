@@ -261,7 +261,7 @@ async fn handle_forward(
         }) => {
             let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
             if queued {
-                log::info!(
+                log::warn!(
                     "forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
                 );
                 (
@@ -282,7 +282,8 @@ async fn handle_forward(
         }
         Err(send::SendError::Permanent { message, task }) => {
             log::error!(
-                "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {message}"
+                "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
+                super::log_escape(&message)
             );
             // `forward_offset` is where the failed batch began, so a non-zero
             // offset means earlier messages already reached the channel.

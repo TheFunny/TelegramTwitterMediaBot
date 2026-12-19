@@ -269,7 +269,10 @@ pub(crate) async fn notify_failure(
         .send_message(ChatId(chat_id), message.to_string(), reply_to, None)
         .await
     {
-        log::error!("failed to notify about failed task chat={chat_id}: {e}");
+        log::error!(
+            "failed to notify about failed task chat={chat_id}: {}",
+            crate::handlers::log_escape(&e.to_string())
+        );
     }
 }
 
@@ -373,8 +376,9 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             }
             Err(e) => {
                 log::error!(
-                    "failed to send edit prompt chat={chat_id} [key={}]: {e}",
-                    log_key(source_url)
+                    "failed to send edit prompt chat={chat_id} [key={}]: {}",
+                    log_key(source_url),
+                    crate::handlers::log_escape(&e.to_string())
                 );
                 // Nothing is forwarded until the prompt is confirmed, so a
                 // prompt that never arrived means this post is never forwarded.
@@ -393,11 +397,8 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
     }
 
     if let Some(channel_id) = forward_channel_id {
-        log::info!(
-            "forwarding {} message(s) to channel {channel_id} from chat {chat_id} [key={}]",
-            message_ids.len(),
-            log_key(source_url)
-        );
+        let count = message_ids.len();
+        let key = log_key(source_url);
         let forward_task = Task::ForwardMessages {
             from_chat_id: chat_id,
             to_chat_id: channel_id,
@@ -408,7 +409,11 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             locale: Some(locale),
         };
         match forward_messages(ctx, &forward_task).await {
-            Ok(()) => {}
+            Ok(()) => {
+                log::info!(
+                    "forwarded {count} message(s) chat={chat_id} channel={channel_id} [key={key}]"
+                );
+            }
             Err(SendError::Retryable {
                 delay_seconds,
                 task,
@@ -417,8 +422,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 // cannot be queued, say so rather than going quiet.
                 if enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
                     log::warn!(
-                        "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={}]",
-                        log_key(source_url)
+                        "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
                     );
                 } else {
                     let reason = crate::tr!(locale, "send.retry_not_queued_reason");
@@ -433,8 +437,7 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             }
             Err(SendError::Permanent { message, .. }) => {
                 log::error!(
-                    "auto-forward failed permanently chat={chat_id} channel={channel_id} [key={}]: {}",
-                    log_key(source_url),
+                    "auto-forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
                     crate::handlers::log_escape(&message)
                 );
                 notify_failure(
@@ -550,6 +553,7 @@ pub(crate) async fn handle_task(
         Task::ForwardMessages {
             from_chat_id,
             to_chat_id,
+            ref message_ids,
             ..
         } => {
             // The copy *is* the side effect here, so it is the thing to gate:
@@ -560,7 +564,14 @@ pub(crate) async fn handle_task(
                 );
                 return Ok(());
             }
-            forward_messages(ctx, &task).await.map_err(QueueError::from)
+            let count = message_ids.len();
+            forward_messages(ctx, &task)
+                .await
+                .map_err(QueueError::from)?;
+            log::info!(
+                "forwarded {count} message(s) via retry chat={from_chat_id} channel={to_chat_id}"
+            );
+            Ok(())
         }
     }
 }

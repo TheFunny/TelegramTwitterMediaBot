@@ -303,7 +303,7 @@ async fn graceful_shutdown(
     stop_tx: watch::Sender<bool>,
     queue_bootstrap: tokio::task::JoinHandle<()>,
 ) {
-    log::info!("Stopping bot");
+    log::info!("stopping bot");
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     let shutdown = async {
         QUEUE_STATE.store(QUEUE_STATE_STOPPED, Ordering::Relaxed);
@@ -319,7 +319,7 @@ async fn graceful_shutdown(
     {
         log::warn!("graceful shutdown timed out after {SHUTDOWN_TIMEOUT:?}; exiting");
     } else {
-        log::info!("Bot stopped");
+        log::info!("bot stopped");
     }
 }
 
@@ -327,7 +327,7 @@ async fn graceful_shutdown(
 async fn main() {
     dotenv().ok();
     let log_filter = init_logging();
-    log::info!("Starting bot");
+    log::info!("starting bot");
 
     // Temp media (downloaded files, ugoira/remux dirs) is cleaned up by
     // `TempDir`/`NamedTempFile` on drop — which a killed process never runs.
@@ -458,8 +458,19 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
                 )
                 .await
             {
-                log::info!(
-                    "edit-expiry sweep: prompt message gone chat={chat_id} prompt={prompt_message_id}: {e}"
+                let err_text = e.to_string();
+                let level = if err_text
+                    .to_ascii_lowercase()
+                    .contains("message to edit not found")
+                {
+                    log::Level::Debug
+                } else {
+                    log::Level::Warn
+                };
+                log::log!(
+                    level,
+                    "edit-expiry sweep: failed to edit prompt chat={chat_id} prompt={prompt_message_id}: {}",
+                    crate::handlers::log_escape(&err_text)
                 );
             }
         }

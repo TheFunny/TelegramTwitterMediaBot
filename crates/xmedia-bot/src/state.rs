@@ -113,14 +113,14 @@ impl ChatStore {
             })
             .await
             .map_err(|e| {
-                log::warn!("chat_state read failed: {e}");
+                log::warn!("chat_state read failed chat={chat_id}: {e}");
             })?;
         let payload = payload.unwrap_or_default();
         let mut data = if payload.is_empty() {
             ChatData::default()
         } else {
             serde_json::from_str(&payload).map_err(|e| {
-                log::warn!("chat_state payload is invalid: {e}");
+                log::warn!("chat_state payload is invalid chat={chat_id}: {e}");
             })?
         };
         for (prompt_id, entry_json) in edit_rows {
@@ -128,7 +128,9 @@ impl ChatStore {
                 Ok(entry) => {
                     data.edit_message.insert(prompt_id, entry);
                 }
-                Err(e) => log::warn!("edit_messages row ({chat_id}, {prompt_id}) invalid: {e}"),
+                Err(e) => {
+                    log::warn!("edit_messages row invalid chat={chat_id} prompt={prompt_id}: {e}")
+                }
             }
         }
         // Only fill a miss: an unconditional insert would let this (possibly

@@ -159,17 +159,19 @@ async fn apply_caption_edit(
                 {
                     attempt = 1;
                     log::debug!(
-                        "caption edit failed chat={} msg={} ({reason}), retrying once",
+                        "caption edit failed chat={} msg={} ({}), retrying once",
                         chat_id.0,
-                        message_id.0
+                        message_id.0,
+                        log_escape(&reason)
                     );
                     tokio::time::sleep(std::time::Duration::from_secs_f64(delay_seconds)).await;
                     continue;
                 }
                 log::error!(
-                    "edit_message_caption failed chat={} msg={}: {reason}",
+                    "edit_message_caption failed chat={} msg={}: {}",
                     chat_id.0,
-                    message_id.0
+                    message_id.0,
+                    log_escape(&reason)
                 );
                 return EditOutcome::Failed(reason);
             }

@@ -100,14 +100,16 @@ where
         Ok(tweet) => Ok(tweet),
         Err(err) if should_fallback_to_auth(&err) => {
             if auth_enabled {
-                log::debug!("twitter guest fetch failed for {id} ({err}); falling back to auth");
+                log::debug!(
+                    "twitter guest fetch failed for [key=twitter:{id}] ({err}); falling back to auth"
+                );
                 match auth_fetch(id).await {
                     Ok(tweet) => Ok(tweet),
                     // Preserve auth's own error class (deleted/tombstoned,
                     // expired token -> Blocked, rate-limited -> retryable).
                     Err(auth_err) => {
                         log::warn!(
-                            "twitter auth fallback failed for {id} (guest: {err}): {auth_err}"
+                            "twitter auth fallback failed for [key=twitter:{id}] (guest: {err}): {auth_err}"
                         );
                         Err(auth_err)
                     }
@@ -115,11 +117,11 @@ where
             } else {
                 if matches!(err, FetchError::Sensitive) {
                     log::debug!(
-                        "tweet {id} is sensitive; set TWITTER_AUTH_TOKEN to fetch NSFW media"
+                        "tweet [key=twitter:{id}] is sensitive; set TWITTER_AUTH_TOKEN to fetch NSFW media"
                     );
                 } else {
                     log::debug!(
-                        "twitter guest fetch failed for {id} ({err}); set TWITTER_AUTH_TOKEN to enable authenticated fallback"
+                        "twitter guest fetch failed for [key=twitter:{id}] ({err}); set TWITTER_AUTH_TOKEN to enable authenticated fallback"
                     );
                 }
                 Err(err)

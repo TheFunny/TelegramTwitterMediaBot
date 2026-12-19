@@ -131,7 +131,7 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     // 404/410 = gone (permanent); 429/5xx = transient and retried by fetch.
     let status = response.status();
     if !status.is_success() {
-        log::warn!("twitter auth fetch {id}: HTTP {status}");
+        log::warn!("twitter auth fetch [key=twitter:{id}]: HTTP {status}");
         return Err(crate::site::status_error("twitter auth", &response));
     }
     let text = crate::site::response_text(response, "twitter auth").await?;
@@ -199,7 +199,7 @@ fn parse_tweet_result(json: &Value, id: &str) -> Result<Value, FetchError> {
         && !errors.is_empty()
     {
         let err = classify_graphql_errors(errors);
-        log::warn!("twitter auth fetch {id} failed: {err}");
+        log::warn!("twitter auth fetch [key=twitter:{id}] failed: {err}");
         return Err(err);
     }
 
@@ -249,7 +249,7 @@ fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
                     .pointer("/tombstone/text/text")
                     .and_then(|t| t.as_str())
                     .unwrap_or("tweet is unavailable");
-                log::warn!("twitter auth fetch: tombstone: {text}");
+                log::debug!("twitter auth fetch: tombstone: {text}");
                 return Err(FetchError::NotFound);
             }
             Some("TweetUnavailable") => {
@@ -257,7 +257,7 @@ fn unwrap_tweet_result(mut result: &Value) -> Result<&Value, FetchError> {
                     .get("reason")
                     .and_then(|r| r.as_str())
                     .unwrap_or("unknown");
-                log::warn!("twitter auth fetch: tweet unavailable: {reason}");
+                log::debug!("twitter auth fetch: tweet unavailable: {reason}");
                 return Err(FetchError::NotFound);
             }
             _ => {}

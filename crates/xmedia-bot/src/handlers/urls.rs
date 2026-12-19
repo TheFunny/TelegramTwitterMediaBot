@@ -248,7 +248,7 @@ async fn dispatch_send(
             delay_seconds,
             task,
         }) => {
-            log::info!(
+            log::warn!(
                 "send for [key={}] chat={chat_id} failed after {ms}ms, queued for retry in {delay_seconds:.1}s",
                 log_key(url)
             );
@@ -277,8 +277,9 @@ async fn dispatch_send(
             crate::telemetry::record_send_error(&err_message);
             send::settle_task(ctx, &task, send::Settled::Failed).await;
             log::error!(
-                "send for [key={}] chat={chat_id} failed permanently after {ms}ms: {err_message}",
-                log_key(url)
+                "send for [key={}] chat={chat_id} failed permanently after {ms}ms: {}",
+                log_key(url),
+                super::log_escape(&err_message)
             );
             let _ = reply(
                 ctx.sender,
@@ -449,7 +450,10 @@ async fn run_with_chat_action<F: Future<Output = ()>>(
     let warn = |e: RequestError| {
         // Cosmetic indicator: a failure degrades the experience, it does not
         // break the send (a group where the bot cannot send actions).
-        log::warn!("send_chat_action failed for chat {chat_id}: {e}");
+        log::warn!(
+            "send_chat_action failed chat={chat_id}: {}",
+            super::log_escape(&e.to_string())
+        );
     };
     // The guard is released before the await: a parking_lot guard held across
     // it makes the future !Send, and the URL workers spawn these.
@@ -517,6 +521,30 @@ impl ActionHint {
             Self::Photo => ChatAction::UploadPhoto,
             Self::Video => ChatAction::UploadVideo,
         }
+    }
+}
+
+/// Log severity for a failed fetch: expected content/configuration outcomes
+/// (`NotFound`, `Sensitive`, `Disabled`) stay at `info` instead of paging on
+/// `error`; transient upstream hiccups are `warn`; auth/parse/encode faults
+/// stay `error`.
+fn fetch_error_log_level(err: &x_media::site::FetchError) -> log::Level {
+    use x_media::site::FetchError;
+    match err {
+        FetchError::NotFound | FetchError::Sensitive | FetchError::Disabled { .. } => {
+            log::Level::Info
+        }
+        FetchError::RateLimited { .. }
+        | FetchError::RiskControl { .. }
+        | FetchError::Transient(_)
+        | FetchError::Http(_)
+        | FetchError::TooLarge => log::Level::Warn,
+        FetchError::Blocked
+        | FetchError::MediaPrep(_)
+        | FetchError::Json(_)
+        | FetchError::Pixiv(_)
+        | FetchError::Site { .. }
+        | FetchError::Io(_) => log::Level::Error,
     }
 }
 
@@ -589,7 +617,7 @@ async fn send_cached_post(
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
 ) {
-    log::debug!("link cache hit for {key}");
+    log::debug!("link cache hit for [key={key}] chat={}", target.chat_id);
     let reply_to = target.reply_to();
     let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to, target.user_lang).await
     else {
@@ -750,7 +778,12 @@ async fn url_media_inner(
             if let Some(alert) = crate::telemetry::note_fetch_failure(site, e) {
                 ctx.notify_admins(&alert).await;
             }
-            log::error!("fetch [key={key_label}]: {}", super::log_escape(&err_text));
+            log::log!(
+                fetch_error_log_level(e),
+                "fetch failed [key={key_label}] chat={}: {}",
+                target.chat_id,
+                super::log_escape(&err_text)
+            );
             let locale = resolve_locale(ctx, target.chat_id, target.user_lang).await;
             let _ = reply(
                 ctx.sender,
@@ -1511,6 +1544,54 @@ mod tests {
                 .messages()
                 .iter()
                 .all(|text| text.contains("Bilibili risk control"))
+        );
+    }
+
+    #[test]
+    fn fetch_error_log_level_separates_expected_transient_and_fault_classes() {
+        use x_media::site::FetchError;
+
+        assert_eq!(
+            fetch_error_log_level(&FetchError::NotFound),
+            log::Level::Info
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::Sensitive),
+            log::Level::Info
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::Disabled { site: "pixiv" }),
+            log::Level::Info
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::RateLimited {
+                site: "twitter",
+                retry_after_secs: 15,
+            }),
+            log::Level::Warn
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::RiskControl {
+                site: "bilibili",
+                code: "-352".into(),
+            }),
+            log::Level::Warn
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::Transient("timeout".into())),
+            log::Level::Warn
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::TooLarge),
+            log::Level::Warn
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::Blocked),
+            log::Level::Error
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::MediaPrep("ffmpeg".into())),
+            log::Level::Error
         );
     }
 }

@@ -192,10 +192,12 @@ async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
     if !status.is_success() {
         let err = crate::site::status_error("twitter guest", &response);
         if matches!(status.as_u16(), 401 | 403 | 429) {
-            log::debug!("twitter guest fetch {id}: HTTP {status}; refreshing guest token");
+            log::debug!(
+                "twitter guest fetch [key=twitter:{id}]: HTTP {status}; refreshing guest token"
+            );
             return GuestAttempt::RefreshToken(err);
         }
-        log::warn!("twitter guest fetch {id}: HTTP {status}");
+        log::warn!("twitter guest fetch [key=twitter:{id}]: HTTP {status}");
         return GuestAttempt::Done(Err(err));
     }
 
@@ -213,7 +215,7 @@ async fn fetch_once_with_token(id: &str, guest_token: &str) -> GuestAttempt {
         && is_bad_guest_token_errors(errors)
     {
         let err = classify_graphql_errors(errors);
-        log::debug!("twitter guest fetch {id}: bad guest token error; refreshing");
+        log::debug!("twitter guest fetch [key=twitter:{id}]: bad guest token error; refreshing");
         return GuestAttempt::RefreshToken(err);
     }
 

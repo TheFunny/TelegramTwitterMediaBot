@@ -159,8 +159,9 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
         if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
             log::error!(
-                "inline cached answer failed for [key={}]: {e}",
-                log_key(trimmed)
+                "inline cached answer failed for [key={}]: {}",
+                log_key(trimmed),
+                super::log_escape(&e.to_string())
             );
             return Err(e);
         }
@@ -191,7 +192,10 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
                     .release(user_id, &debounce_key, generation);
             }
             Err(e) => {
-                log::error!("inline answer failed for [key={key_label}]: {e}");
+                log::error!(
+                    "inline answer failed for [key={key_label}]: {}",
+                    super::log_escape(&e.to_string())
+                );
                 INLINE_DEBOUNCE_STATE
                     .lock()
                     .release(user_id, &debounce_key, generation);
@@ -279,8 +283,9 @@ async fn answer_inline_query(
             log::debug!("inline: no site match for [key={key}] user={uid}");
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
-                    "inline empty answer failed for [key={}]: {e}",
-                    log_key(query_text)
+                    "inline empty answer failed for [key={}]: {}",
+                    log_key(query_text),
+                    super::log_escape(&e.to_string())
                 );
                 return Err(e);
             }
@@ -293,8 +298,9 @@ async fn answer_inline_query(
             );
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
-                    "inline empty answer failed for [key={}]: {e}",
-                    log_key(query_text)
+                    "inline empty answer failed for [key={}]: {}",
+                    log_key(query_text),
+                    super::log_escape(&e.to_string())
                 );
                 return Err(e);
             }

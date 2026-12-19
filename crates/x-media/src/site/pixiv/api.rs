@@ -323,7 +323,7 @@ impl PixivAPI {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    log::error!("ugoira encode failed for {illust_id}: {e}");
+                    log::error!("ugoira encode failed for [key=pixiv:{illust_id}]: {e}");
                     return Err(FetchError::Pixiv(e));
                 }
             }
@@ -536,7 +536,7 @@ impl PixivAPI {
             })
             .await
             .map_err(|e| {
-                log::error!("ugoira encode worker panicked for {illust_id}: {e}");
+                log::error!("ugoira encode worker panicked for [key=pixiv:{illust_id}]: {e}");
                 PixivError::Api(format!("ugoira worker failed: {e}"))
             })?;
         match result {

@@ -90,7 +90,7 @@ pub(super) async fn handle_clear_cache(
         .await;
     };
     let removed = ctx.link_cache.clear(Some(&key)).await;
-    log::info!("cache entry cleared by {sender_id}: {key} ({removed} rows)");
+    log::info!("cache entry cleared by user={sender_id}: [key={key}] ({removed} rows)");
     let text = if removed == 1 {
         crate::tr!(
             locale,

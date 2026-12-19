@@ -779,11 +779,9 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
         }
         offset = end;
     }
-    log::info!(
-        "copied {} message(s) from {} to {}",
-        message_ids.len(),
-        from_chat_id,
-        to_chat_id
+    log::debug!(
+        "copied {} message(s) chat={from_chat_id} channel={to_chat_id}",
+        message_ids.len()
     );
     Ok(())
 }

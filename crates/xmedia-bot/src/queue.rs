@@ -716,7 +716,11 @@ impl QueueWorker {
                 }
             }
             Err(QueueError::Permanent { message, payload }) => {
-                log::error!("dead-lettering {} {fields}: {message}", row.id);
+                log::error!(
+                    "dead-lettering {} {fields}: {}",
+                    row.id,
+                    crate::handlers::log_escape(&message)
+                );
                 if self.delete_row(&row.id, &row.lease_token).await {
                     (self.dead_letter)(payload, message).await;
                 }
