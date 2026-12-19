@@ -79,15 +79,15 @@ pub(crate) struct Major {
     #[serde(default)]
     pub(crate) opus: Option<Opus>,
     #[serde(default)]
-    pub(crate) archive: Option<Archive>,
+    pub(crate) archive: Option<CoverCard>,
     #[serde(default)]
     pub(crate) article: Option<Article>,
     #[serde(default)]
-    pub(crate) pgc: Option<Pgc>,
+    pub(crate) pgc: Option<CoverCard>,
     #[serde(default)]
     pub(crate) live_rcmd: Option<LiveRcmd>,
     #[serde(default)]
-    pub(crate) live: Option<Live>,
+    pub(crate) live: Option<CoverCard>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -133,16 +133,14 @@ pub(crate) struct Opus {
     pub(crate) pics: Vec<Pic>,
 }
 
+/// Shared `{ title, cover }` shape used by `major.archive`, `major.pgc`,
+/// `major.live`, and `live_rcmd`'s `live_play_info`.
 #[derive(Deserialize, Debug)]
-pub(crate) struct Archive {
-    /// The attached video's cover — the only image an AV dynamic has (the
-    /// video itself is deliberately not resolved, see the module docs).
-    #[serde(default)]
-    pub(crate) cover: Option<String>,
-    /// The video's title. An AV dynamic has no body of its own (`desc` comes
-    /// back `null`), so this card title is the post's content.
+pub(crate) struct CoverCard {
     #[serde(default)]
     pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cover: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -153,22 +151,6 @@ pub(crate) struct Article {
     pub(crate) desc: Option<String>,
     #[serde(default)]
     pub(crate) covers: Vec<String>,
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct Pgc {
-    #[serde(default)]
-    pub(crate) title: Option<String>,
-    #[serde(default)]
-    pub(crate) cover: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct Live {
-    #[serde(default)]
-    pub(crate) title: Option<String>,
-    #[serde(default)]
-    pub(crate) cover: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -196,7 +178,7 @@ pub(crate) struct LiveRcmdContent {
     #[serde(default)]
     pub(crate) cover: Option<String>,
     #[serde(default)]
-    pub(crate) live_play_info: Option<LivePlayInfo>,
+    pub(crate) live_play_info: Option<CoverCard>,
 }
 
 impl LiveRcmdContent {
@@ -215,14 +197,6 @@ impl LiveRcmdContent {
             .filter(|s| !s.trim().is_empty())
             .or(self.cover.as_deref().filter(|s| !s.trim().is_empty()))
     }
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct LivePlayInfo {
-    #[serde(default)]
-    pub(crate) title: Option<String>,
-    #[serde(default)]
-    pub(crate) cover: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]

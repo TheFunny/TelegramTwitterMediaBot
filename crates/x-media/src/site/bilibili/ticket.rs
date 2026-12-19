@@ -234,7 +234,7 @@ pub(super) async fn cached_web_ticket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::site::bilibili::interface::{ORIGIN, REFERER, USER_AGENT};
+    use crate::site::bilibili::api::{ORIGIN, REFERER, USER_AGENT};
 
     #[test]
     fn hmac_sha256_matches_rfc4231_vectors() {

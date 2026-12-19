@@ -1,3 +1,4 @@
+mod hls;
 mod interface;
 mod model;
 

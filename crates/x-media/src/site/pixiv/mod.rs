@@ -1,6 +1,7 @@
 mod api;
 mod interface;
 mod model;
+mod ugoira;
 
 pub(crate) use api::recheck;
 pub use api::{disable, fetch, validate};
