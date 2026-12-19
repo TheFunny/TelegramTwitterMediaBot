@@ -12,7 +12,7 @@
 //! chat_state or the link cache).
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,7 +71,11 @@ impl DbPool {
         tokio::task::spawn_blocking(move || {
             let mut conn = inner.acquire()?;
             let result = f(&mut conn);
-            inner.release(conn);
+            // Drop the connection instead of returning it to the idle pool if
+            // the closure errored or left an uncommitted transaction open.
+            if result.is_ok() && conn.is_autocommit() {
+                inner.release(conn);
+            }
             result
         })
         .await
@@ -253,9 +257,9 @@ pub fn open_db(path: &str) -> rusqlite::Result<Connection> {
 /// must exist already — [`crate::handlers::db_path`] is what creates it, and
 /// it is the only caller that takes a path it did not get from a tempdir.
 pub fn open_store(path: &str) -> rusqlite::Result<Arc<DbPool>> {
-    let conn = open_db(path)?;
+    let mut conn = open_db(path)?;
     schema_init(&conn)?;
-    migrate(&conn)?;
+    migrate(&mut conn)?;
     Ok(Arc::new(DbPool::new(path)))
 }
 
@@ -336,14 +340,14 @@ fn backfill_edit_messages(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
 /// Brings an existing database up to [`MIGRATIONS`]. Idempotent: a database
 /// already at the latest version does no work.
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     for (index, statement) in MIGRATIONS.iter().enumerate() {
         let target = index as i64 + 1;
         if version >= target {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(statement)?;
         if target == 3 {
             backfill_edit_messages(&tx)?;
@@ -411,7 +415,18 @@ mod tests {
     /// allowed change: editing one that a database has already applied leaves
     /// deployments on different schemas with nothing to notice it — the version
     /// counter says "done" and skips the new text.
-    const SHIPPED_MIGRATIONS: &[&str] = &["ALTER TABLE tasks ADD COLUMN lease_token TEXT"];
+    const SHIPPED_MIGRATIONS: &[&str] = &[
+        "ALTER TABLE tasks ADD COLUMN lease_token TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_link_cache_created_at ON link_cache(created_at)",
+        "CREATE TABLE IF NOT EXISTS edit_messages (\
+         chat_id INTEGER NOT NULL, \
+         prompt_message_id INTEGER NOT NULL, \
+         payload TEXT NOT NULL, \
+         created_at INTEGER NOT NULL, \
+         PRIMARY KEY (chat_id, prompt_message_id)\
+         ); \
+         CREATE INDEX IF NOT EXISTS idx_edit_messages_created_at ON edit_messages(created_at);",
+    ];
 
     fn columns(conn: &Connection, table: &str) -> Vec<String> {
         let mut stmt = conn
@@ -588,5 +603,46 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_conn_discards_errored_or_non_autocommit_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hygiene.db");
+        let pool = open_store(path.to_str().unwrap()).unwrap();
+
+        // Healthy call returns connection to the idle list.
+        pool.with_conn(|conn| conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)))
+            .await
+            .unwrap();
+        assert_eq!(pool.inner.idle.lock().len(), 1);
+
+        // Errored closure discards the connection instead of reusing it.
+        let err = pool
+            .with_conn(|conn| conn.execute("SELECT * FROM nonexistent_table", []))
+            .await;
+        assert!(err.is_err());
+        assert_eq!(
+            pool.inner.idle.lock().len(),
+            0,
+            "errored connection must not be returned to the idle pool"
+        );
+
+        // A closure that leaves an uncommitted transaction open is also dropped.
+        pool.with_conn(|conn| {
+            conn.execute_batch("BEGIN")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pool.inner.idle.lock().len(),
+            0,
+            "connection with open transaction must not be returned to the idle pool"
+        );
+
+        // Subsequent queries open a fresh clean connection and succeed.
+        assert!(pool.health_check().await);
+        assert_eq!(pool.inner.idle.lock().len(), 1);
     }
 }
