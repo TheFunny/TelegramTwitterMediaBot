@@ -26,7 +26,10 @@ pub use caption::{
     compose_text, truncate_caption, truncate_html,
 };
 pub(crate) use download::{CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file};
-pub use download::{download_media_limited, download_media_to_file};
+pub use download::{
+    StreamedDownload, download_media_limited, download_media_to_file,
+    download_media_to_file_with_timeout,
+};
 pub use error::{FetchError, MAX_RETRY_AFTER_SECS, status_error};
 pub use ffmpeg::ffmpeg_available;
 pub(crate) use ffmpeg::{

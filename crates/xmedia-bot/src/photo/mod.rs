@@ -100,6 +100,38 @@ pub(crate) async fn reserve_memory(bytes: u64) -> tokio::sync::OwnedSemaphorePer
     reserve(std::sync::Arc::clone(&MEMORY_BUDGET), bytes).await
 }
 
+/// Upgrades an existing memory reservation to cover `target_bytes`.
+///
+/// When the extra permits are immediately available (or `held` already covers
+/// `target_bytes`), merges them in place so there is no uncounted memory window
+/// between download and decode. Under contention, releases `held` before
+/// awaiting the full `target_units` so concurrent upgraders can never deadlock
+/// in hold-and-wait.
+pub(crate) async fn upgrade_memory_reservation(
+    held: tokio::sync::OwnedSemaphorePermit,
+    target_bytes: u64,
+) -> tokio::sync::OwnedSemaphorePermit {
+    upgrade_reservation(std::sync::Arc::clone(&MEMORY_BUDGET), held, target_bytes).await
+}
+
+async fn upgrade_reservation(
+    budget: std::sync::Arc<tokio::sync::Semaphore>,
+    mut held: tokio::sync::OwnedSemaphorePermit,
+    target_bytes: u64,
+) -> tokio::sync::OwnedSemaphorePermit {
+    let target_units = memory_units(target_bytes);
+    let held_units = held.num_permits() as u32;
+    let Some(extra) = target_units.checked_sub(held_units).filter(|&n| n > 0) else {
+        return held;
+    };
+    if let Ok(more) = std::sync::Arc::clone(&budget).try_acquire_many_owned(extra) {
+        held.merge(more);
+        return held;
+    }
+    drop(held);
+    reserve(budget, target_bytes).await
+}
+
 /// [`reserve_memory`] against a caller-chosen budget; the tests pass their own
 /// so they do not fight over the process-wide one.
 async fn reserve(
@@ -273,14 +305,14 @@ impl PixBuf {
     }
 }
 
-/// Entry point: detects the format and processes the photo if needed.
-/// The caller hands in the already-downloaded bytes (they are in memory from
-/// the download anyway; re-reading the temp file would double the I/O).
-pub fn prepare_photo(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
+/// Entry point: detects the format, inspects headers first, and writes a temp
+/// file at most once — original bytes for `AsIs`/`SendAsDocument`, processed
+/// bytes for `Decode`, and zero disk writes for `TooLarge`/unsupported inputs.
+pub fn prepare_photo(bytes: &[u8]) -> Result<PhotoPrep, String> {
     match detect_photo_format(bytes) {
-        Some(PhotoFormat::Png) => prepare_png(file, bytes),
-        Some(PhotoFormat::Jpeg) => prepare_jpeg(file, bytes),
-        Some(PhotoFormat::WebP) => prepare_webp(file, bytes),
+        Some(PhotoFormat::Png) => prepare_png(bytes),
+        Some(PhotoFormat::Jpeg) => prepare_jpeg(bytes),
+        Some(PhotoFormat::WebP) => prepare_webp(bytes),
         None => {
             log::warn!(
                 "photo ({} bytes) in unsupported format; falling back to smaller media",
@@ -471,28 +503,30 @@ fn target_dims(w: u32, h: u32) -> (u32, u32) {
 }
 
 /// Resolves header-only [`PhotoPlan`] outcomes (`AsIs`, `SendAsDocument`,
-/// `TooLarge`), returning `None` when the caller should proceed with pixel
-/// decoding.
+/// `TooLarge`), writing `bytes` to a temp file only when the original file will
+/// actually be uploaded. Returns `Ok(None)` when the caller should proceed with
+/// pixel decoding.
 fn finish_early_plan(
     plan: PhotoPlan,
-    file: NamedTempFile,
+    bytes: &[u8],
+    ext: &str,
     format: &str,
     w: u32,
     h: u32,
-) -> Option<PhotoPrep> {
+) -> Result<Option<PhotoPrep>, String> {
     match plan {
-        PhotoPlan::AsIs => Some(PhotoPrep::Upload(file)),
+        PhotoPlan::AsIs => Ok(Some(PhotoPrep::Upload(write_temp(bytes, ext)?))),
         PhotoPlan::SendAsDocument => {
             log::debug!("{format} {w}x{h} exceeds 20:1 aspect ratio; sending as document");
-            Some(PhotoPrep::SendAsDocument(file))
+            Ok(Some(PhotoPrep::SendAsDocument(write_temp(bytes, ext)?)))
         }
         PhotoPlan::TooLarge => {
             log::warn!(
                 "{format} {w}x{h} decode buffer exceeds memory budget ({MAX_DECODE_BYTES} bytes); falling back to smaller media"
             );
-            Some(PhotoPrep::UseFallback)
+            Ok(Some(PhotoPrep::UseFallback))
         }
-        PhotoPlan::Decode(_) => None,
+        PhotoPlan::Decode(_) => Ok(None),
     }
 }
 
@@ -527,7 +561,7 @@ fn finish_as_jpeg(pix: PixBuf, w: u32, h: u32) -> Result<PhotoPrep, String> {
 /// PNG branch: decode (16→8, palette/sub-8-bit expanded; gray/GA stay), flatten
 /// RGBA to RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG
 /// still over the upload cap afterwards becomes JPEG (quality/size ladder).
-fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
+fn prepare_png(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png_transforms());
     let mut reader = decoder
@@ -536,7 +570,7 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
     let (out_color, out_depth) = reader.output_color_type();
     let (out_w, out_h) = (reader.info().width, reader.info().height);
     let plan = plan_photo(out_w, out_h, bytes.len(), output_channels(out_color));
-    if let Some(early) = finish_early_plan(plan, file, "png", out_w, out_h) {
+    if let Some(early) = finish_early_plan(plan, bytes, "png", "png", out_w, out_h)? {
         return Ok(early);
     }
     log::debug!(
@@ -580,14 +614,16 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
 
 /// JPEG branch: zune-jpeg decode → EXIF orientation → Lanczos downscale →
 /// jpeg-encoder quality/downscale ladder.
-fn prepare_jpeg(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
+fn prepare_jpeg(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
     decoder
         .decode_headers()
         .map_err(|e| format!("jpeg headers: {e}"))?;
     let info = decoder.info().ok_or("jpeg info unavailable")?;
     let (w, h) = (info.width as u32, info.height as u32);
-    if let Some(early) = finish_early_plan(plan_photo(w, h, bytes.len(), 3), file, "jpeg", w, h) {
+    if let Some(early) =
+        finish_early_plan(plan_photo(w, h, bytes.len(), 3), bytes, "jpg", "jpeg", w, h)?
+    {
         return Ok(early);
     }
     let orientation = parse_jpeg_exif_orientation(bytes);
@@ -599,7 +635,7 @@ fn prepare_jpeg(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> 
 
 /// WebP branch: image-webp decode (alpha flattened over white) → Lanczos
 /// downscale → JPEG encode (Telegram refuses `.webp` on `sendPhoto`).
-fn prepare_webp(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
+fn prepare_webp(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("webp headers: {e}"))?;
     if decoder.is_animated() {
@@ -612,7 +648,8 @@ fn prepare_webp(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> 
     let (w, h) = decoder.dimensions();
     let has_alpha = decoder.has_alpha();
     let channels = if has_alpha { 4 } else { 3 };
-    if let Some(early) = finish_early_plan(plan_webp(w, h, channels), file, "webp", w, h) {
+    if let Some(early) = finish_early_plan(plan_webp(w, h, channels), bytes, "webp", "webp", w, h)?
+    {
         return Ok(early);
     }
     let buf_size = decoder
@@ -775,10 +812,8 @@ mod tests {
             .write_image_data(&vec![128u8; 100 * 2001 * 3])
             .unwrap();
         drop(writer);
-        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
         assert!(matches!(
-            prepare_photo(file, &bytes).unwrap(),
+            prepare_photo(&bytes).unwrap(),
             PhotoPrep::SendAsDocument(_)
         ));
     }
@@ -902,10 +937,7 @@ mod tests {
             writer.write_image_data(&data).unwrap();
         }
         assert_eq!(data.len(), channels * (w * h) as usize);
-
-        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-        prepare_photo(file, &bytes)
+        prepare_photo(&bytes)
     }
 
     #[test]
@@ -953,9 +985,7 @@ mod tests {
                 .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
                 .unwrap();
         }
-        let mut file = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-        match prepare_photo(file, &bytes).unwrap() {
+        match prepare_photo(&bytes).unwrap() {
             PhotoPrep::Upload(file) => {
                 let out = std::fs::read(file.path()).unwrap();
                 assert!(out.starts_with(&[0xFF, 0xD8]), "output must stay jpeg");
@@ -1010,9 +1040,7 @@ mod tests {
             bytes.len()
         );
 
-        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-        match prepare_photo(file, &bytes).unwrap() {
+        match prepare_photo(&bytes).unwrap() {
             PhotoPrep::Upload(file) => {
                 let out = std::fs::read(file.path()).unwrap();
                 assert!(out.starts_with(&[0xFF, 0xD8]), "must transcode to JPEG");
@@ -1046,9 +1074,7 @@ mod tests {
             "Indexed+tRNS expands to 4-channel RGBA and must reserve 4 channels"
         );
 
-        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-        match prepare_photo(file, &bytes).unwrap() {
+        match prepare_photo(&bytes).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
                 let (nw, nh, depth, color) = parse_png_header(&out).unwrap();
@@ -1075,9 +1101,7 @@ mod tests {
             let data = vec![0xAAu8; row_bytes * h as usize];
             writer.write_image_data(&data).unwrap();
         }
-        let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-        match prepare_photo(file, &bytes).unwrap() {
+        match prepare_photo(&bytes).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
                 let (nw, nh, depth, color) = parse_png_header(&out).unwrap();
@@ -1192,9 +1216,7 @@ mod tests {
             )
             .unwrap();
         let rotated_jpeg = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 6));
-        let mut file = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &rotated_jpeg).unwrap();
-        match prepare_photo(file, &rotated_jpeg).unwrap() {
+        match prepare_photo(&rotated_jpeg).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
                 let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
@@ -1229,9 +1251,7 @@ mod tests {
             prepare_budget_bytes(&webp_bytes),
             processing_peak_bytes(webp_bytes.len() as u64, (w * h * 4) as u64)
         );
-        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &webp_bytes).unwrap();
-        match prepare_photo(file, &webp_bytes).unwrap() {
+        match prepare_photo(&webp_bytes).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
                 assert!(
@@ -1253,9 +1273,7 @@ mod tests {
                 image_webp::ColorType::Rgb8,
             )
             .unwrap();
-        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &big_webp).unwrap();
-        match prepare_photo(file, &big_webp).unwrap() {
+        match prepare_photo(&big_webp).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
                 let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
@@ -1278,10 +1296,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prepare_budget_bytes(&tall_webp), tall_webp.len() as u64);
-        let mut file = tempfile::Builder::new().suffix(".webp").tempfile().unwrap();
-        std::io::Write::write_all(file.as_file_mut(), &tall_webp).unwrap();
         assert!(matches!(
-            prepare_photo(file, &tall_webp).unwrap(),
+            prepare_photo(&tall_webp).unwrap(),
             PhotoPrep::SendAsDocument(_)
         ));
     }
@@ -1306,5 +1322,43 @@ mod tests {
             .expect("quality/downscale ladder must fit image under tight cap");
         assert!(fitted.len() as u64 <= tight_cap);
         assert!(fitted.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[tokio::test]
+    async fn upgrade_reservation_merges_without_gap_and_avoids_deadlock() {
+        // Fast path: enough free permits -> merges in place without dropping.
+        let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let held = reserve(std::sync::Arc::clone(&budget), MEMORY_UNIT_BYTES).await;
+        assert_eq!(budget.available_permits(), 3);
+        let upgraded =
+            upgrade_reservation(std::sync::Arc::clone(&budget), held, 3 * MEMORY_UNIT_BYTES).await;
+        assert_eq!(upgraded.num_permits(), 3);
+        assert_eq!(budget.available_permits(), 1);
+        drop(upgraded);
+        assert_eq!(budget.available_permits(), 4);
+
+        // Contended path: 3 tasks all hold 1 of 4 units simultaneously and all
+        // want 3 units. Naive hold-and-wait would deadlock; dropping on
+        // contention lets all 3 complete.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let budget = std::sync::Arc::clone(&budget);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let held = reserve(std::sync::Arc::clone(&budget), MEMORY_UNIT_BYTES).await;
+                barrier.wait().await;
+                let upgraded = upgrade_reservation(budget, held, 3 * MEMORY_UNIT_BYTES).await;
+                assert_eq!(upgraded.num_permits(), 3);
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent reservation upgrades must not deadlock");
+        assert_eq!(budget.available_permits(), 4);
     }
 }

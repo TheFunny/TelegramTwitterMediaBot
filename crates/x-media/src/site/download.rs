@@ -310,18 +310,35 @@ pub async fn download_media_limited(
     Ok(bytes::Bytes::from(buf))
 }
 
-/// Streams a download to `out`, aborting with [`FetchError::TooLarge`] the
-/// moment the body crosses `max_bytes` (or when a declared Content-Length
-/// already exceeds it). Unlike [`download_media_limited`] the body is never
-/// buffered in memory — used for large files (e.g. the pixiv ugoira frame
-/// zip, which can be hundreds of MB) that would otherwise spike RAM. Writes
-/// go through the tokio handle so a sync write never stalls an executor
-/// thread for the length of the download. Returns the number of bytes written.
-pub async fn download_media_to_file(
+/// Result of streaming a media download directly to a file: total bytes
+/// written plus up to the first 16 bytes of the body so callers can sniff the
+/// format/extension without reading the file back or buffering it in RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedDownload {
+    pub bytes_written: u64,
+    pub head: [u8; 16],
+    pub head_len: usize,
+}
+
+impl StreamedDownload {
+    pub fn head_bytes(&self) -> &[u8] {
+        &self.head[..self.head_len]
+    }
+}
+
+/// Streams a download to `out` under a caller-chosen `total_timeout`, aborting
+/// with [`FetchError::TooLarge`] the moment the body crosses `max_bytes` (or
+/// when a declared Content-Length already exceeds it). Unlike
+/// [`download_media_limited`] the body is never buffered in memory — used for
+/// large files (pixiv ugoira frame zips, fallback videos/animations) that would
+/// otherwise spike RAM. Writes are coalesced through a 256 KiB `BufWriter` so
+/// small TLS chunks do not trigger a `spawn_blocking` write each.
+pub async fn download_media_to_file_with_timeout(
     url: &str,
     max_bytes: u64,
+    total_timeout: Duration,
     out: &mut tokio::fs::File,
-) -> Result<u64, FetchError> {
+) -> Result<StreamedDownload, FetchError> {
     use tokio::io::{AsyncWriteExt, BufWriter};
     let response = send_download(media_request(url)?).await?;
     if let Some(len) = response.content_length()
@@ -332,19 +349,44 @@ pub async fn download_media_to_file(
     let mut response = response;
     let mut writer = BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, out);
     let mut total: u64 = 0;
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
     let started = std::time::Instant::now();
     while let Some(chunk) = next_chunk(&mut response).await? {
-        if started.elapsed() > DOWNLOAD_TOTAL_TIMEOUT {
-            return Err(download_too_slow(DOWNLOAD_TOTAL_TIMEOUT));
+        if started.elapsed() > total_timeout {
+            return Err(download_too_slow(total_timeout));
         }
         total += chunk.len() as u64;
         if total > max_bytes {
             return Err(FetchError::TooLarge);
         }
+        if head_len < head.len() {
+            let take = (head.len() - head_len).min(chunk.len());
+            head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
+            head_len += take;
+        }
         writer.write_all(&chunk).await.map_err(FetchError::Io)?;
     }
     writer.flush().await.map_err(FetchError::Io)?;
-    Ok(total)
+    Ok(StreamedDownload {
+        bytes_written: total,
+        head,
+        head_len,
+    })
+}
+
+/// Streams a download to `out` with the default in-fetch total timeout
+/// ([`DOWNLOAD_TOTAL_TIMEOUT`]). Returns the number of bytes written.
+pub async fn download_media_to_file(
+    url: &str,
+    max_bytes: u64,
+    out: &mut tokio::fs::File,
+) -> Result<u64, FetchError> {
+    Ok(
+        download_media_to_file_with_timeout(url, max_bytes, DOWNLOAD_TOTAL_TIMEOUT, out)
+            .await?
+            .bytes_written,
+    )
 }
 
 /// Streams `url` directly into a newly created temp file carrying

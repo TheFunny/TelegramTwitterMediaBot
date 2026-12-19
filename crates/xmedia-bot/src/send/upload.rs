@@ -77,105 +77,83 @@ pub(super) enum FallbackError {
     MediaTooLarge,
 }
 
-/// Brings a downloaded photo within Telegram's limits via the pure-Rust
-/// chain in [`crate::photo`] (no ffmpeg): dimension cap / upload cap
-/// exceeded photos are decoded, downscaled with Lanczos3, PNG bit depth
-/// reduced (>24-bit → 24-bit RGB, ≤24-bit untouched) and transcoded to JPEG
-/// only if still too big. Anything that cannot be fixed falls back to the
-/// item's smaller URL.
-///
-/// Downloads one media item to a temp file (deleted on drop), returning the
-/// file plus the downloaded bytes (photos keep the bytes for
-/// [`photo::prepare_photo`] — re-reading the file would double the I/O).
-/// Network errors are retryable; size over the upload cap and other download
-/// errors are not.
-async fn download_to_temp(
+/// A downloaded fallback item ready for preparation: photos stay in memory
+/// under a held memory-budget permit until `photo::prepare_photo` decides
+/// whether to write original bytes, transcode, or fall back (avoiding a wasted
+/// write for WebP/oversized/unsupported inputs); videos and animations stream
+/// directly to a temp file without buffering up to 50 MiB in RAM.
+enum DownloadedMedia {
+    Photo {
+        bytes: bytes::Bytes,
+        budget: tokio::sync::OwnedSemaphorePermit,
+    },
+    Streamed {
+        file: NamedTempFile,
+        ext: &'static str,
+    },
+}
+
+/// Downloads one fallback media item:
+/// - **Photos** buffer in memory (capped at [`photo::MAX_PHOTO_DOWNLOAD_BYTES`])
+///   under a held memory reservation so [`prepare_photo_bytes`] can inspect the
+///   header before deciding whether and what to write to disk.
+/// - **Videos / animations** stream straight to a temp file (capped at
+///   [`MAX_MEDIA_UPLOAD_BYTES`]), sniffing the magic header from the first
+///   chunk so 50 MiB bodies never occupy RAM or the photo memory budget.
+async fn download_media_for_upload(
     item: &MediaItemPayload,
     media_url: &str,
     key: &str,
     index: usize,
-) -> Result<(NamedTempFile, bytes::Bytes), FallbackError> {
-    // The caller narrows the media to a source URL before calling (its entry
-    // guard rejects a file id), so there is nothing to match on here.
-    // Photos are downloaded even over the upload cap so `prepare_photo` can
-    // downscale / transcode them, up to their own download cap; videos and
-    // animations are refused as soon as the declared size crosses their own
-    // (larger) upload cap. The limit is that cap, not `cap + 1`: a file of
-    // exactly the cap is admitted (`len > max_bytes` is false), and one byte
-    // over is not — the same boundary the size probe this replaced drew.
-    let is_photo = matches!(item, MediaItemPayload::Photo { .. });
-    let limit = if is_photo {
-        photo::MAX_PHOTO_DOWNLOAD_BYTES
-    } else {
-        MAX_MEDIA_UPLOAD_BYTES
+) -> Result<DownloadedMedia, FallbackError> {
+    let classify = |e: FetchError| {
+        let host = url::Url::parse(media_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        classify_download_error_with_ctx(e, key, index, host.as_deref())
     };
-    // A non-photo body is buffered whole and charges the process-wide budget
-    // for as long as this function holds it (one 64 MiB unit covers the cap):
-    // `PREP_SLOTS` bounds how many are in flight, this bounds what they add
-    // up to. Photos charge their own download cap for the same window — their
-    // real cost (header probe + decode buffer) is charged again by the
-    // prepare step right after, where both are actually held together.
-    let _budget = Some(
-        photo::reserve_memory(if is_photo {
-            photo::MAX_PHOTO_DOWNLOAD_BYTES
-        } else {
-            MAX_MEDIA_UPLOAD_BYTES
-        })
-        .await,
-    );
-    let bytes = match x_media::site::download_media_limited(
-        media_url,
-        limit,
-        FALLBACK_DOWNLOAD_TOTAL,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            let host = url::Url::parse(media_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string));
-            return Err(classify_download_error_with_ctx(
-                e,
-                key,
-                index,
-                host.as_deref(),
-            ));
-        }
-    };
-    let ext = sniff_ext(&bytes);
-    let mut file = tempfile::Builder::new()
-        .prefix(x_media::TEMP_FILE_PREFIX)
-        .suffix(&format!(".{ext}"))
-        .tempfile()
-        .map_err(|e| FallbackError::Permanent {
-            message: format!("temp file failed: {e}"),
-        })?;
-    // The write runs on a blocking thread: up to 50 MiB of sync disk I/O on
-    // an executor thread would stall whatever else that worker runs (six prep
-    // tasks could stall six threads at once on a slow volume). A write
-    // failure is resource exhaustion far more often than a broken temp
-    // dir (ENOSPC / EDQUOT), and that clears on its own — worth an attempt
-    // instead of dropping the post on the first try. Creating the file (above)
-    // stays permanent: a temp dir that cannot be created at all is a
-    // deployment fault that should fail loudly and immediately. `Retryable`
-    // carries no message, so the cause is logged here.
-    let (written, file, bytes) = tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        let written = file.as_file_mut().write_all(&bytes);
-        (written, file, bytes)
+    if matches!(item, MediaItemPayload::Photo { .. }) {
+        let budget = photo::reserve_memory(photo::MAX_PHOTO_DOWNLOAD_BYTES).await;
+        let bytes = x_media::site::download_media_limited(
+            media_url,
+            photo::MAX_PHOTO_DOWNLOAD_BYTES,
+            FALLBACK_DOWNLOAD_TOTAL,
+        )
+        .await
+        .map_err(classify)?;
+        return Ok(DownloadedMedia::Photo { bytes, budget });
+    }
+
+    let file = tokio::task::spawn_blocking(|| {
+        tempfile::Builder::new()
+            .prefix(x_media::TEMP_FILE_PREFIX)
+            .tempfile()
     })
     .await
     .map_err(|e| FallbackError::Permanent {
-        message: format!("upload write worker panicked: {e}"),
+        message: format!("temp file worker panicked: {e}"),
+    })?
+    .map_err(|e| FallbackError::Permanent {
+        message: format!("temp file failed: {e}"),
     })?;
-    written.map_err(|e| {
-        log::error!("temp file write failed for [key={key}] item={index}: {e}");
-        FallbackError::Retryable {
-            delay_seconds: retry_delay_seconds(0),
-        }
-    })?;
-    Ok((file, bytes))
+    let std_file = file
+        .as_file()
+        .try_clone()
+        .map_err(|e| FallbackError::Permanent {
+            message: format!("temp file failed: {e}"),
+        })?;
+    let mut out = tokio::fs::File::from_std(std_file);
+    let streamed = x_media::site::download_media_to_file_with_timeout(
+        media_url,
+        MAX_MEDIA_UPLOAD_BYTES,
+        FALLBACK_DOWNLOAD_TOTAL,
+        &mut out,
+    )
+    .await
+    .map_err(classify)?;
+    drop(out);
+    let ext = sniff_ext(streamed.head_bytes());
+    Ok(DownloadedMedia::Streamed { file, ext })
 }
 
 /// Which failure class a media download belongs to. Transport errors and
@@ -209,7 +187,10 @@ fn classify_download_error_with_ctx(
                 delay_seconds: retry_after_secs as f64,
             }
         }
-        FetchError::Http(_) | FetchError::Transient(_) | FetchError::RiskControl { .. } => {
+        FetchError::Http(_)
+        | FetchError::Transient(_)
+        | FetchError::RiskControl { .. }
+        | FetchError::Io(_) => {
             let delay_seconds = retry_delay_seconds(0);
             log::warn!(
                 "retryable media download error for [key={key}] item={index}{host_suffix} (delay={delay_seconds:.1}s): {}",
@@ -222,6 +203,22 @@ fn classify_download_error_with_ctx(
             message: format!("download failed: {e}"),
         },
     }
+}
+
+/// Builds the media group item from an uploaded file with an explicit sniffed
+/// filename extension (used for streamed temp files whose path carries no
+/// extension).
+fn media_from_streamed_file(
+    item: &MediaItemPayload,
+    path: std::path::PathBuf,
+    ext: &str,
+    caption: Option<&str>,
+) -> Result<InputMedia, String> {
+    media_from(
+        item,
+        InputFile::file(path).file_name(format!("media.{ext}")),
+        caption,
+    )
 }
 
 /// Builds the media group item from an uploaded file.
@@ -258,31 +255,26 @@ pub(super) struct PreparedItem {
     pub(super) keep_alive: Option<NamedTempFile>,
 }
 
-/// Runs the memory-budgeted photo downscale/transcode pipeline on a downloaded
-/// temp file. Returns `Ok(None)` when the photo must degrade to its smaller
-/// fallback URL.
-async fn prepare_photo_temp(
+/// Runs the memory-budgeted photo downscale/transcode pipeline directly on the
+/// in-memory downloaded bytes, writing a temp file at most once. Returns
+/// `Ok(None)` when the photo must degrade to its smaller fallback URL.
+async fn prepare_photo_bytes(
     item: &MediaItemPayload,
-    file: NamedTempFile,
     bytes: bytes::Bytes,
+    budget: tokio::sync::OwnedSemaphorePermit,
     index: usize,
     caption: Option<&str>,
 ) -> Result<Option<PreparedItem>, FallbackError> {
+    // Header inspection reads only a few dozen bytes in memory (microseconds);
+    // no separate `spawn_blocking` hop is needed.
+    let budget_bytes = photo::prepare_budget_bytes(&bytes);
+    let budget = photo::upgrade_memory_reservation(budget, budget_bytes).await;
     // Keep the permit inside the blocking closure. If the async future is
     // cancelled while `spawn_blocking` is still decoding, dropping the permit
     // here would undercount the process memory bound until that closure finishes.
-    let (bytes, budget_bytes) = tokio::task::spawn_blocking(move || {
-        let budget_bytes = photo::prepare_budget_bytes(&bytes);
-        (bytes, budget_bytes)
-    })
-    .await
-    .map_err(|e| FallbackError::Permanent {
-        message: format!("photo worker panicked: {e}"),
-    })?;
-    let budget = photo::reserve_memory(budget_bytes).await;
     let prep = tokio::task::spawn_blocking(move || {
         let _budget = budget;
-        photo::prepare_photo(file, &bytes)
+        photo::prepare_photo(&bytes)
     })
     .await
     .map_err(|e| FallbackError::Permanent {
@@ -323,7 +315,7 @@ async fn prepare_fallback_item_with<F, Fut>(
 ) -> Result<PreparedItem, FallbackError>
 where
     F: FnOnce(MediaItemPayload, String) -> Fut,
-    Fut: std::future::Future<Output = Result<(NamedTempFile, bytes::Bytes), FallbackError>>,
+    Fut: std::future::Future<Output = Result<DownloadedMedia, FallbackError>>,
 {
     if !x_media::site::needs_media_headers(fallback_url)
         && !matches!(item, MediaItemPayload::Video { .. })
@@ -336,8 +328,8 @@ where
             keep_alive: None,
         });
     }
-    let (file, bytes) = match download_fn(item.clone(), fallback_url.to_string()).await {
-        Ok(pair) => pair,
+    let downloaded = match download_fn(item.clone(), fallback_url.to_string()).await {
+        Ok(downloaded) => downloaded,
         Err(FallbackError::MediaTooLarge) => {
             return Err(FallbackError::Permanent {
                 message: "fallback media exceeds Telegram upload limit".into(),
@@ -345,22 +337,26 @@ where
         }
         Err(e) => return Err(e),
     };
-    if matches!(item, MediaItemPayload::Photo { .. }) {
-        return match prepare_photo_temp(&item, file, bytes, index, caption).await? {
-            Some(prepared) => Ok(prepared),
-            None => Err(FallbackError::Permanent {
-                message: "fallback photo exceeds Telegram limits".into(),
-            }),
-        };
+    match downloaded {
+        DownloadedMedia::Photo { bytes, budget } => {
+            match prepare_photo_bytes(&item, bytes, budget, index, caption).await? {
+                Some(prepared) => Ok(prepared),
+                None => Err(FallbackError::Permanent {
+                    message: "fallback photo exceeds Telegram limits".into(),
+                }),
+            }
+        }
+        DownloadedMedia::Streamed { file, ext } => {
+            let path = file.path().to_path_buf();
+            let media = media_from_streamed_file(&item, path, ext, caption)
+                .map_err(|message| FallbackError::Permanent { message })?;
+            Ok(PreparedItem {
+                index,
+                media: PreparedMedia::GroupItem(Box::new(media)),
+                keep_alive: Some(file),
+            })
+        }
     }
-    let path = file.path().to_path_buf();
-    let media = media_from_file(&item, path, caption)
-        .map_err(|message| FallbackError::Permanent { message })?;
-    Ok(PreparedItem {
-        index,
-        media: PreparedMedia::GroupItem(Box::new(media)),
-        keep_alive: Some(file),
-    })
 }
 
 async fn prepare_fallback_item(
@@ -376,7 +372,7 @@ async fn prepare_fallback_item(
         fallback_url,
         index,
         caption,
-        move |item, url| async move { download_to_temp(&item, &url, &key, index).await },
+        move |item, url| async move { download_media_for_upload(&item, &url, &key, index).await },
     )
     .await
 }
@@ -432,38 +428,38 @@ pub(super) async fn prepare_upload_item(
     // the match below. A separate size probe used to issue a second GET of the
     // same URL for an answer this path already has (and issued it for photos,
     // whose answer was discarded one line later).
-    match download_to_temp(&item, media_url, key, index).await {
-        Ok((file, bytes)) => {
-            if matches!(item, MediaItemPayload::Photo { .. }) {
-                // Telegram rejects photos wider+taller than 10000 px combined
-                // (PHOTO_INVALID_DIMENSIONS): downscale the downloaded file
-                // before uploading; photos that cannot be brought within the
-                // limits degrade to the smaller URL. CPU-heavy work runs off
-                // the async executor thread.
-                match prepare_photo_temp(&item, file, bytes, index, caption).await? {
-                    Some(prepared) => Ok(prepared),
-                    None => {
-                        log::debug!(
-                            "photo processing degraded to smaller variant for [key={key}] item={index}"
-                        );
-                        let url = item.fallback_url().ok_or_else(|| FallbackError::Permanent {
+    match download_media_for_upload(&item, media_url, key, index).await {
+        Ok(DownloadedMedia::Photo { bytes, budget }) => {
+            // Telegram rejects photos wider+taller than 10000 px combined
+            // (PHOTO_INVALID_DIMENSIONS): inspect headers in memory and
+            // downscale/transcode before writing a single temp file; photos
+            // that cannot be brought within limits degrade to the smaller URL.
+            match prepare_photo_bytes(&item, bytes, budget, index, caption).await? {
+                Some(prepared) => Ok(prepared),
+                None => {
+                    log::debug!(
+                        "photo processing degraded to smaller variant for [key={key}] item={index}"
+                    );
+                    let url = item
+                        .fallback_url()
+                        .ok_or_else(|| FallbackError::Permanent {
                             message: "photo dimensions exceed Telegram limits and no smaller variant is available"
                                 .into(),
                         })?
                         .to_string();
-                        prepare_fallback_item(item, &url, index, caption, key).await
-                    }
+                    prepare_fallback_item(item, &url, index, caption, key).await
                 }
-            } else {
-                let path = file.path().to_path_buf();
-                let media = media_from_file(&item, path, caption)
-                    .map_err(|message| FallbackError::Permanent { message })?;
-                Ok(PreparedItem {
-                    index,
-                    media: PreparedMedia::GroupItem(Box::new(media)),
-                    keep_alive: Some(file),
-                })
             }
+        }
+        Ok(DownloadedMedia::Streamed { file, ext }) => {
+            let path = file.path().to_path_buf();
+            let media = media_from_streamed_file(&item, path, ext, caption)
+                .map_err(|message| FallbackError::Permanent { message })?;
+            Ok(PreparedItem {
+                index,
+                media: PreparedMedia::GroupItem(Box::new(media)),
+                keep_alive: Some(file),
+            })
         }
         Err(FallbackError::MediaTooLarge) => {
             log::debug!("media exceeded upload cap for [key={key}] item={index}; trying fallback");
@@ -687,9 +683,13 @@ mod download_class_tests {
 
     #[test]
     fn download_errors_split_by_whether_a_retry_can_help() {
-        // Transport failure and a server-side hiccup: try again.
+        // Transport failure, disk write failure, and a server-side hiccup: try again.
         assert!(matches!(
             classify_download_error(FetchError::Transient("media status 503".into())),
+            FallbackError::Retryable { .. }
+        ));
+        assert!(matches!(
+            classify_download_error(FetchError::Io(std::io::Error::other("enospc"))),
             FallbackError::Retryable { .. }
         ));
         // The media is gone / the host refuses us: a retry repeats the 4xx.
@@ -778,13 +778,11 @@ mod download_class_tests {
             Some("cap"),
             |_item, _url| async move {
                 let bytes = tiny_jpeg();
-                let mut file = tempfile::Builder::new()
-                    .prefix(x_media::TEMP_FILE_PREFIX)
-                    .suffix(".jpg")
-                    .tempfile()
-                    .unwrap();
-                std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-                Ok((file, bytes::Bytes::from(bytes)))
+                let budget = photo::reserve_memory(photo::MAX_PHOTO_DOWNLOAD_BYTES).await;
+                Ok(DownloadedMedia::Photo {
+                    bytes: bytes::Bytes::from(bytes),
+                    budget,
+                })
             },
         )
         .await
@@ -1005,14 +1003,16 @@ mod download_class_tests {
             Some("cap"),
             |_item, url| async move {
                 assert_eq!(url, "https://video.twimg.com/mid.mp4");
-                let bytes = b"\x00\x00\x00\x18ftypisom".to_vec();
+                let bytes = b"\x00\x00\x00\x18ftypisom";
                 let mut file = tempfile::Builder::new()
                     .prefix(x_media::TEMP_FILE_PREFIX)
-                    .suffix(".mp4")
                     .tempfile()
                     .unwrap();
-                std::io::Write::write_all(file.as_file_mut(), &bytes).unwrap();
-                Ok((file, bytes::Bytes::from(bytes)))
+                std::io::Write::write_all(file.as_file_mut(), bytes).unwrap();
+                Ok(DownloadedMedia::Streamed {
+                    file,
+                    ext: sniff_ext(bytes),
+                })
             },
         )
         .await
