@@ -37,6 +37,30 @@ pub struct Config {
     pub webhook_secret_token: Option<String>,
 }
 
+const DEFAULT_EDIT_MESSAGE_TTL_SECS: u64 = 24 * 3600;
+const DEFAULT_LINK_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
+const DEFAULT_CAPTION_QUOTE_TEXT_CHARS: usize = 200;
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            admin_ids: Vec::new(),
+            allowed_users: Vec::new(),
+            allowed_chats: Vec::new(),
+            edit_message_ttl: Duration::from_secs(DEFAULT_EDIT_MESSAGE_TTL_SECS),
+            link_cache_ttl: Duration::from_secs(DEFAULT_LINK_CACHE_TTL_SECS),
+            caption_quote_text_chars: DEFAULT_CAPTION_QUOTE_TEXT_CHARS,
+            default_language: Locale::En,
+            webhook_enabled: false,
+            webhook_url: None,
+            webhook_listen: None,
+            webhook_port: None,
+            webhook_cert: None,
+            webhook_secret_token: None,
+        }
+    }
+}
+
 fn parse_i64_list_str(raw: &str, name: &str) -> Vec<i64> {
     let mut bad = Vec::new();
     let ids: Vec<i64> = raw
@@ -57,12 +81,6 @@ fn parse_i64_list_str(raw: &str, name: &str) -> Vec<i64> {
     ids
 }
 
-fn parse_i64_list(name: &str) -> Vec<i64> {
-    env::var(name)
-        .map(|s| parse_i64_list_str(&s, name))
-        .unwrap_or_default()
-}
-
 impl Config {
     /// True when the sender/chat may use the bot. When neither allowlist is
     /// configured, access is open; otherwise bot admins always pass and any
@@ -79,24 +97,42 @@ impl Config {
         user_ok || chat_ok
     }
 
+    /// Loads configuration from the process environment.
     pub fn load() -> Config {
+        Self::from_lookup(|name| env::var(name).ok())
+    }
+
+    /// Parses configuration from a key-value lookup closure. Pure and
+    /// race-free, so tests can exercise every setting without mutating process
+    /// environment variables.
+    pub fn from_lookup<F>(lookup: F) -> Config
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         // Fail-fast helpers: a misspelled value must not silently fall back
         // to a default and run with different behavior than the operator
         // intended — log a loud warning naming the variable instead.
-        fn parse_u64(name: &str, default: u64) -> u64 {
-            match env::var(name) {
-                Ok(v) => v.parse::<u64>().unwrap_or_else(|_| {
-                    log::warn!("invalid {name}; using default {default}");
-                    default
-                }),
-                Err(_) => default,
-            }
-        }
+        let parse_i64_list = |name: &str| {
+            lookup(name)
+                .map(|s| parse_i64_list_str(&s, name))
+                .unwrap_or_default()
+        };
 
-        /// A setting that must parse when it is set: an unparseable value warns
-        /// (naming the variable) and counts as unset.
-        fn parse_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
-            env::var(name).ok().and_then(|s| {
+        let parse_u64 = |name: &str, default: u64| match lookup(name) {
+            Some(v) => v.parse::<u64>().unwrap_or_else(|_| {
+                log::warn!("invalid {name}; using default {default}");
+                default
+            }),
+            None => default,
+        };
+
+        // A setting that must parse when it is set: an unparseable value warns
+        // (naming the variable) and counts as unset.
+        fn parse_opt<T: std::str::FromStr>(
+            lookup: &impl Fn(&str) -> Option<String>,
+            name: &str,
+        ) -> Option<T> {
+            lookup(name).and_then(|s| {
                 s.parse::<T>().ok().or_else(|| {
                     log::warn!("invalid {name}");
                     None
@@ -108,13 +144,20 @@ impl Config {
         let allowed_users = parse_i64_list("ALLOWED_USERS");
         let allowed_chats = parse_i64_list("ALLOWED_CHATS");
 
-        let edit_message_ttl =
-            Duration::from_secs(parse_u64("EDIT_MESSAGE_TTL_SECONDS", 24 * 3600));
-        let link_cache_ttl =
-            Duration::from_secs(parse_u64("LINK_CACHE_TTL_SECONDS", 7 * 24 * 3600));
-        let caption_quote_text_chars = parse_u64("CAPTION_QUOTE_TEXT_CHARS", 200) as usize;
-        let default_language = match env::var("DEFAULT_LANGUAGE") {
-            Ok(v) if !v.trim().is_empty() => Locale::parse_code(&v).unwrap_or_else(|| {
+        let edit_message_ttl = Duration::from_secs(parse_u64(
+            "EDIT_MESSAGE_TTL_SECONDS",
+            DEFAULT_EDIT_MESSAGE_TTL_SECS,
+        ));
+        let link_cache_ttl = Duration::from_secs(parse_u64(
+            "LINK_CACHE_TTL_SECONDS",
+            DEFAULT_LINK_CACHE_TTL_SECS,
+        ));
+        let caption_quote_text_chars = parse_u64(
+            "CAPTION_QUOTE_TEXT_CHARS",
+            DEFAULT_CAPTION_QUOTE_TEXT_CHARS as u64,
+        ) as usize;
+        let default_language = match lookup("DEFAULT_LANGUAGE") {
+            Some(v) if !v.trim().is_empty() => Locale::parse_code(&v).unwrap_or_else(|| {
                 log::warn!(
                     "invalid DEFAULT_LANGUAGE={v:?}; using default {} (supported: {})",
                     Locale::En.code(),
@@ -125,20 +168,18 @@ impl Config {
             _ => Locale::En,
         };
 
-        let webhook_enabled = env::var("WEBHOOK")
-            .is_ok_and(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"));
+        let webhook_enabled = lookup("WEBHOOK")
+            .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"));
         // The webhook settings are consumed by `.expect()` in main when
         // WEBHOOK=true, so an unparseable value fails fast at startup with a
         // clear message; still log here for the WEBHOOK=false case.
-        let webhook_url = parse_opt::<url::Url>("WEBHOOK_URL");
-        let webhook_listen = parse_opt::<IpAddr>("WEBHOOK_LISTEN");
-        let webhook_port = parse_opt::<u16>("WEBHOOK_PORT");
+        let webhook_url = parse_opt::<url::Url>(&lookup, "WEBHOOK_URL");
+        let webhook_listen = parse_opt::<IpAddr>(&lookup, "WEBHOOK_LISTEN");
+        let webhook_port = parse_opt::<u16>(&lookup, "WEBHOOK_PORT");
         // Empty strings count as unset (e.g. `-e WEBHOOK_CERT=` to disable a
         // value that would otherwise come from `.env`).
-        let webhook_cert = env::var("WEBHOOK_CERT").ok().filter(|s| !s.is_empty());
-        let webhook_secret_token = env::var("WEBHOOK_SECRET_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let webhook_cert = lookup("WEBHOOK_CERT").filter(|s| !s.is_empty());
+        let webhook_secret_token = lookup("WEBHOOK_SECRET_TOKEN").filter(|s| !s.is_empty());
 
         Config {
             admin_ids,
@@ -162,34 +203,31 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn config_from(pairs: &[(&str, &str)]) -> Config {
+        Config::from_lookup(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, val)| (*val).to_string())
+        })
+    }
+
     /// The ids an operator's `BOT_ADMIN` yields: blanks dropped, non-numeric
     /// entries warned about and skipped, the rest kept in order. Parsed once —
     /// the split used to parse every entry twice.
     #[test]
     fn bot_admin_keeps_the_numeric_ids_in_order() {
-        // SAFETY: no other test reads BOT_ADMIN, and the value is restored
-        // before this test returns.
-        let previous = env::var("BOT_ADMIN").ok();
-        unsafe { env::set_var("BOT_ADMIN", " 7 ,abc,42, ,") };
-        let ids = Config::load().admin_ids;
-        match previous {
-            Some(value) => unsafe { env::set_var("BOT_ADMIN", value) },
-            None => unsafe { env::remove_var("BOT_ADMIN") },
-        }
+        let ids = config_from(&[("BOT_ADMIN", " 7 ,abc,42, ,")]).admin_ids;
         assert_eq!(ids, vec![7, 42]);
     }
 
-    /// The webhook truth table: `Config::load` enables webhook mode only for
-    /// a case-insensitive `true|yes|1`, and everything else — including the
+    /// The webhook truth table: `Config::from_lookup` enables webhook mode only
+    /// for a case-insensitive `true|yes|1`, and everything else — including the
     /// classic misspelling "on", which an operator would expect to work — is
     /// polling. Without this pin a typo silently ran a different transport
     /// (with P0's fail-fast secret check, or with no listener at all).
     #[test]
     fn webhook_flag_is_a_case_insensitive_truth_table() {
-        // SAFETY: no other test *mutates* WEBHOOK, the value is restored
-        // before this test returns, and concurrent Config::load callers in
-        // other tests assert fields other than webhook_enabled.
-        let previous = env::var("WEBHOOK").ok();
         for (value, expected) in [
             ("true", true),
             ("TRUE", true),
@@ -199,16 +237,11 @@ mod tests {
             ("on", false),
             ("", false),
         ] {
-            unsafe { env::set_var("WEBHOOK", value) };
             assert_eq!(
-                Config::load().webhook_enabled,
+                config_from(&[("WEBHOOK", value)]).webhook_enabled,
                 expected,
                 "WEBHOOK={value:?}"
             );
-        }
-        match previous {
-            Some(value) => unsafe { env::set_var("WEBHOOK", value) },
-            None => unsafe { env::remove_var("WEBHOOK") },
         }
     }
 
@@ -218,20 +251,11 @@ mod tests {
     /// when the buttons stop working.
     #[test]
     fn invalid_ttl_falls_back_to_the_default() {
-        // SAFETY: no other test *mutates* EDIT_MESSAGE_TTL_SECONDS; restored
-        // below, and no other test asserts the TTL field.
-        let previous = env::var("EDIT_MESSAGE_TTL_SECONDS").ok();
-        unsafe { env::set_var("EDIT_MESSAGE_TTL_SECONDS", "not-a-number") };
-        let invalid = Config::load().edit_message_ttl;
-        unsafe { env::set_var("EDIT_MESSAGE_TTL_SECONDS", "120") };
-        let valid = Config::load().edit_message_ttl;
-        match previous {
-            Some(value) => unsafe { env::set_var("EDIT_MESSAGE_TTL_SECONDS", value) },
-            None => unsafe { env::remove_var("EDIT_MESSAGE_TTL_SECONDS") },
-        }
+        let invalid = config_from(&[("EDIT_MESSAGE_TTL_SECONDS", "not-a-number")]).edit_message_ttl;
+        let valid = config_from(&[("EDIT_MESSAGE_TTL_SECONDS", "120")]).edit_message_ttl;
         assert_eq!(
             invalid,
-            Duration::from_secs(24 * 3600),
+            Duration::from_secs(DEFAULT_EDIT_MESSAGE_TTL_SECS),
             "an unparseable value falls back to the default"
         );
         assert_eq!(
@@ -246,24 +270,11 @@ mod tests {
     /// line — while a present value is kept (the `-e VAR=` disable idiom).
     #[test]
     fn blank_webhook_cert_and_secret_count_as_unset() {
-        // SAFETY: no other test *mutates* these two, both are restored
-        // below, and no other test asserts them.
-        let prev_cert = env::var("WEBHOOK_CERT").ok();
-        let prev_secret = env::var("WEBHOOK_SECRET_TOKEN").ok();
-        unsafe { env::set_var("WEBHOOK_CERT", "") };
-        unsafe { env::set_var("WEBHOOK_SECRET_TOKEN", "") };
-        let blank = Config::load();
-        unsafe { env::set_var("WEBHOOK_CERT", "/x/cert.pem") };
-        unsafe { env::set_var("WEBHOOK_SECRET_TOKEN", "s3cret") };
-        let present = Config::load();
-        match prev_cert {
-            Some(value) => unsafe { env::set_var("WEBHOOK_CERT", value) },
-            None => unsafe { env::remove_var("WEBHOOK_CERT") },
-        }
-        match prev_secret {
-            Some(value) => unsafe { env::set_var("WEBHOOK_SECRET_TOKEN", value) },
-            None => unsafe { env::remove_var("WEBHOOK_SECRET_TOKEN") },
-        }
+        let blank = config_from(&[("WEBHOOK_CERT", ""), ("WEBHOOK_SECRET_TOKEN", "")]);
+        let present = config_from(&[
+            ("WEBHOOK_CERT", "/x/cert.pem"),
+            ("WEBHOOK_SECRET_TOKEN", "s3cret"),
+        ]);
         assert_eq!(blank.webhook_cert, None, "blank must read as unset");
         assert_eq!(blank.webhook_secret_token, None, "blank must read as unset");
         assert_eq!(present.webhook_cert.as_deref(), Some("/x/cert.pem"));
@@ -280,10 +291,10 @@ mod tests {
 
     #[test]
     fn allowlist_truth_table() {
-        let mut cfg = Config::load();
-        cfg.admin_ids = vec![1];
-        cfg.allowed_users = vec![];
-        cfg.allowed_chats = vec![];
+        let mut cfg = Config {
+            admin_ids: vec![1],
+            ..Config::default()
+        };
 
         // Open when both lists are empty.
         assert!(cfg.is_allowed(Some(-100), Some(99)));
@@ -306,17 +317,42 @@ mod tests {
 
     #[test]
     fn default_language_parses_valid_and_falls_back_on_invalid() {
-        // SAFETY: no other test mutates DEFAULT_LANGUAGE; restored before return.
-        let previous = env::var("DEFAULT_LANGUAGE").ok();
-        unsafe { env::set_var("DEFAULT_LANGUAGE", "zh-CN") };
-        assert_eq!(Config::load().default_language, Locale::ZhCn);
-        unsafe { env::set_var("DEFAULT_LANGUAGE", "unknown-lang") };
-        assert_eq!(Config::load().default_language, Locale::En);
-        unsafe { env::set_var("DEFAULT_LANGUAGE", "") };
-        assert_eq!(Config::load().default_language, Locale::En);
-        match previous {
-            Some(value) => unsafe { env::set_var("DEFAULT_LANGUAGE", value) },
-            None => unsafe { env::remove_var("DEFAULT_LANGUAGE") },
-        }
+        assert_eq!(
+            config_from(&[("DEFAULT_LANGUAGE", "zh-CN")]).default_language,
+            Locale::ZhCn
+        );
+        assert_eq!(
+            config_from(&[("DEFAULT_LANGUAGE", "unknown-lang")]).default_language,
+            Locale::En
+        );
+        assert_eq!(
+            config_from(&[("DEFAULT_LANGUAGE", "")]).default_language,
+            Locale::En
+        );
+    }
+
+    #[test]
+    fn empty_lookup_matches_default_config() {
+        let from_empty = config_from(&[]);
+        let default = Config::default();
+        assert_eq!(from_empty.admin_ids, default.admin_ids);
+        assert_eq!(from_empty.allowed_users, default.allowed_users);
+        assert_eq!(from_empty.allowed_chats, default.allowed_chats);
+        assert_eq!(from_empty.edit_message_ttl, default.edit_message_ttl);
+        assert_eq!(from_empty.link_cache_ttl, default.link_cache_ttl);
+        assert_eq!(
+            from_empty.caption_quote_text_chars,
+            default.caption_quote_text_chars
+        );
+        assert_eq!(from_empty.default_language, default.default_language);
+        assert_eq!(from_empty.webhook_enabled, default.webhook_enabled);
+        assert_eq!(from_empty.webhook_url, default.webhook_url);
+        assert_eq!(from_empty.webhook_listen, default.webhook_listen);
+        assert_eq!(from_empty.webhook_port, default.webhook_port);
+        assert_eq!(from_empty.webhook_cert, default.webhook_cert);
+        assert_eq!(
+            from_empty.webhook_secret_token,
+            default.webhook_secret_token
+        );
     }
 }
