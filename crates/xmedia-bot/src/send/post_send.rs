@@ -29,7 +29,7 @@ pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Ve
     let Some(cache_data) = task.cache_data() else {
         return;
     };
-    if cache_data.media.iter().any(|m| !m.file_id.is_empty()) || media.is_empty() {
+    if cache_data.has_file_ids() || media.is_empty() {
         return;
     }
     let mut post = cache_data.clone();
@@ -51,11 +51,11 @@ pub(super) async fn cache_animation_send(
         cache_sent_task(
             ctx,
             task,
-            vec![CachedMedia {
-                kind: CachedMediaKind::Animation,
+            vec![CachedMedia::new(
+                CachedMediaKind::Animation,
                 file_id,
-                url: super::replayable_cache_url(source_url),
-            }],
+                super::replayable_cache_url(source_url),
+            )],
         )
         .await;
     }
@@ -102,9 +102,7 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
     let Some(mut entry) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await else {
         return;
     };
-    let degradable = entry.media.iter().all(|m| !m.url.is_empty())
-        && entry.media.iter().any(|m| !m.file_id.is_empty());
-    if !degradable {
+    if !entry.is_degradable() {
         log::debug!("removing stale link cache entry for [key={key}]");
         ctx.link_cache.remove(&key).await;
         return;

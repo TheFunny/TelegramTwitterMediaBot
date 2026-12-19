@@ -545,7 +545,7 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
         .filter_map(|(i, media)| {
             let id = i.to_string();
             let caption = || caption.to_string();
-            if !media.file_id.is_empty() {
+            if media.has_file_id() {
                 return Some(cached_result(
                     id,
                     media.kind,
@@ -559,17 +559,39 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
                 return None;
             }
             let url = url::Url::parse(&media.url).ok()?;
-            if matches!(media.kind, CachedMediaKind::Video)
-                || (matches!(media.kind, CachedMediaKind::Animation) && !is_gif_url(&url))
-            {
-                log::debug!("inline: skipping a cached video/mp4-gif with no thumbnail {i}");
-                return None;
-            }
+            let valid_thumb = media
+                .thumbnail_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !x_media::site::needs_media_headers(t))
+                .and_then(|t| url::Url::parse(t).ok())
+                .filter(|u| matches!(u.scheme(), "http" | "https"));
+            let thumbnail = match media.kind {
+                CachedMediaKind::Photo => valid_thumb.unwrap_or_else(|| url.clone()),
+                CachedMediaKind::Animation if is_gif_url(&url) => {
+                    valid_thumb.unwrap_or_else(|| url.clone())
+                }
+                CachedMediaKind::Video | CachedMediaKind::Animation => match valid_thumb {
+                    Some(t) => t,
+                    None => {
+                        log::debug!(
+                            "inline: skipping a cached video/mp4-gif with no thumbnail {i}"
+                        );
+                        return None;
+                    }
+                },
+            };
+            let url = media
+                .fallback_url
+                .as_deref()
+                .filter(|u| !x_media::site::needs_media_headers(u))
+                .and_then(|u| url::Url::parse(u).ok())
+                .unwrap_or(url);
             Some(url_result(
                 id,
                 media.kind,
-                url.clone(),
                 url,
+                thumbnail,
                 video_title.clone(),
                 caption(),
             ))
@@ -626,16 +648,16 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let mut entry = cached_photo();
         entry.media = vec![
-            CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: "AgAC-photo".into(),
-                url: "https://i.pximg.net/img-original/img/1.jpg".into(),
-            },
-            CachedMedia {
-                kind: CachedMediaKind::Animation,
-                file_id: "AgAC-gif".into(),
-                url: "https://i.pximg.net/img-original/img/1.gif".into(),
-            },
+            CachedMedia::new(
+                CachedMediaKind::Photo,
+                "AgAC-photo",
+                "https://i.pximg.net/img-original/img/1.jpg",
+            ),
+            CachedMedia::new(
+                CachedMediaKind::Animation,
+                "AgAC-gif",
+                "https://i.pximg.net/img-original/img/1.gif",
+            ),
         ];
         stores.link_cache().put("twitter:1", &entry).await;
 
@@ -663,17 +685,12 @@ mod tests {
         let ctx = stores.ctx(&sender);
 
         let mut entry = cached_photo();
+        let mut video_with_thumb = CachedMedia::new(CachedMediaKind::Video, "", "https://v/2.mp4");
+        video_with_thumb.thumbnail_url = Some("https://v/2.jpg".into());
         entry.media = vec![
-            CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: String::new(),
-                url: "https://p/1.jpg".into(),
-            },
-            CachedMedia {
-                kind: CachedMediaKind::Video,
-                file_id: String::new(),
-                url: "https://v/1.mp4".into(),
-            },
+            CachedMedia::new(CachedMediaKind::Photo, "", "https://p/1.jpg"),
+            CachedMedia::new(CachedMediaKind::Video, "", "https://v/1.mp4"),
+            video_with_thumb,
         ];
         stores.link_cache().put("twitter:1", &entry).await;
         answer_inline_query(&ctx, inline_query("https://x.com/u/status/1"))
@@ -681,26 +698,32 @@ mod tests {
             .unwrap();
         assert_eq!(
             sender.inline_answers(),
-            vec![vec!["photo:https://p/1.jpg"]],
-            "the degradable photo goes out by URL, the poster-less video is skipped"
+            vec![vec!["photo:https://p/1.jpg", "video:https://v/2.mp4"]],
+            "the photo and thumbnailed video go out by URL; the poster-less video is skipped"
         );
 
         // Nothing servable: a pixiv original needs a Referer Telegram does not
         // send.
         stores.link_cache().remove("twitter:1").await;
         let mut entry = cached_photo();
-        entry.media = vec![CachedMedia {
-            kind: CachedMediaKind::Photo,
-            file_id: String::new(),
-            url: "https://i.pximg.net/img-original/img/1.jpg".into(),
-        }];
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Photo,
+            "",
+            "https://i.pximg.net/img-original/img/1.jpg",
+        )];
         stores.link_cache().put("twitter:1", &entry).await;
         answer_inline_query(&ctx, inline_query("https://x.com/u/status/1"))
             .await
             .unwrap();
         assert_eq!(
             sender.inline_answers(),
-            vec![vec!["photo:https://p/1.jpg".to_string()], Vec::new()],
+            vec![
+                vec![
+                    "photo:https://p/1.jpg".to_string(),
+                    "video:https://v/2.mp4".to_string()
+                ],
+                Vec::new()
+            ],
             "a query with nothing servable is still answered, with no results"
         );
     }
@@ -723,10 +746,12 @@ mod tests {
         let sender = MockSender::scripted(vec![], || api_error("boom"));
         let mut entry = cached_photo();
         entry.media = (0..51)
-            .map(|i| CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: format!("id-{i}"),
-                url: format!("https://p/{i}.jpg"),
+            .map(|i| {
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    format!("id-{i}"),
+                    format!("https://p/{i}.jpg"),
+                )
             })
             .collect();
         let results = cached_inline_results(&entry, "caption");
@@ -814,11 +839,11 @@ mod tests {
         let mut entry = cached_photo();
         entry.title = String::new();
         entry.content = "First line &amp; more\nSecond line".into();
-        entry.media = vec![CachedMedia {
-            kind: CachedMediaKind::Video,
-            file_id: "BAAC-vid".into(),
-            url: "https://video.twimg.com/v.mp4".into(),
-        }];
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Video,
+            "BAAC-vid",
+            "https://video.twimg.com/v.mp4",
+        )];
         let results = cached_inline_results(&entry, "caption");
         match &results[0] {
             InlineQueryResult::CachedVideo(v) => {
@@ -835,16 +860,12 @@ mod tests {
         //    degraded .mp4 animation without thumbnail is skipped.
         let mut gif_entry = cached_photo();
         gif_entry.media = vec![
-            CachedMedia {
-                kind: CachedMediaKind::Animation,
-                file_id: String::new(),
-                url: "https://m.example/a.gif".into(),
-            },
-            CachedMedia {
-                kind: CachedMediaKind::Animation,
-                file_id: String::new(),
-                url: "https://video.twimg.com/g.mp4".into(),
-            },
+            CachedMedia::new(CachedMediaKind::Animation, "", "https://m.example/a.gif"),
+            CachedMedia::new(
+                CachedMediaKind::Animation,
+                "",
+                "https://video.twimg.com/g.mp4",
+            ),
         ];
         let gif_results = cached_inline_results(&gif_entry, "caption");
         assert_eq!(
@@ -933,11 +954,11 @@ mod tests {
         // 2. Link gets cached (e.g. sent in private chat).
         let mut entry = cached_photo();
         entry.url = "https://www.pixiv.net/artworks/152282656".into();
-        entry.media = vec![CachedMedia {
-            kind: CachedMediaKind::Photo,
-            file_id: "AgAC-pixiv".into(),
-            url: "https://i.pximg.net/img-original/img/2026/11/20/20/00/23/152282656_p0.png".into(),
-        }];
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Photo,
+            "AgAC-pixiv",
+            "https://i.pximg.net/img-original/img/2026/11/20/20/00/23/152282656_p0.png",
+        )];
         stores.link_cache().put("pixiv:152282656", &entry).await;
 
         // 3. Same Pixiv link queried again now serves the cached file_id with cache_time = 300.

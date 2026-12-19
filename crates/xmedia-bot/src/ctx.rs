@@ -121,11 +121,11 @@ pub(crate) mod test_support {
             author_url: "au".into(),
             tags: String::new(),
             sensitive: false,
-            media: vec![CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: "AgAC-file-id".into(),
-                url: "https://pbs.twimg.com/media/photo.jpg".into(),
-            }],
+            media: vec![CachedMedia::new(
+                CachedMediaKind::Photo,
+                "AgAC-file-id",
+                "https://pbs.twimg.com/media/photo.jpg",
+            )],
             alias_keys: Vec::new(),
         }
     }

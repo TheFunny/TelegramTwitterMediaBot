@@ -32,6 +32,36 @@ pub struct CachedMedia {
     /// existed — those can only be dropped and re-fetched.
     #[serde(default)]
     pub url: String,
+    /// Optional smaller variant URL so a degraded cache entry retains oversize
+    /// fallback behavior without re-fetching the source site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+    /// Optional remote poster/thumbnail URL so degraded inline videos and MP4
+    /// animations remain servable without re-fetching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+}
+
+impl CachedMedia {
+    pub fn new(kind: CachedMediaKind, file_id: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            kind,
+            file_id: file_id.into(),
+            url: url.into(),
+            fallback_url: None,
+            thumbnail_url: None,
+        }
+    }
+
+    /// True when this item carries a Telegram `file_id` (not degraded).
+    pub fn has_file_id(&self) -> bool {
+        !self.file_id.is_empty()
+    }
+
+    /// True when the `file_id` was cleared and only the source URL remains.
+    pub fn is_degraded(&self) -> bool {
+        self.file_id.is_empty()
+    }
 }
 
 /// Everything needed to re-send a post without touching the source site:
@@ -57,6 +87,21 @@ pub struct CachedPost {
     /// pointing at the same cached entry.
     #[serde(default)]
     pub alias_keys: Vec<String>,
+}
+
+impl CachedPost {
+    /// True when at least one media item still carries a Telegram `file_id`.
+    pub fn has_file_ids(&self) -> bool {
+        self.media.iter().any(CachedMedia::has_file_id)
+    }
+
+    /// True when file ids can be cleared while keeping replayable source URLs
+    /// for every item.
+    pub fn is_degradable(&self) -> bool {
+        !self.media.is_empty()
+            && self.media.iter().all(|m| !m.url.is_empty())
+            && self.has_file_ids()
+    }
 }
 
 /// Collects `primary_key` together with every alias key recorded on `post`,

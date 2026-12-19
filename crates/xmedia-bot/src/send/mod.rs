@@ -397,10 +397,20 @@ pub(super) fn replayable_cache_url(media: &str) -> String {
 fn collect_file_ids(messages: &[Message], batch: &[MediaItemPayload], out: &mut Vec<CachedMedia>) {
     for (message, item) in messages.iter().zip(batch.iter()) {
         if let Some(file_id) = file_id_of_message(message, item) {
+            let fallback_url = item
+                .fallback_url()
+                .filter(|u| is_http_url(u))
+                .map(str::to_string);
+            let thumbnail_url = item
+                .thumbnail_url()
+                .filter(|u| is_http_url(u))
+                .map(str::to_string);
             out.push(CachedMedia {
                 kind: kind_of_item(item),
                 file_id,
                 url: replayable_cache_url(item_url(item)),
+                fallback_url,
+                thumbnail_url,
             });
         }
     }
@@ -1988,11 +1998,11 @@ mod tests {
         cache_sent_task(
             &ctx,
             &task,
-            vec![CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: "fresh-id".into(),
-                url: "https://pbs.twimg.com/media/photo.jpg".into(),
-            }],
+            vec![CachedMedia::new(
+                CachedMediaKind::Photo,
+                "fresh-id",
+                "https://pbs.twimg.com/media/photo.jpg",
+            )],
         )
         .await;
 
@@ -2013,11 +2023,7 @@ mod tests {
         cache_sent_task(
             &ctx,
             &cached_sequence_task(),
-            vec![CachedMedia {
-                kind: CachedMediaKind::Photo,
-                file_id: "other-id".into(),
-                url: String::new(),
-            }],
+            vec![CachedMedia::new(CachedMediaKind::Photo, "other-id", "")],
         )
         .await;
         let entry = stores
@@ -2058,11 +2064,11 @@ mod tests {
             batch_index: 0,
             sent_message_ids: vec![],
         };
-        let sent_media = vec![CachedMedia {
-            kind: CachedMediaKind::Photo,
-            file_id: "bsky-file-id".into(),
-            url: "https://cdn/1.jpg".into(),
-        }];
+        let sent_media = vec![CachedMedia::new(
+            CachedMediaKind::Photo,
+            "bsky-file-id",
+            "https://cdn/1.jpg",
+        )];
         cache_sent_task(&ctx, &task, sent_media).await;
 
         let alias_hit = stores

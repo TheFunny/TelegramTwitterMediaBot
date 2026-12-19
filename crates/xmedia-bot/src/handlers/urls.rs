@@ -247,10 +247,14 @@ pub(super) fn media_to_payload_with_key(
         Media::Video { .. } => MediaItemPayload::Video {
             media: media_ref,
             has_spoiler: sensitive,
-            // Telegram Bot API only accepts multipart uploads (`attach://...`)
-            // for `InputMediaVideo.thumbnail`, not remote HTTP(S) URLs; omit it
-            // so Telegram generates its own preview cleanly.
-            thumbnail: None,
+            // Remote HTTP(S) thumbnails are skipped by `input_media::media_from`
+            // (Telegram Bot API only accepts multipart thumbnails), but kept on
+            // the payload so `collect_file_ids` can persist them to `LinkCache`
+            // for degraded inline answers.
+            thumbnail: media
+                .thumbnail_url()
+                .filter(|u| crate::send::is_http_url(u))
+                .map(str::to_string),
             fallback_url,
         },
         // Single animations route to SendAnimation in Task::from_items; when
@@ -343,15 +347,12 @@ async fn dispatch_send(
 fn cached_media_payload(media: &CachedMedia, sensitive: bool) -> MediaItemPayload {
     // The entry's file id when it has one, else its source URL (a permanently
     // failed send degrades the entry and clears the id).
-    let source = if media.file_id.is_empty() {
+    let source = if media.is_degraded() {
         MediaRef::Source(media.url.clone())
     } else {
         MediaRef::FileId(media.file_id.clone())
     };
-    // A degraded item carries no smaller variant: a fresh fetch's would, but
-    // the item is what the source itself sent, so an oversize is handled by the
-    // upload fallback rather than by a URL that was never recorded.
-    let fallback_url = None;
+    let fallback_url = media.fallback_url.clone();
     match media.kind {
         CachedMediaKind::Photo => MediaItemPayload::Photo {
             media: source,
@@ -361,7 +362,7 @@ fn cached_media_payload(media: &CachedMedia, sensitive: bool) -> MediaItemPayloa
         CachedMediaKind::Video => MediaItemPayload::Video {
             media: source,
             has_spoiler: sensitive,
-            thumbnail: None,
+            thumbnail: media.thumbnail_url.clone(),
             fallback_url,
         },
         CachedMediaKind::Animation => MediaItemPayload::Animation {
@@ -997,11 +998,11 @@ mod tests {
         let sender = MockSender::scripted(vec![Outcome::AnimationOk], permanent_error);
         let ctx = stores.ctx(&sender);
         let mut entry = cached_photo();
-        entry.media = vec![CachedMedia {
-            kind: CachedMediaKind::Animation,
-            file_id: "AgAC-gif".into(),
-            url: "https://p/1.gif".into(),
-        }];
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Animation,
+            "AgAC-gif",
+            "https://p/1.gif",
+        )];
         stores.link_cache().put("twitter:1", &entry).await;
 
         url_media(
@@ -1026,11 +1027,7 @@ mod tests {
     /// file id when there is one, the source URL when the entry was degraded.
     #[test]
     fn cached_media_payload_prefers_the_file_id_over_the_url() {
-        let with_id = CachedMedia {
-            kind: CachedMediaKind::Photo,
-            file_id: "AgAC".into(),
-            url: "https://p/1.jpg".into(),
-        };
+        let with_id = CachedMedia::new(CachedMediaKind::Photo, "AgAC", "https://p/1.jpg");
         match cached_media_payload(&with_id, true) {
             MediaItemPayload::Photo {
                 media: MediaRef::FileId(media),
@@ -1043,19 +1040,19 @@ mod tests {
             other => panic!("expected a photo payload by file id, got {other:?}"),
         }
 
-        let degraded = CachedMedia {
-            kind: CachedMediaKind::Video,
-            file_id: String::new(),
-            url: "https://v/1.mp4".into(),
-        };
+        let mut degraded = CachedMedia::new(CachedMediaKind::Video, "", "https://v/1.mp4");
+        degraded.fallback_url = Some("https://v/1_low.mp4".into());
+        degraded.thumbnail_url = Some("https://v/1_thumb.jpg".into());
         match cached_media_payload(&degraded, false) {
             MediaItemPayload::Video {
                 media: MediaRef::Source(media),
                 fallback_url,
+                thumbnail,
                 ..
             } => {
                 assert_eq!(media, "https://v/1.mp4", "a degraded send goes by URL");
-                assert!(fallback_url.is_none());
+                assert_eq!(fallback_url.as_deref(), Some("https://v/1_low.mp4"));
+                assert_eq!(thumbnail.as_deref(), Some("https://v/1_thumb.jpg"));
             }
             other => panic!("expected a video payload by URL, got {other:?}"),
         }
