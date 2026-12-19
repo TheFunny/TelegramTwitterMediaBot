@@ -596,11 +596,11 @@ static PIXIV_CLIENT: LazyLock<Option<PixivAPI>> =
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn enabled() -> bool {
-    !DISABLED.load(Ordering::Relaxed) && refresh_token_from_env().is_some()
+    !DISABLED.load(Ordering::Relaxed) && is_configured()
 }
 
 pub fn is_configured() -> bool {
-    refresh_token_from_env().is_some()
+    PIXIV_CLIENT.is_some()
 }
 
 /// Permanently disables pixiv until the next process start (or `/recheck_pixiv`).
@@ -646,27 +646,20 @@ mod tests {
     use super::*;
     use dotenvy::dotenv;
 
-    /// An empty `PIXIV_REFRESH_TOKEN` (what compose injects for a blank
-    /// `.env` value, and what an unset GitHub secret looks like) must read as
-    /// "not configured", exactly like unset — otherwise a default deployment
-    /// sends an empty refresh token to OAuth and fails login validation on
-    /// every boot.
+    /// An empty or whitespace-only `PIXIV_REFRESH_TOKEN` (what compose injects
+    /// for a blank `.env` value, and what an unset GitHub secret looks like)
+    /// must read as "not configured", exactly like unset — otherwise a default
+    /// deployment sends an empty refresh token to OAuth and fails login
+    /// validation on every boot.
     #[test]
     fn empty_refresh_token_reads_as_unset() {
-        // SAFETY: the value is restored before returning; `enabled()` keys on
-        // this variable alone and no other test mutates it. Concurrent readers
-        // see unset or empty, which this very fix makes the same answer.
-        let previous = env::var("PIXIV_REFRESH_TOKEN").ok();
-        unsafe { env::set_var("PIXIV_REFRESH_TOKEN", "") };
-        let empty = enabled();
-        unsafe { env::remove_var("PIXIV_REFRESH_TOKEN") };
-        let unset = enabled();
-        match previous {
-            Some(value) => unsafe { env::set_var("PIXIV_REFRESH_TOKEN", value) },
-            None => unsafe { env::remove_var("PIXIV_REFRESH_TOKEN") },
-        }
-        assert!(!empty, "an empty token must not enable pixiv");
-        assert_eq!(empty, unset, "empty must read exactly like unset");
+        assert_eq!(trim_token(None), None);
+        assert_eq!(trim_token(Some(String::new())), None);
+        assert_eq!(trim_token(Some("   \t\n".into())), None);
+        assert_eq!(
+            trim_token(Some("  token-123  ".into())),
+            Some("token-123".into())
+        );
     }
 
     #[tokio::test]
