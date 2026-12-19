@@ -2,8 +2,8 @@
 //! caption templates, caption formats, and `/settings`.
 
 use super::{
-    MAX_SETTINGS_CHARS, cap_text, chat_state_read_error, reply_to_cmd, require_chat_admin,
-    supported_sites_list,
+    MAX_SETTINGS_CHARS, cap_text, chat_state_read_error, chat_state_save_error, reply_to_cmd,
+    require_chat_admin, supported_sites_list,
 };
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale_from};
@@ -146,7 +146,7 @@ pub(super) async fn handle_language(
             .await
         {
             Ok((_, true)) => crate::tr!(effective, "language.reset_auto"),
-            Ok((_, false)) => crate::tr!(effective, "language.reset_auto_memory_only"),
+            Ok((_, false)) => chat_state_save_error(locale),
             Err(()) => chat_state_read_error(locale),
         };
         return reply_to_cmd(ctx, message, text).await;
@@ -172,11 +172,7 @@ pub(super) async fn handle_language(
         .await
     {
         Ok((_, true)) => crate::tr!(target, "language.updated", lang = target.display_label()),
-        Ok((_, false)) => crate::tr!(
-            target,
-            "language.updated_memory_only",
-            lang = target.display_label()
-        ),
+        Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
@@ -294,7 +290,7 @@ pub(super) async fn handle_set_forward_channel(
                     if persisted {
                         crate::tr!(locale, "forward_channel.set_ok")
                     } else {
-                        crate::tr!(locale, "forward_channel.set_memory_only")
+                        chat_state_save_error(locale)
                     }
                 }
                 Err(()) => chat_state_read_error(locale),
@@ -340,7 +336,8 @@ pub(super) async fn handle_remove_forward_channel(
         })
         .await
     {
-        Ok((text, _)) => text,
+        Ok((text, true)) => text,
+        Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
@@ -371,7 +368,8 @@ pub(super) async fn handle_edit_before_forward(
         })
         .await
     {
-        Ok((text, _)) => text,
+        Ok((text, true)) => text,
+        Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await
@@ -426,9 +424,7 @@ pub(super) async fn handle_set_template(
                         .await
                     {
                         Ok((Ok(()), true)) => crate::tr!(locale, "template.saved", name = name),
-                        Ok((Ok(()), false)) => {
-                            crate::tr!(locale, "template.saved_memory_only", name = name)
-                        }
+                        Ok((Ok(()), false)) => chat_state_save_error(locale),
                         Ok((Err(()), _)) => {
                             crate::tr!(locale, "template.max_reached", max = MAX_TEMPLATES)
                         }
@@ -461,7 +457,8 @@ pub(super) async fn handle_remove_template(
         .update(chat_id, |data| data.template.remove(&name).is_some())
         .await
     {
-        Ok((true, _)) => crate::tr!(locale, "template.removed", name = name),
+        Ok((true, true)) => crate::tr!(locale, "template.removed", name = name),
+        Ok((true, false)) => chat_state_save_error(locale),
         Ok((false, _)) => {
             let names = sorted_template_names(&ctx.chat_store.get(chat_id).await);
             if names.is_empty() {
@@ -536,7 +533,7 @@ pub(super) async fn handle_set_format(
             .await
         {
             Ok((_, true)) => crate::tr!(locale, "format.reset_ok"),
-            Ok((_, false)) => crate::tr!(locale, "format.reset_memory_only"),
+            Ok((_, false)) => chat_state_save_error(locale),
             Err(()) => chat_state_read_error(locale),
         };
         return reply_to_cmd(ctx, message, text).await;
@@ -567,7 +564,7 @@ pub(super) async fn handle_set_format(
         .await
     {
         Ok((_, true)) => crate::tr!(locale, "format.set_ok"),
-        Ok((_, false)) => crate::tr!(locale, "format.set_memory_only"),
+        Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
     reply_to_cmd(ctx, message, text).await

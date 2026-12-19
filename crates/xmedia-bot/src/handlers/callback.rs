@@ -22,6 +22,7 @@ enum ClaimResult {
     Missing,
     Expired,
     NoChannel,
+    SaveFailed,
     Claimed {
         edit: EditMessage,
         channel_id: Option<i64>,
@@ -37,7 +38,7 @@ async fn claim_prompt(
     require_channel: bool,
 ) -> Result<ClaimResult, ()> {
     let ttl = ctx.config.edit_message_ttl;
-    let (outcome, _) = ctx
+    let (outcome, saved) = ctx
         .chat_store
         .update(chat_id, |data| {
             let Some(entry) = data.edit_message.get(&prompt_message_id) else {
@@ -60,6 +61,9 @@ async fn claim_prompt(
             }
         })
         .await?;
+    if !saved && matches!(outcome, ClaimResult::Claimed { .. }) {
+        return Ok(ClaimResult::SaveFailed);
+    }
     Ok(outcome)
 }
 
@@ -87,6 +91,7 @@ async fn claim_or_answer(
             );
             crate::tr!(locale, "callback.no_channel")
         }
+        Ok(ClaimResult::SaveFailed) => crate::tr!(locale, "common.chat_state_save_error"),
         Err(()) => crate::tr!(locale, "common.chat_state_read_error"),
     };
     let _ = ctx

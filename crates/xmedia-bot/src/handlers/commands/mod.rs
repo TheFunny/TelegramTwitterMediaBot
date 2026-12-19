@@ -112,6 +112,10 @@ pub(super) fn chat_state_read_error(locale: Locale) -> String {
     crate::tr!(locale, "common.chat_state_read_error")
 }
 
+pub(super) fn chat_state_save_error(locale: Locale) -> String {
+    crate::tr!(locale, "common.chat_state_save_error")
+}
+
 /// Builds the localized `/` command list shared by Telegram's `setMyCommands`
 /// and the `/help` output.
 pub(crate) fn localized_bot_commands(locale: Locale) -> Vec<BotCommand> {

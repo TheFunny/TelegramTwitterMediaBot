@@ -110,11 +110,12 @@ impl ChatStore {
         }
     }
 
-    /// Loads persisted state, distinguishing a missing row and a failed read
-    /// from valid default settings. Only the ordinary read-only `get` path is
-    /// allowed to degrade to defaults; mutations must not write those defaults
-    /// back over a real row.
-    async fn load(&self, chat_id: i64) -> Result<ChatData, ()> {
+    /// Loads persisted state while the caller already holds `lock_for(chat_id)`,
+    /// distinguishing a missing row and a failed read from valid default
+    /// settings. Only the ordinary read-only `get` path is allowed to degrade
+    /// to defaults; mutations must not write those defaults back over a real
+    /// row.
+    async fn load_locked(&self, chat_id: i64) -> Result<ChatData, ()> {
         if let Some(data) = self.cache.lock().get(&chat_id) {
             return Ok(data.clone());
         }
@@ -161,13 +162,22 @@ impl ChatStore {
                 }
             }
         }
-        // Only fill a miss: an unconditional insert would let this (possibly
-        // stale) snapshot overwrite what a concurrent set just wrote.
-        self.cache
-            .lock()
-            .entry(chat_id)
-            .or_insert_with(|| data.clone());
+        // Safe to insert unconditionally: the caller holds `lock_for(chat_id)`,
+        // serializing cache fills against concurrent `update` and `prune_expired`.
+        self.cache.lock().insert(chat_id, data.clone());
         Ok(data)
+    }
+
+    /// Reads from the in-memory cache on hit, or serializes a cache-miss fill
+    /// behind the per-chat lock so a stale DB read can never repopulate an
+    /// entry after a concurrent `update` + `prune_expired` eviction.
+    async fn load(&self, chat_id: i64) -> Result<ChatData, ()> {
+        if let Some(data) = self.cache.lock().get(&chat_id) {
+            return Ok(data.clone());
+        }
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        self.load_locked(chat_id).await
     }
 
     /// Read-only access may degrade to defaults for display and control flow.
@@ -272,7 +282,7 @@ impl ChatStore {
     ) -> Result<(R, bool), ()> {
         let lock = self.lock_for(chat_id);
         let _guard = lock.lock().await;
-        let before = self.load(chat_id).await?;
+        let before = self.load_locked(chat_id).await?;
         let mut after = before.clone();
         let r = f(&mut after);
         let settings_payload = (!before.settings_eq(&after)).then(|| after.serialize_settings());
@@ -297,19 +307,15 @@ impl ChatStore {
         if settings_payload.is_none() && upserts.is_empty() && removes.is_empty() {
             return Ok((r, true));
         }
-        self.cache.lock().insert(chat_id, after);
+        // Persist before updating the in-memory cache so a failed SQLite write
+        // never exposes unpersisted mutations to concurrent readers.
         let saved = self
             .persist_diff(chat_id, settings_payload, upserts, removes)
             .await;
+        if saved {
+            self.cache.lock().insert(chat_id, after);
+        }
         Ok((r, saved))
-    }
-
-    /// Drops `chat_id` from the in-memory cache under its per-chat lock so a
-    /// failed persistence path does not leave unpersisted mutations resident.
-    pub async fn evict_cached(&self, chat_id: i64) {
-        let lock = self.lock_for(chat_id);
-        let _guard = lock.lock().await;
-        self.cache.lock().remove(&chat_id);
     }
 
     /// Removes edit-before-forward records whose `created_at + ttl` is in the
@@ -363,26 +369,32 @@ impl ChatStore {
         for chat_id in candidates {
             let lock = self.lock_for(chat_id);
             let _guard = lock.lock().await;
-            let Ok(mut data) = self.load(chat_id).await else {
+            let Ok(mut data) = self.load_locked(chat_id).await else {
                 continue;
             };
             let chat_lang = data.language;
             let mut expired_ids = Vec::new();
+            let mut chat_removed = Vec::new();
             data.edit_message.retain(|key, entry| {
                 if !entry.is_expired(now, ttl) {
                     return true;
                 }
-                removed.push((chat_id, *key, entry.locale.or(chat_lang)));
+                chat_removed.push((chat_id, *key, entry.locale.or(chat_lang)));
                 expired_ids.push(*key);
                 false
             });
             let remaining_empty = data.edit_message.is_empty();
             if !expired_ids.is_empty() {
+                if !self
+                    .persist_diff(chat_id, None, Vec::new(), expired_ids)
+                    .await
+                {
+                    continue;
+                }
+                removed.extend(chat_removed);
                 if !remaining_empty {
                     self.cache.lock().insert(chat_id, data);
                 }
-                self.persist_diff(chat_id, None, Vec::new(), expired_ids)
-                    .await;
             }
             // Chats with no live edit records: evicted from the cache while
             // still holding the per-chat lock so a concurrent update cannot be
@@ -700,9 +712,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evict_cached_drops_unpersisted_in_memory_state() {
+    async fn failed_update_leaves_cache_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("e.db").to_str().unwrap()).unwrap();
+        let path = dir.path().join("e.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
         let store = ChatStore::new(pool);
 
         let (_, saved) = store
@@ -713,15 +726,59 @@ mod tests {
             .unwrap();
         assert!(saved);
 
-        let unpersisted = ChatData {
-            forward_channel_id: Some(99),
-            ..Default::default()
-        };
-        store.cache.lock().insert(1, unpersisted);
-        assert_eq!(store.get(1).await.forward_channel_id, Some(99));
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER forbid_state_write BEFORE INSERT ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+             CREATE TRIGGER forbid_state_update BEFORE UPDATE ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
 
-        store.evict_cached(1).await;
-        assert_eq!(store.get(1).await.forward_channel_id, Some(42));
+        let (_, saved) = store
+            .update(1, |data| {
+                data.forward_channel_id = Some(99);
+            })
+            .await
+            .unwrap();
+        assert!(!saved, "SQLite trigger must fail persistence");
+        assert_eq!(
+            store.get(1).await.forward_channel_id,
+            Some(42),
+            "a failed DB write must not pollute the in-memory cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_prune_does_not_return_removed_or_evict_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let store = ChatStore::new(pool);
+        let stale = unix_now() - 3600;
+        store
+            .update(1, |data| {
+                data.edit_message.insert(10, edit_entry(1, stale));
+            })
+            .await
+            .unwrap();
+
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER forbid_edit_del BEFORE DELETE ON edit_messages \
+               BEGIN SELECT RAISE(ABORT, 'disk busy'); END;",
+        )
+        .unwrap();
+
+        let removed = store.prune_expired(Duration::from_secs(60)).await;
+        assert!(
+            removed.is_empty(),
+            "failed DB delete must not report prompts as removed"
+        );
+        assert!(
+            store.get(1).await.edit_message.contains_key(&10),
+            "cache must remain consistent with DB when prune persistence fails"
+        );
     }
 
     #[tokio::test]

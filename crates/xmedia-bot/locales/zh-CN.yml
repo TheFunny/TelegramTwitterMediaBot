@@ -54,6 +54,7 @@ help:
 common:
   or_conjunction: "%{head} 或 %{last}"
   chat_state_read_error: "无法读取聊天设置，请稍后重试。"
+  chat_state_save_error: "无法保存聊天设置，请稍后重试。"
   admin_only: "仅机器人管理员可用。"
   group_admin_only: "仅群组管理员可修改聊天设置。"
   group_admin_verify_failed: "无法验证你的群组管理员身份。"
@@ -87,14 +88,11 @@ language:
     可选语言：%{available}
     使用 /language <语言码> 切换，或 /language auto 恢复自动检测。
   updated: "语言已切换为 %{lang}。"
-  updated_memory_only: "语言已临时切换为 %{lang}（仅内存生效，请稍后重试以持久化）。"
   reset_auto: "已恢复为自动检测语言。"
-  reset_auto_memory_only: "已临时恢复自动检测（仅内存生效，请稍后重试以持久化）。"
   unknown: "未知语言 '%{input}'。可选：%{available}、auto。"
 
 forward_channel:
   set_ok: "已设置转发频道。"
-  set_memory_only: "转发频道已临时设置（仅内存生效，请稍后重试以持久化）。"
   usage: "用法：/set_forward_channel <@频道 或 频道 ID>"
   not_channel: "指定的 ID 或用户名不是频道。"
   not_admin: "你不是该频道的管理员。"
@@ -125,7 +123,6 @@ template:
   name_too_long: "模板名称过长（最多 %{max} 字节）。"
   body_too_long: "模板内容过长（最多 %{max} 字符）。"
   saved: "已保存模板 '%{name}'。"
-  saved_memory_only: "模板 '%{name}' 已临时保存（仅内存生效，请稍后重试以持久化）。"
   max_reached: "当前聊天已达到模板数量上限（最多 %{max} 个）。"
   remove_usage: "用法：/remove_template <名称>（可通过 /settings 查看已保存的模板名）"
   removed: "已删除模板 '%{name}'。"
@@ -136,10 +133,8 @@ format:
   usage: "用法：/set_format <站点> <格式>"
   unknown_site: "未知站点。可选：%{sites}。"
   reset_ok: "已恢复该站点的内置默认格式。"
-  reset_memory_only: "已临时恢复默认格式（仅内存生效，请稍后重试以持久化）。"
   unknown_placeholder: "未知占位符 {%{token}}。可用占位符：%{available}"
   set_ok: "格式已设置。使用 /debug <链接> 可预览渲染后的文案。"
-  set_memory_only: "格式已临时设置（仅内存生效，请稍后重试以持久化）。"
 
 inspect:
   test_private_only: "请在私聊中使用 /test。"

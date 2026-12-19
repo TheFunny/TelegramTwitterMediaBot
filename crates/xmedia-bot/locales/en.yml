@@ -55,6 +55,7 @@ help:
 common:
   or_conjunction: "%{head} or %{last}"
   chat_state_read_error: "Couldn't read chat settings. Please try again."
+  chat_state_save_error: "Couldn't save chat settings. Please try again."
   admin_only: "Admin only."
   group_admin_only: "Only group administrators can change chat settings."
   group_admin_verify_failed: "Could not verify your group administrator status."
@@ -88,14 +89,11 @@ language:
     Available: %{available}
     Use /language <code> or /language auto.
   updated: "Language set to %{lang}."
-  updated_memory_only: "Language set to %{lang} in memory only; retry later."
   reset_auto: "Language reset to auto-detect."
-  reset_auto_memory_only: "Language reset in memory only; retry later."
   unknown: "Unknown language '%{input}'. Available: %{available}, auto."
 
 forward_channel:
   set_ok: "Forward channel set."
-  set_memory_only: "Forward channel set in memory only; retry later."
   usage: "Usage: /set_forward_channel <@channel or channel id>"
   not_channel: "The given ID or username is not a channel."
   not_admin: "You are not an administrator of that channel."
@@ -126,7 +124,6 @@ template:
   name_too_long: "Template name is too long (max %{max} bytes)."
   body_too_long: "Template is too long (max %{max} characters)."
   saved: "Template '%{name}' saved."
-  saved_memory_only: "Template '%{name}' saved in memory only; retry later."
   max_reached: "This chat already has the maximum of %{max} templates."
   remove_usage: "Usage: /remove_template <name> (see /settings for saved names)"
   removed: "Template '%{name}' removed."
@@ -137,10 +134,8 @@ format:
   usage: "Usage: /set_format <site> <format>"
   unknown_site: "Unknown site. Use %{sites}."
   reset_ok: "Format reset to the built-in one."
-  reset_memory_only: "Reset in memory only; retry later."
   unknown_placeholder: "Unknown placeholder {%{token}}. Available: %{available}"
   set_ok: "Format set. Use /debug <link> to preview the caption."
-  set_memory_only: "Format set in memory only; retry later."
 
 inspect:
   test_private_only: "Use /test in a private chat."
