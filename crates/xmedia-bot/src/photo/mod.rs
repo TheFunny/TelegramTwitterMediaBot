@@ -148,6 +148,7 @@ async fn reserve(
 /// alone — the one place the within-limits test and the decode-size guard
 /// live, so the memory reservation and the branch that acts on it cannot
 /// drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PhotoPlan {
     /// Already within Telegram's limits (dimension sum, aspect ratio, and
     /// upload cap): the downloaded file is uploaded untouched, no decode buffer.
@@ -160,6 +161,9 @@ enum PhotoPlan {
     /// Processing would need a decode buffer over [`MAX_DECODE_BYTES`]: the
     /// caller falls back to the item's smaller URL.
     TooLarge,
+    /// Unsupported format or animated WebP: fall back to the item's smaller
+    /// URL without decoding or writing a temp file.
+    Unsupported,
 }
 
 fn is_extreme_aspect_ratio(w: u32, h: u32) -> bool {
@@ -205,6 +209,24 @@ enum PhotoFormat {
     WebP,
 }
 
+impl PhotoFormat {
+    fn ext(self) -> &'static str {
+        match self {
+            PhotoFormat::Png => "png",
+            PhotoFormat::Jpeg => "jpg",
+            PhotoFormat::WebP => "webp",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PhotoFormat::Png => "png",
+            PhotoFormat::Jpeg => "jpeg",
+            PhotoFormat::WebP => "webp",
+        }
+    }
+}
+
 fn detect_photo_format(bytes: &[u8]) -> Option<PhotoFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(PhotoFormat::Png)
@@ -217,49 +239,112 @@ fn detect_photo_format(bytes: &[u8]) -> Option<PhotoFormat> {
     }
 }
 
-/// The memory budget for one photo preparation, from its header alone. The
-/// result includes the already-buffered download and the conservative decode,
-/// transform, resize, and encoding peak; the caller holds that reservation
-/// through the whole preparation.
-pub(crate) fn prepare_budget_bytes(bytes: &[u8]) -> u64 {
-    let plan = match detect_photo_format(bytes) {
-        Some(PhotoFormat::Png) => parse_png_output_info(bytes)
-            .map(|(w, h, color)| plan_photo(w, h, bytes.len(), output_channels(color)))
-            .unwrap_or(PhotoPlan::AsIs),
-        Some(PhotoFormat::Jpeg) => jpeg_dims(bytes)
-            .map(|(w, h)| plan_photo(w, h, bytes.len(), 3))
-            .unwrap_or(PhotoPlan::AsIs),
-        Some(PhotoFormat::WebP) => parse_webp_info(bytes)
-            .map(|(w, h, channels, animated)| {
-                if animated {
-                    PhotoPlan::AsIs
-                } else {
-                    plan_webp(w, h, channels)
-                }
-            })
-            .unwrap_or(PhotoPlan::AsIs),
-        None => PhotoPlan::AsIs,
-    };
-    match plan {
-        PhotoPlan::Decode(decode) => processing_peak_bytes(bytes.len() as u64, decode),
-        PhotoPlan::AsIs | PhotoPlan::SendAsDocument | PhotoPlan::TooLarge => bytes.len() as u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectedKind {
+    Supported { format: PhotoFormat, w: u32, h: u32 },
+    AnimatedWebP,
+    UnsupportedFormat,
+}
+
+/// Result of a single header-only inspection of downloaded photo bytes.
+/// Carries both the memory reservation budget and the resolved [`PhotoPlan`]
+/// so callers compute the budget once and pass the plan straight into
+/// [`prepare_inspected_photo`] without parsing headers twice.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InspectedPhoto {
+    kind: InspectedKind,
+    plan: PhotoPlan,
+    budget_bytes: u64,
+}
+
+impl InspectedPhoto {
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
     }
 }
 
+/// Inspects a downloaded photo's header once to determine its format,
+/// dimensions, processing plan, and peak memory budget.
+pub(crate) fn inspect_photo(bytes: &[u8]) -> Result<InspectedPhoto, String> {
+    let (kind, plan) = match detect_photo_format(bytes) {
+        Some(PhotoFormat::Png) => {
+            let (w, h, color) = parse_png_output_info(bytes)?;
+            (
+                InspectedKind::Supported {
+                    format: PhotoFormat::Png,
+                    w,
+                    h,
+                },
+                plan_photo(w, h, bytes.len(), output_channels(color)),
+            )
+        }
+        Some(PhotoFormat::Jpeg) => {
+            let (w, h) = jpeg_dims(bytes)?;
+            (
+                InspectedKind::Supported {
+                    format: PhotoFormat::Jpeg,
+                    w,
+                    h,
+                },
+                plan_photo(w, h, bytes.len(), 3),
+            )
+        }
+        Some(PhotoFormat::WebP) => {
+            let (w, h, channels, animated) = parse_webp_info(bytes)?;
+            if animated {
+                (InspectedKind::AnimatedWebP, PhotoPlan::Unsupported)
+            } else {
+                (
+                    InspectedKind::Supported {
+                        format: PhotoFormat::WebP,
+                        w,
+                        h,
+                    },
+                    plan_webp(w, h, channels),
+                )
+            }
+        }
+        None => (InspectedKind::UnsupportedFormat, PhotoPlan::Unsupported),
+    };
+    let budget_bytes = match plan {
+        PhotoPlan::Decode(decode) => processing_peak_bytes(bytes.len() as u64, decode),
+        PhotoPlan::AsIs
+        | PhotoPlan::SendAsDocument
+        | PhotoPlan::TooLarge
+        | PhotoPlan::Unsupported => bytes.len() as u64,
+    };
+    Ok(InspectedPhoto {
+        kind,
+        plan,
+        budget_bytes,
+    })
+}
+
+/// The memory budget for one photo preparation, from its header alone.
+#[cfg(test)]
+pub(crate) fn prepare_budget_bytes(bytes: &[u8]) -> u64 {
+    inspect_photo(bytes)
+        .map(|inspected| inspected.budget_bytes())
+        .unwrap_or(bytes.len() as u64)
+}
+
 /// WebP header info without decoding pixels: `(width, height, channels, is_animated)`.
-fn parse_webp_info(bytes: &[u8]) -> Option<(u32, u32, usize, bool)> {
-    let decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+fn parse_webp_info(bytes: &[u8]) -> Result<(u32, u32, usize, bool), String> {
+    let decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("webp headers: {e}"))?;
     let (w, h) = decoder.dimensions();
     let channels = if decoder.has_alpha() { 4 } else { 3 };
-    Some((w, h, channels, decoder.is_animated()))
+    Ok((w, h, channels, decoder.is_animated()))
 }
 
 /// JPEG dimensions from the headers, without decoding any pixels.
-fn jpeg_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+fn jpeg_dims(bytes: &[u8]) -> Result<(u32, u32), String> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
-    decoder.decode_headers().ok()?;
-    let info = decoder.info()?;
-    Some((info.width as u32, info.height as u32))
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("jpeg headers: {e}"))?;
+    let info = decoder.info().ok_or("jpeg info unavailable")?;
+    Ok((info.width as u32, info.height as u32))
 }
 
 /// JPEG initial output quality (1-100) and fallback quality ladder.
@@ -305,22 +390,49 @@ impl PixBuf {
     }
 }
 
-/// Entry point: detects the format, inspects headers first, and writes a temp
+/// Executes the preparation plan produced by [`inspect_photo`], writing a temp
 /// file at most once — original bytes for `AsIs`/`SendAsDocument`, processed
 /// bytes for `Decode`, and zero disk writes for `TooLarge`/unsupported inputs.
-pub fn prepare_photo(bytes: &[u8]) -> Result<PhotoPrep, String> {
-    match detect_photo_format(bytes) {
-        Some(PhotoFormat::Png) => prepare_png(bytes),
-        Some(PhotoFormat::Jpeg) => prepare_jpeg(bytes),
-        Some(PhotoFormat::WebP) => prepare_webp(bytes),
-        None => {
+pub(crate) fn prepare_inspected_photo(
+    bytes: &[u8],
+    inspected: InspectedPhoto,
+) -> Result<PhotoPrep, String> {
+    match inspected.kind {
+        InspectedKind::AnimatedWebP => {
+            log::warn!(
+                "animated WebP photo ({} bytes) unsupported; falling back to smaller media",
+                bytes.len()
+            );
+            Ok(PhotoPrep::UseFallback)
+        }
+        InspectedKind::UnsupportedFormat => {
             log::warn!(
                 "photo ({} bytes) in unsupported format; falling back to smaller media",
                 bytes.len()
             );
             Ok(PhotoPrep::UseFallback)
         }
+        InspectedKind::Supported { format, w, h } => {
+            if let Some(early) =
+                finish_early_plan(inspected.plan, bytes, format.ext(), format.label(), w, h)?
+            {
+                return Ok(early);
+            }
+            match format {
+                PhotoFormat::Png => decode_and_process_png(bytes),
+                PhotoFormat::Jpeg => decode_and_process_jpeg(bytes),
+                PhotoFormat::WebP => decode_and_process_webp(bytes),
+            }
+        }
     }
+}
+
+/// Entry point: detects the format, inspects headers once, and writes a temp
+/// file at most once.
+#[cfg(test)]
+pub fn prepare_photo(bytes: &[u8]) -> Result<PhotoPrep, String> {
+    let inspected = inspect_photo(bytes)?;
+    prepare_inspected_photo(bytes, inspected)
 }
 
 fn png_transforms() -> png::Transformations {
@@ -341,13 +453,15 @@ fn parse_png_header(bytes: &[u8]) -> Option<(u32, u32, png::BitDepth, png::Color
 /// Post-transform dimensions and color type (`EXPAND | STRIP_16`) so the
 /// budget matches what decoding actually allocates (e.g. `Indexed + tRNS` →
 /// 4-channel RGBA).
-fn parse_png_output_info(bytes: &[u8]) -> Option<(u32, u32, png::ColorType)> {
+fn parse_png_output_info(bytes: &[u8]) -> Result<(u32, u32, png::ColorType), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png_transforms());
-    let reader = decoder.read_info().ok()?;
+    let reader = decoder
+        .read_info()
+        .map_err(|e| format!("png decode: {e}"))?;
     let (out_color, _) = reader.output_color_type();
     let info = reader.info();
-    Some((info.width, info.height, out_color))
+    Ok((info.width, info.height, out_color))
 }
 
 /// Output channels of a decoded frame for the given color type (post
@@ -539,6 +653,7 @@ fn finish_early_plan(
             );
             Ok(Some(PhotoPrep::UseFallback))
         }
+        PhotoPlan::Unsupported => Ok(Some(PhotoPrep::UseFallback)),
         PhotoPlan::Decode(_) => Ok(None),
     }
 }
@@ -571,10 +686,11 @@ fn finish_as_jpeg(pix: PixBuf, w: u32, h: u32) -> Result<PhotoPrep, String> {
     Ok(PhotoPrep::UseFallback)
 }
 
-/// PNG branch: decode (16→8, palette/sub-8-bit expanded; gray/GA stay), flatten
-/// RGBA to RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG
-/// still over the upload cap afterwards becomes JPEG (quality/size ladder).
-fn prepare_png(bytes: &[u8]) -> Result<PhotoPrep, String> {
+/// PNG decode branch (called only when [`inspect_photo`] planned `Decode`):
+/// decode (16→8, palette/sub-8-bit expanded; gray/GA stay), flatten RGBA to
+/// RGB, Lanczos-downscale beyond the dimension cap, encode PNG — a PNG still
+/// over the upload cap afterwards becomes JPEG (quality/size ladder).
+fn decode_and_process_png(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png_transforms());
     let mut reader = decoder
@@ -582,10 +698,6 @@ fn prepare_png(bytes: &[u8]) -> Result<PhotoPrep, String> {
         .map_err(|e| format!("png decode: {e}"))?;
     let (out_color, out_depth) = reader.output_color_type();
     let (out_w, out_h) = (reader.info().width, reader.info().height);
-    let plan = plan_photo(out_w, out_h, bytes.len(), output_channels(out_color));
-    if let Some(early) = finish_early_plan(plan, bytes, "png", "png", out_w, out_h)? {
-        return Ok(early);
-    }
     log::debug!(
         "photo {out_w}x{out_h} ({out_depth:?} {out_color:?}, {} bytes) needs processing",
         bytes.len()
@@ -625,20 +737,16 @@ fn prepare_png(bytes: &[u8]) -> Result<PhotoPrep, String> {
     finish_as_jpeg(pix, w, h)
 }
 
-/// JPEG branch: zune-jpeg decode → EXIF orientation → Lanczos downscale →
-/// jpeg-encoder quality/downscale ladder.
-fn prepare_jpeg(bytes: &[u8]) -> Result<PhotoPrep, String> {
+/// JPEG decode branch (called only when [`inspect_photo`] planned `Decode`):
+/// zune-jpeg decode → EXIF orientation → Lanczos downscale → jpeg-encoder
+/// quality/downscale ladder.
+fn decode_and_process_jpeg(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
     decoder
         .decode_headers()
         .map_err(|e| format!("jpeg headers: {e}"))?;
     let info = decoder.info().ok_or("jpeg info unavailable")?;
     let (w, h) = (info.width as u32, info.height as u32);
-    if let Some(early) =
-        finish_early_plan(plan_photo(w, h, bytes.len(), 3), bytes, "jpg", "jpeg", w, h)?
-    {
-        return Ok(early);
-    }
     let orientation = parse_jpeg_exif_orientation(bytes);
     let pixels = decoder.decode().map_err(|e| format!("jpeg decode: {e}"))?;
     let (pixels, w, h) = apply_exif_orientation_rgb(pixels, w, h, orientation);
@@ -646,25 +754,14 @@ fn prepare_jpeg(bytes: &[u8]) -> Result<PhotoPrep, String> {
     finish_as_jpeg(pix, w, h)
 }
 
-/// WebP branch: image-webp decode (alpha flattened over white) → Lanczos
+/// WebP decode branch (called only when [`inspect_photo`] planned `Decode` for
+/// static WebP): image-webp decode (alpha flattened over white) → Lanczos
 /// downscale → JPEG encode (Telegram refuses `.webp` on `sendPhoto`).
-fn prepare_webp(bytes: &[u8]) -> Result<PhotoPrep, String> {
+fn decode_and_process_webp(bytes: &[u8]) -> Result<PhotoPrep, String> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("webp headers: {e}"))?;
-    if decoder.is_animated() {
-        log::warn!(
-            "animated WebP photo ({} bytes) unsupported; falling back to smaller media",
-            bytes.len()
-        );
-        return Ok(PhotoPrep::UseFallback);
-    }
     let (w, h) = decoder.dimensions();
     let has_alpha = decoder.has_alpha();
-    let channels = if has_alpha { 4 } else { 3 };
-    if let Some(early) = finish_early_plan(plan_webp(w, h, channels), bytes, "webp", "webp", w, h)?
-    {
-        return Ok(early);
-    }
     let buf_size = decoder
         .output_buffer_size()
         .ok_or("webp output buffer size")?;

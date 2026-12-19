@@ -265,16 +265,18 @@ async fn prepare_photo_bytes(
     index: usize,
     caption: Option<&str>,
 ) -> Result<Option<PreparedItem>, FallbackError> {
-    // Header inspection reads only a few dozen bytes in memory (microseconds);
-    // no separate `spawn_blocking` hop is needed.
-    let budget_bytes = photo::prepare_budget_bytes(&bytes);
-    let budget = photo::upgrade_memory_reservation(budget, budget_bytes).await;
+    // Single header inspection in memory (microseconds) yields both the memory
+    // budget and the execution plan; `prepare_inspected_photo` reuses it
+    // without re-parsing headers or re-computing plans.
+    let inspected =
+        photo::inspect_photo(&bytes).map_err(|message| FallbackError::Permanent { message })?;
+    let budget = photo::upgrade_memory_reservation(budget, inspected.budget_bytes()).await;
     // Keep the permit inside the blocking closure. If the async future is
     // cancelled while `spawn_blocking` is still decoding, dropping the permit
     // here would undercount the process memory bound until that closure finishes.
     let prep = tokio::task::spawn_blocking(move || {
         let _budget = budget;
-        photo::prepare_photo(&bytes)
+        photo::prepare_inspected_photo(&bytes, inspected)
     })
     .await
     .map_err(|e| FallbackError::Permanent {

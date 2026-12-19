@@ -97,6 +97,33 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
 /// a 32×32 RGB tile (~3 KiB) fits comfortably inside L1 data cache.
 const TRANSPOSE_TILE: usize = 32;
 
+/// Cache-friendly 32×32 tiled transpose for EXIF orientations 5..=8,
+/// parameterized by the destination `(dx, dy)` coordinate mapping.
+#[inline(always)]
+fn transpose_tiled(
+    pixels: &[u8],
+    out: &mut [u8],
+    uw: usize,
+    uh: usize,
+    map: impl Fn(usize, usize) -> (usize, usize),
+) {
+    for by in (0..uh).step_by(TRANSPOSE_TILE) {
+        let y_end = (by + TRANSPOSE_TILE).min(uh);
+        for bx in (0..uw).step_by(TRANSPOSE_TILE) {
+            let x_end = (bx + TRANSPOSE_TILE).min(uw);
+            for y in by..y_end {
+                let src_row = y * uw;
+                for x in bx..x_end {
+                    let (dx, dy) = map(x, y);
+                    let src = (src_row + x) * 3;
+                    let dst = (dy * uh + dx) * 3;
+                    out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                }
+            }
+        }
+    }
+}
+
 /// Applies the EXIF orientation (`2..=8`) to a tightly packed 3-byte RGB buffer
 /// and returns the reoriented `(pixels, width, height)`.
 pub(super) fn apply_exif_orientation_rgb(
@@ -152,75 +179,13 @@ pub(super) fn apply_exif_orientation_rgb(
             }
         }
         // Transpose: (x, y) -> (y, x).
-        5 => {
-            for by in (0..uh).step_by(TRANSPOSE_TILE) {
-                let y_end = (by + TRANSPOSE_TILE).min(uh);
-                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
-                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
-                    for y in by..y_end {
-                        let src_row = y * uw;
-                        for x in bx..x_end {
-                            let src = (src_row + x) * 3;
-                            let dst = (x * uh + y) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
-                        }
-                    }
-                }
-            }
-        }
+        5 => transpose_tiled(&pixels, &mut out, uw, uh, |x, y| (y, x)),
         // Rotate 90° CW: (x, y) -> (uh - 1 - y, x).
-        6 => {
-            for by in (0..uh).step_by(TRANSPOSE_TILE) {
-                let y_end = (by + TRANSPOSE_TILE).min(uh);
-                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
-                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
-                    for y in by..y_end {
-                        let src_row = y * uw;
-                        let dx = uh - 1 - y;
-                        for x in bx..x_end {
-                            let src = (src_row + x) * 3;
-                            let dst = (x * uh + dx) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
-                        }
-                    }
-                }
-            }
-        }
+        6 => transpose_tiled(&pixels, &mut out, uw, uh, |x, y| (uh - 1 - y, x)),
         // Transverse: (x, y) -> (uh - 1 - y, uw - 1 - x).
-        7 => {
-            for by in (0..uh).step_by(TRANSPOSE_TILE) {
-                let y_end = (by + TRANSPOSE_TILE).min(uh);
-                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
-                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
-                    for y in by..y_end {
-                        let src_row = y * uw;
-                        let dx = uh - 1 - y;
-                        for x in bx..x_end {
-                            let src = (src_row + x) * 3;
-                            let dst = ((uw - 1 - x) * uh + dx) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
-                        }
-                    }
-                }
-            }
-        }
+        7 => transpose_tiled(&pixels, &mut out, uw, uh, |x, y| (uh - 1 - y, uw - 1 - x)),
         // Rotate 270° CW: (x, y) -> (y, uw - 1 - x).
-        8 => {
-            for by in (0..uh).step_by(TRANSPOSE_TILE) {
-                let y_end = (by + TRANSPOSE_TILE).min(uh);
-                for bx in (0..uw).step_by(TRANSPOSE_TILE) {
-                    let x_end = (bx + TRANSPOSE_TILE).min(uw);
-                    for y in by..y_end {
-                        let src_row = y * uw;
-                        for x in bx..x_end {
-                            let src = (src_row + x) * 3;
-                            let dst = ((uw - 1 - x) * uh + y) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
-                        }
-                    }
-                }
-            }
-        }
+        8 => transpose_tiled(&pixels, &mut out, uw, uh, |x, y| (y, uw - 1 - x)),
         _ => unreachable!(),
     }
     (out, nw, nh)
