@@ -1,6 +1,7 @@
 //! URL extraction and the per-URL media pipeline: bounded job channel +
 //! worker pool, link-cache fast path, fetch, task build and send dispatch.
 
+use super::url_workers::UrlJob;
 use super::{log_key, reply};
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
@@ -113,22 +114,28 @@ impl<T> Drop for InFlightFetch<'_, T> {
     }
 }
 
-/// Extracts URL and text-link entities (text + caption), deduped in order.
-///
-/// The offset work (`parse_entities` turning entities into slices of the
-/// message text) is teloxide's; the two decisions that are ours are
-/// [`url_of`] and [`dedupe_urls`], which is why they are separate and tested.
-pub fn extract_urls(message: &Message) -> Vec<String> {
+/// Extracts URL and text-link entities (text + caption) that match a registered
+/// site, deduped in order and paired with their normalized cache key so callers
+/// never re-run site regexes to recover the key.
+pub(super) fn extract_supported_urls(message: &Message) -> Vec<(String, String)> {
     let entities = message
         .parse_entities()
         .into_iter()
         .flatten()
         .chain(message.parse_caption_entities().into_iter().flatten());
-    dedupe_urls(
-        entities
-            .filter_map(|entity| url_of(entity.kind(), entity.text()))
-            .collect(),
-    )
+    dedupe_supported_urls(entities.filter_map(|entity| url_of(entity.kind(), entity.text())))
+}
+
+/// True when `message` carries at least one URL claimed by a registered site
+/// (short-circuits on the first match for the group-chat hint).
+pub(super) fn has_supported_url(message: &Message) -> bool {
+    message
+        .parse_entities()
+        .into_iter()
+        .flatten()
+        .chain(message.parse_caption_entities().into_iter().flatten())
+        .filter_map(|entity| url_of(entity.kind(), entity.text()))
+        .any(|url| x_media::site::cache_key(&url).is_some())
 }
 
 /// The URL an entity carries: a bare `Url` entity is its own text, a
@@ -142,18 +149,20 @@ fn url_of(kind: &MessageEntityKind, text: &str) -> Option<String> {
     }
 }
 
-/// Keeps the first occurrence of each link, in order. Dedup is by the
-/// normalized post id, so variant URLs of the same post (`/status/1` vs
-/// `/status/1/photo/1`, or a text link whose target equals a pasted URL) are
-/// sent once; URLs no site claims (and plain text that is no URL) fall back to
-/// exact-string dedup.
-fn dedupe_urls(urls: Vec<String>) -> Vec<String> {
+/// Keeps the first occurrence of each supported link, in order, paired with its
+/// normalized cache key. Dedup is by the normalized post id so variant URLs of
+/// the same post (`/status/1` vs `/status/1/photo/1`, or a text link whose
+/// target equals a pasted URL) are sent once; URLs no site claims are dropped
+/// in the same pass.
+fn dedupe_supported_urls(urls: impl IntoIterator<Item = String>) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(urls.len());
+    let mut out = Vec::new();
     for url in urls {
-        let key = x_media::site::cache_key(&url).unwrap_or_else(|| url.clone());
-        if seen.insert(key) {
-            out.push(url);
+        let Some(key) = x_media::site::cache_key(&url) else {
+            continue;
+        };
+        if seen.insert(key.clone()) {
+            out.push((url, key));
         }
     }
     out
@@ -237,7 +246,7 @@ async fn dispatch_send(
     chat_id: i64,
     reply_to: MessageId,
     task: &Task,
-    url: &str,
+    key: &str,
     locale: Locale,
     started: std::time::Instant,
 ) {
@@ -251,9 +260,8 @@ async fn dispatch_send(
     match result {
         Ok(message_ids) => {
             log::info!(
-                "sent {} message(s) for [key={}] chat={chat_id} in {ms}ms",
+                "sent {} message(s) for [key={key}] chat={chat_id} in {ms}ms",
                 message_ids.len(),
-                log_key(url)
             );
             send::post_send_actions(ctx, task, message_ids).await;
             send::settle_task(ctx, task, send::Settled::Sent).await;
@@ -263,8 +271,7 @@ async fn dispatch_send(
             task,
         }) => {
             log::warn!(
-                "send for [key={}] chat={chat_id} failed after {ms}ms, queued for retry in {delay_seconds:.1}s",
-                log_key(url)
+                "send for [key={key}] chat={chat_id} failed after {ms}ms, queued for retry in {delay_seconds:.1}s",
             );
             // Name the post and the wait: "queued for retry" alone left the
             // user guessing which link it was and how long the wait is. The
@@ -273,14 +280,9 @@ async fn dispatch_send(
             // a retry nothing can deliver.
             let promised = if send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
                 let seconds = format!("{delay_seconds:.0}");
-                crate::tr!(
-                    locale,
-                    "send.retry_queued",
-                    key = log_key(url),
-                    seconds = seconds
-                )
+                crate::tr!(locale, "send.retry_queued", key = key, seconds = seconds)
             } else {
-                crate::tr!(locale, "send.retry_queue_failed", key = log_key(url))
+                crate::tr!(locale, "send.retry_queue_failed", key = key)
             };
             let _ = reply(ctx.sender, chat_id, reply_to, promised).await;
         }
@@ -291,8 +293,7 @@ async fn dispatch_send(
             crate::telemetry::record_send_error(&err_message);
             send::settle_task(ctx, &task, send::Settled::Failed).await;
             log::error!(
-                "send for [key={}] chat={chat_id} failed permanently after {ms}ms: {}",
-                log_key(url),
+                "send for [key={key}] chat={chat_id} failed permanently after {ms}ms: {}",
                 super::log_escape(&err_message)
             );
             let _ = reply(
@@ -438,7 +439,34 @@ pub(crate) async fn url_media(
         ctx.sender,
         chat_id,
         &hint,
-        url_media_inner(ctx, target, url, &hint),
+        url_media_inner(ctx, target, url, None, None, &hint),
+    )
+    .await;
+}
+
+/// Entry point for the bounded URL worker pool: reuses the cache key and any
+/// cache hit already resolved by `handle_message` instead of repeating site
+/// regexes or a second `link_cache` SQLite lookup.
+pub(crate) async fn url_media_job(ctx: &AppContext<'_>, job: UrlJob) {
+    let hint = parking_lot::Mutex::new(ActionHint::Typing);
+    let target = SendTarget {
+        chat_id: job.chat_id,
+        reply_to_message_id: job.reply_to_message_id,
+        post_send: PostSend::FromChat,
+        user_lang: job.user_lang.as_deref(),
+    };
+    run_with_chat_action(
+        ctx.sender,
+        job.chat_id,
+        &hint,
+        url_media_inner(
+            ctx,
+            target,
+            &job.url,
+            Some(job.cache_key),
+            job.cached,
+            &hint,
+        ),
     )
     .await;
 }
@@ -626,7 +654,6 @@ async fn send_cached_post(
     ctx: &AppContext<'_>,
     target: SendTarget<'_>,
     key: &str,
-    url: &str,
     cached: CachedPost,
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
@@ -673,13 +700,13 @@ async fn send_cached_post(
         Some(cached),
         locale,
     );
-    dispatch_send(ctx, target.chat_id, reply_to, &task, url, locale, started).await;
+    dispatch_send(ctx, target.chat_id, reply_to, &task, key, locale, started).await;
 }
 
 async fn send_fetched_post(
     ctx: &AppContext<'_>,
     target: SendTarget<'_>,
-    url: &str,
+    cache_key: Option<&str>,
     fetched: &x_media::site::Fetched,
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
@@ -697,7 +724,10 @@ async fn send_fetched_post(
     );
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
-    let key = log_key(&fetched.source_url);
+    let key = match cache_key {
+        Some(key) => std::borrow::Cow::Borrowed(key),
+        None => std::borrow::Cow::Owned(log_key(&fetched.source_url)),
+    };
     let items: Vec<MediaItemPayload> = fetched
         .media
         .iter()
@@ -739,29 +769,38 @@ async fn send_fetched_post(
     if let Some(dir) = fetched.keep_alive() {
         send::KEEP_ALIVE.lock().push(dir);
     }
-    dispatch_send(ctx, target.chat_id, reply_to, &task, url, locale, started).await;
+    dispatch_send(ctx, target.chat_id, reply_to, &task, &key, locale, started).await;
 }
 
 async fn url_media_inner(
     ctx: &AppContext<'_>,
     target: SendTarget<'_>,
     url: &str,
+    precomputed_key: Option<String>,
+    prefetched_cache: Option<CachedPost>,
     hint: &parking_lot::Mutex<ActionHint>,
 ) {
     let reply_to = target.reply_to();
     // Whole-link timer for the result lines: fetch (ugoira encode, HLS remux
     // included) + cache lookup + upload — the wait the user actually had.
     let started = std::time::Instant::now();
-    let cache_key = x_media::site::cache_key(url);
+    let cache_key = precomputed_key.or_else(|| x_media::site::cache_key(url));
 
     // Link cache: a post sent before is re-sent from Telegram file ids —
     // no source-site request, no download, no upload. Keyed by the
     // normalized post id so x.com / fxtwitter / /photo/N variants collide.
-    if let Some(key) = cache_key.as_deref()
-        && let Some(cached) = ctx.link_cache.get(key, ctx.config.link_cache_ttl).await
-    {
-        send_cached_post(ctx, target, key, url, cached, hint, started).await;
-        return;
+    // Reuse a cache hit already loaded by `handle_message` without hitting
+    // SQLite a second time; on a miss we still check once in case an earlier
+    // queued job for the same post populated the cache while this job waited.
+    if let Some(key) = cache_key.as_deref() {
+        let cached = match prefetched_cache {
+            Some(cached) => Some(cached),
+            None => ctx.link_cache.get(key, ctx.config.link_cache_ttl).await,
+        };
+        if let Some(cached) = cached {
+            send_cached_post(ctx, target, key, cached, hint, started).await;
+            return;
+        }
     }
 
     let key_label = cache_key.as_deref().unwrap_or("<unsupported>");
@@ -808,7 +847,7 @@ async fn url_media_inner(
             .await;
         }
         Ok(Some(fetched)) => {
-            send_fetched_post(ctx, target, url, fetched, hint, started).await;
+            send_fetched_post(ctx, target, cache_key.as_deref(), fetched, hint, started).await;
         }
     }
 }
@@ -1453,35 +1492,57 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_by_post_and_by_exact_text() {
+    fn dedupe_supported_urls_normalizes_and_filters() {
         // Two variants of one post, and a text link to the same post: one entry,
-        // the first one seen.
+        // the first one seen, paired with its normalized cache key.
         assert_eq!(
-            dedupe_urls(vec![
+            dedupe_supported_urls([
                 "https://x.com/u/status/1".into(),
                 "https://x.com/u/status/1/photo/1".into(),
                 "https://x.com/u/status/1".into(),
             ]),
-            vec!["https://x.com/u/status/1"]
+            vec![("https://x.com/u/status/1".into(), "twitter:1".into())]
         );
-        // Different posts both survive, in order.
+        // Different posts both survive, in order; unsupported URLs are dropped.
         assert_eq!(
-            dedupe_urls(vec![
+            dedupe_supported_urls([
+                "https://example.com/a".into(),
                 "https://x.com/a/status/1".into(),
                 "https://x.com/b/status/2".into(),
-            ]),
-            vec!["https://x.com/a/status/1", "https://x.com/b/status/2"]
-        );
-        // A URL no site claims: exact-string dedup only.
-        assert_eq!(
-            dedupe_urls(vec![
-                "https://example.com/a".into(),
-                "https://example.com/a".into(),
                 "https://example.com/b".into(),
             ]),
-            vec!["https://example.com/a", "https://example.com/b"]
+            vec![
+                ("https://x.com/a/status/1".into(), "twitter:1".into()),
+                ("https://x.com/b/status/2".into(), "twitter:2".into()),
+            ]
         );
-        assert!(dedupe_urls(vec![]).is_empty());
+        assert!(dedupe_supported_urls(Vec::<String>::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn url_media_job_uses_prefetched_cache_without_re_querying_link_cache() {
+        let stores = TestStores::new();
+        // Drop link_cache table to prove url_media_job never touches SQLite
+        // when `UrlJob::cached` already carries the hit from `handle_message`.
+        let raw = rusqlite::Connection::open(stores.db_path()).unwrap();
+        raw.execute_batch("DROP TABLE link_cache").unwrap();
+        let sender = MockSender::scripted(vec![Outcome::GroupOk], permanent_error);
+        let ctx = stores.ctx(&sender);
+
+        url_media_job(
+            &ctx,
+            UrlJob {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                url: "https://x.com/u/status/1".into(),
+                cache_key: "twitter:1".into(),
+                cached: Some(cached_photo()),
+                user_lang: None,
+            },
+        )
+        .await;
+
+        assert_eq!(sender.calls(), vec!["send_chat_action", "send_media_group"]);
     }
 
     #[test]

@@ -32,8 +32,8 @@ use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, Message, MessageId};
 use teloxide::utils::command::BotCommands;
-use url_workers::URL_JOBS;
-use urls::extract_urls;
+use url_workers::{URL_JOBS, UrlJob};
+use urls::{extract_supported_urls, has_supported_url};
 
 static BOT_USERNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -342,35 +342,27 @@ pub(crate) async fn handle_message(
         // media message, so enqueuing it would spend a queue slot, a worker
         // wake-up and (through `run_with_chat_action`) a Telegram call on
         // nothing. Same test the group branch below makes for its hint.
-        let urls: Vec<String> = extract_urls(&message)
-            .into_iter()
-            .filter(|url| x_media::site::cache_key(url).is_some())
-            .collect();
+        let urls = extract_supported_urls(&message);
         if !urls.is_empty() && log::log_enabled!(log::Level::Debug) {
             // Debug only, and echo the normalized keys instead of the raw URLs.
-            let keys: Vec<String> = urls.iter().map(|u| log_key(u)).collect();
+            let keys: Vec<&str> = urls.iter().map(|(_, key)| key.as_str()).collect();
             log::debug!("queuing {} supported URL(s): {keys:?}", urls.len());
         }
+        let chat_id = message.chat.id.0;
+        let reply_to_message_id = message.id.0 as i64;
         let mut resolved_locale = None;
-        for url in urls {
-            if let Some(key) = x_media::site::cache_key(&url)
-                && ctx
-                    .link_cache
-                    .get(&key, ctx.config.link_cache_ttl)
-                    .await
-                    .is_none()
-            {
+        for (url, key) in urls {
+            let cached = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
+            if cached.is_none() {
                 let locale = match resolved_locale {
                     Some(locale) => locale,
                     None => {
-                        let locale = resolve_locale(ctx, message.chat.id.0, user_lang).await;
+                        let locale = resolve_locale(ctx, chat_id, user_lang).await;
                         resolved_locale = Some(locale);
                         locale
                     }
                 };
-                if !check_user_fetch_limit(ctx, message.chat.id.0, message.id, user_id, locale)
-                    .await
-                {
+                if !check_user_fetch_limit(ctx, chat_id, message.id, user_id, locale).await {
                     break;
                 }
             }
@@ -380,17 +372,23 @@ pub(crate) async fn handle_message(
                 log::warn!("url workers not started; dropping link");
                 break;
             };
+            let job = UrlJob {
+                chat_id,
+                reply_to_message_id,
+                url,
+                cache_key: key,
+                cached,
+                user_lang: user_lang.map(str::to_string),
+            };
             // A closed channel means the workers are stopping (shutdown):
             // report the dropped link instead of losing it silently.
-            if tx.send((message.clone(), url)).await.is_err() {
+            if tx.send(job).await.is_err() {
                 log::warn!("url workers stopped; dropping link");
                 break;
             }
         }
     } else if (message.chat.is_group() || message.chat.is_supergroup())
-        && extract_urls(&message)
-            .iter()
-            .any(|url| x_media::site::cache_key(url).is_some())
+        && has_supported_url(&message)
     {
         // A supported link in a group used to be dropped in silence, which
         // reads as a broken bot (the command menu is registered globally, so

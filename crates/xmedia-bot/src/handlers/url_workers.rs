@@ -5,14 +5,22 @@
 //! concurrency: this is where a link handed over by `handlers::mod` actually
 //! reaches the pipeline.
 
-use super::urls::{PostSend, url_media};
+use super::urls::url_media_job;
 use crate::ctx::CONTEXT;
+use crate::link_cache::CachedPost;
 use std::sync::LazyLock;
-use teloxide::types::Message;
 
-/// One URL job: the message + the extracted URL (the sender and stores come
-/// from the shared [`AppContext`], assembled from statics inside the worker).
-type UrlJob = (Message, String);
+/// One queued URL job: only the fields the worker pipeline actually uses,
+/// avoiding cloning a full `teloxide::types::Message` per link and carrying the
+/// already-resolved cache key and cache hit from `handle_message`.
+pub(crate) struct UrlJob {
+    pub chat_id: i64,
+    pub reply_to_message_id: i64,
+    pub url: String,
+    pub cache_key: String,
+    pub cached: Option<CachedPost>,
+    pub user_lang: Option<String>,
+}
 /// Bounded channel of URL jobs drained by [`start_url_workers`]. The bound
 /// caps both queued memory and shutdown backlog; a full channel applies
 /// backpressure to the per-chat handler instead of spawning unbounded tasks.
@@ -56,20 +64,8 @@ pub async fn start_url_workers() {
                     while !URL_STOP.load(std::sync::atomic::Ordering::Relaxed) {
                         let job = rx.lock().await.recv().await;
                         match job {
-                            Some((message, url)) => {
-                                let user_lang = message
-                                    .from
-                                    .as_ref()
-                                    .and_then(|u| u.language_code.as_deref());
-                                url_media(
-                                    &CONTEXT,
-                                    message.chat.id.0,
-                                    message.id.0 as i64,
-                                    &url,
-                                    PostSend::FromChat,
-                                    user_lang,
-                                )
-                                .await;
+                            Some(job) => {
+                                url_media_job(&CONTEXT, job).await;
                             }
                             None => break,
                         }
