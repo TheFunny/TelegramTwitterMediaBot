@@ -152,11 +152,9 @@ pub(super) async fn handle_debug(
                 .get(message.chat.id.0)
                 .await
                 .format_for(fetched.site_id);
-            let caption = preview_caption(
+            let caption = crate::send::render_fetched_caption(
+                &fetched,
                 &format,
-                &fetched.caption,
-                &fetched.source_url,
-                fetched.fields(),
                 ctx.config.caption_quote_text_chars,
             );
             let report = debug_report(&DebugReportInput {
@@ -174,22 +172,6 @@ pub(super) async fn handle_debug(
         }
     }
     Ok(())
-}
-
-/// The caption a link would actually send for this chat: the per-site format
-/// override (empty = the site's built-in caption) and, on a long post, the
-/// same text quoting the send paths apply. `/debug` shows this so the preview
-/// cannot drift from what the send paths produce.
-fn preview_caption(
-    format: &str,
-    built_in: &str,
-    url: &str,
-    fields: CaptionFields<'_>,
-    quote_chars: usize,
-) -> String {
-    let caption = x_media::site::caption_from_fields(format, built_in, url, fields);
-    let text = x_media::site::compose_text(fields.title, fields.content);
-    crate::send::quote_long_caption(&caption, &text, quote_chars).into_owned()
 }
 
 struct DebugReportInput<'a> {
@@ -259,9 +241,10 @@ fn debug_report(input: &DebugReportInput<'_>) -> String {
 mod tests {
     use super::super::test_helpers::{group_message, message_from};
     use super::super::{Command, execute_command};
-    use super::{DebugReportInput, MAX_DEBUG_REPORT_CHARS, debug_report, preview_caption};
+    use super::{DebugReportInput, MAX_DEBUG_REPORT_CHARS, debug_report};
     use crate::ctx::test_support::{TestStores, api_error};
     use crate::media_sender::test_support::{MockSender, Outcome};
+    use crate::send::render_caption_quoted as preview_caption;
     use teloxide::Bot;
     use x_media::media::Media;
     use x_media::site::CaptionFields;

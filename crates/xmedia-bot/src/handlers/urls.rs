@@ -203,7 +203,8 @@ pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> CachedPost {
     }
 }
 
-pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
+#[cfg(test)]
+fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
     media_to_payload_with_key(media, sensitive, None)
 }
 
@@ -747,7 +748,6 @@ async fn send_fetched_post(
         ctx.config.default_language,
     );
     let format = chat_data.format_for(fetched.site_id);
-    let caption = fetched.caption_with(&format);
     let key = match cache_key {
         Some(key) => std::borrow::Cow::Borrowed(key),
         None => std::borrow::Cow::Owned(log_key(&fetched.source_url)),
@@ -760,19 +760,19 @@ async fn send_fetched_post(
     if items.is_empty() {
         // A post with no sendable media is still a post: send its text through
         // the same caption pipeline the media path would attach.
-        let text = x_media::site::compose_text(&fetched.title, &fetched.content);
         let caption =
-            send::quote_long_caption(&caption, &text, ctx.config.caption_quote_text_chars);
+            send::render_fetched_caption(fetched, &format, ctx.config.caption_quote_text_chars);
         send::send_text_post(
             ctx,
             target.chat_id,
             target.reply_to_message_id,
-            caption.into_owned(),
+            caption,
             locale,
         )
         .await;
         return;
     }
+    let caption = fetched.caption_with(&format);
     let cache_data = Some(cached_snapshot(fetched));
     *hint.lock() = ActionHint::for_items(&items);
     let task = build_send_task(

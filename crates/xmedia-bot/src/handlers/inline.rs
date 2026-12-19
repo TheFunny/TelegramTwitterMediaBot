@@ -247,7 +247,8 @@ async fn answer_cached(
     query_id: teloxide::types::InlineQueryId,
     cached: &CachedPost,
 ) -> Result<bool, RequestError> {
-    let caption = inline_caption(cached, ctx.config.caption_quote_text_chars);
+    let caption =
+        crate::send::render_cached_caption(cached, "", ctx.config.caption_quote_text_chars);
     let results = cached_inline_results(cached, &caption);
     let non_empty = !results.is_empty();
     answer(ctx.sender, query_id, results).await?;
@@ -299,15 +300,11 @@ async fn answer_inline_query(
     match x_media::site::fetch_inline(query_text).await {
         Ok(Some(fetched)) => {
             // Inline results have the same 1024-char caption limit as regular
-            // messages; truncate once here for all items, then apply the same
-            // long-post quoting as the send paths. The built-in caption is what
-            // an inline answer can use: there is no chat whose per-site format
-            // could apply, so the render fields come from the fetch itself.
-            let caption = x_media::site::truncate_caption(&fetched.caption);
-            let text = x_media::site::compose_text(&fetched.title, &fetched.content);
-            let caption = crate::send::quote_long_caption(
-                &caption,
-                &text,
+            // messages; truncate and apply long-post quoting once here for all
+            // items using the built-in caption (there is no chat format).
+            let caption = crate::send::render_fetched_caption(
+                &fetched,
+                "",
                 ctx.config.caption_quote_text_chars,
             );
             let video_title =
@@ -437,19 +434,6 @@ fn fetched_inline_results(
         ));
     }
     results
-}
-
-/// The caption of an inline answer, from a cached post: the caption that was
-/// sent (the site's built-in one, truncated) plus the long-post quoting the
-/// send paths apply.
-fn inline_caption(cached: &CachedPost, quote_chars: usize) -> String {
-    let text = cached.raw_text();
-    crate::send::quote_long_caption(
-        &x_media::site::truncate_caption(&cached.caption),
-        &text,
-        quote_chars,
-    )
-    .into_owned()
 }
 
 /// One inline result pointing Telegram at a URL it fetches itself.

@@ -5,7 +5,7 @@
 //! from their post instead of dead-lettering the user's link.
 
 use super::log_key;
-use super::urls::{cached_snapshot, fetch_shared, media_to_payload};
+use super::urls::{cached_snapshot, fetch_shared, media_to_payload_with_key};
 use crate::ctx::AppContext;
 use crate::link_cache::CachedPost;
 use crate::send::{self, MediaItemPayload, Task};
@@ -86,10 +86,11 @@ async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetc
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
     let cache_data = Some(cached_snapshot(fetched));
+    let key = log_key(&fetched.source_url);
     let items: Vec<MediaItemPayload> = fetched
         .media
         .iter()
-        .filter_map(|media| media_to_payload(media, fetched.sensitive))
+        .filter_map(|media| media_to_payload_with_key(media, fetched.sensitive, Some(&key)))
         .collect();
     if items.is_empty() {
         return None;

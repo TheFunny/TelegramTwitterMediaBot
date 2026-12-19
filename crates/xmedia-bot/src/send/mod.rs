@@ -527,6 +527,50 @@ pub(crate) fn quote_long_caption<'a>(
     ))
 }
 
+/// Renders a post's caption (applying `format` or falling back to `built_in`,
+/// truncated to Telegram's limit) and wraps long text tails in an expandable
+/// blockquote. Single shared entrypoint for `/debug`, inline answers, and
+/// text-only sends so none can drift from the media send path.
+pub(crate) fn render_caption_quoted(
+    format: &str,
+    built_in: &str,
+    url: &str,
+    fields: x_media::site::CaptionFields<'_>,
+    quote_chars: usize,
+) -> String {
+    let caption = x_media::site::caption_from_fields(format, built_in, url, fields);
+    let text = x_media::site::compose_text(fields.title, fields.content);
+    quote_long_caption(&caption, &text, quote_chars).into_owned()
+}
+
+/// Renders a freshly fetched post's caption with optional per-site format and
+/// long-post quoting.
+pub(crate) fn render_fetched_caption(
+    fetched: &x_media::site::Fetched,
+    format: &str,
+    quote_chars: usize,
+) -> String {
+    render_caption_quoted(
+        format,
+        &fetched.caption,
+        &fetched.source_url,
+        fetched.fields(),
+        quote_chars,
+    )
+}
+
+/// Renders a cached post's caption with optional per-site format and long-post
+/// quoting (decoding legacy `pre_escaped` entries cleanly).
+pub(crate) fn render_cached_caption(
+    cached: &CachedPost,
+    format: &str,
+    quote_chars: usize,
+) -> String {
+    let caption = cached.render_caption(format);
+    let text = cached.raw_text();
+    quote_long_caption(&caption, &text, quote_chars).into_owned()
+}
+
 /// True when `item` is a remote URL whose host requires site-specific headers
 /// (e.g. Pixiv's `Referer` on `pximg.net`). Telegram's own URL fetch sends no
 /// site headers, so trying a URL send first wastes an API round-trip and burns
