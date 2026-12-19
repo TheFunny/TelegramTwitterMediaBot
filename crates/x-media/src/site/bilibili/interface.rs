@@ -33,8 +33,7 @@
 
 use super::{model, ticket};
 use crate::media::{Media, MediaSource};
-use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture, compose_text};
-use html_escape::encode_text;
+use crate::site::{FetchError, Fetched, PostMeta, Site, SiteFuture, compose_text};
 use regex::Regex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
@@ -357,23 +356,20 @@ impl From<model::Item> for Fetched {
         let caption = crate::site::caption(&url, &author_url, &author, &text);
         let media = media_of(&item);
 
-        Fetched {
-            source_url: url.clone(),
+        Fetched::from_meta(
+            "bilibili",
+            url,
             caption,
-            title: title.clone(),
-            content: content.clone(),
-            media,
-            sensitive: false,
-            site_id: "bilibili",
-            render_data: Some(RenderData {
-                author: encode_text(&author).into_owned(),
+            PostMeta {
+                author,
                 author_url,
-                title: encode_text(&title).into_owned(),
-                content: encode_text(&content).into_owned(),
-                tags: encode_text(&tags).into_owned(),
-            }),
-            alias_cache_keys: Vec::new(),
-        }
+                title,
+                content,
+                tags,
+            },
+            media,
+            false,
+        )
     }
 }
 
@@ -814,14 +810,14 @@ mod tests {
         assert!(caption.contains("索尼音乐中国"), "{caption}");
         assert!(caption.ends_with(": 新歌上线"), "{caption}");
         assert_eq!(
-            fetched.render_fields(),
-            Some(crate::site::CaptionFields {
+            fetched.fields(),
+            crate::site::CaptionFields {
                 author: "索尼音乐中国",
                 author_url: "https://space.bilibili.com/486906719",
                 title: "",
                 content: "新歌上线",
                 tags: "音乐",
-            })
+            }
         );
     }
 
@@ -981,7 +977,7 @@ mod tests {
             fetched.caption
         );
         assert_eq!(
-            fetched.render_fields().unwrap().title,
+            fetched.fields().title,
             "GTX760游戏性能测试，二手显卡尚能战否？"
         );
         assert_eq!(fetched.content, "");
@@ -1065,8 +1061,11 @@ mod tests {
             "{}",
             fetched.caption
         );
-        let content = fetched.render_fields().unwrap().content;
-        assert_eq!(content, "&lt;b&gt;\"x\" &amp; y&lt;/b&gt;");
+        assert_eq!(fetched.fields().content, "<b>\"x\" & y</b>");
+        assert_eq!(
+            fetched.caption_with("{content}"),
+            "&lt;b&gt;\"x\" &amp; y&lt;/b&gt;"
+        );
     }
 
     #[test]

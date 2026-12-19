@@ -64,9 +64,13 @@ impl CachedMedia {
     }
 }
 
+fn default_pre_escaped() -> bool {
+    true
+}
+
 /// Everything needed to re-send a post without touching the source site:
-/// the canonical URL, pre-escaped caption fields, and the file ids produced
-/// by the original successful send.
+/// the canonical URL, caption fields, and the file ids produced by the
+/// original successful send.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CachedPost {
     pub url: String,
@@ -87,6 +91,12 @@ pub struct CachedPost {
     /// pointing at the same cached entry.
     #[serde(default)]
     pub alias_keys: Vec<String>,
+    /// Legacy rows written before the raw `PostMeta` refactor stored
+    /// HTML-escaped `author`/`title`/`content`/`tags` and omit this field
+    /// (so they deserialize as `true`). Fresh entries store raw text and write
+    /// `false`.
+    #[serde(default = "default_pre_escaped")]
+    pub pre_escaped: bool,
 }
 
 impl CachedPost {
@@ -101,6 +111,50 @@ impl CachedPost {
         !self.media.is_empty()
             && self.media.iter().all(|m| !m.url.is_empty())
             && self.has_file_ids()
+    }
+
+    fn decode_field<'a>(&'a self, value: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.pre_escaped {
+            html_escape::decode_html_entities(value)
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        }
+    }
+
+    pub fn raw_title(&self) -> std::borrow::Cow<'_, str> {
+        self.decode_field(&self.title)
+    }
+
+    pub fn raw_content(&self) -> std::borrow::Cow<'_, str> {
+        self.decode_field(&self.content)
+    }
+
+    /// Raw (unescaped) title + content joined the same way built-in captions
+    /// join them.
+    pub fn raw_text(&self) -> String {
+        x_media::site::compose_text(&self.raw_title(), &self.raw_content())
+    }
+
+    /// Renders this cached post with the chat's per-site `format` (empty =
+    /// built-in caption), decoding legacy `pre_escaped` entries first so HTML
+    /// escaping happens exactly once.
+    pub fn render_caption(&self, format: &str) -> String {
+        let author = self.decode_field(&self.author);
+        let title = self.decode_field(&self.title);
+        let content = self.decode_field(&self.content);
+        let tags = self.decode_field(&self.tags);
+        x_media::site::caption_from_fields(
+            format,
+            &self.caption,
+            &self.url,
+            x_media::site::CaptionFields {
+                author: &author,
+                author_url: &self.author_url,
+                title: &title,
+                content: &content,
+                tags: &tags,
+            },
+        )
     }
 }
 
@@ -343,10 +397,19 @@ mod tests {
             .expect("a pre-split payload must not be dropped");
         assert_eq!(got.title, "old text");
         assert_eq!(got.content, "");
+        assert!(
+            got.pre_escaped,
+            "legacy entries without pre_escaped must default to true"
+        );
         assert_eq!(
             got.caption,
             "https://x.com/u/status/1\n<a href=\"au\">a</a>: old text"
         );
+        // Legacy pre-escaped entry with HTML entities must not double-escape.
+        let mut legacy_escaped = got;
+        legacy_escaped.title = "A &amp; B".into();
+        assert_eq!(legacy_escaped.render_caption("{title}"), "A &amp; B");
+        assert_eq!(legacy_escaped.raw_text(), "A & B");
     }
 
     #[tokio::test]

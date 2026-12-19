@@ -37,8 +37,21 @@ pub(crate) use ffmpeg::{
     ffmpeg_threads_arg, probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
 };
 
-/// The result of fetching a post: canonical URL, HTML caption, the post's
-/// title and body, media list and spoiler flag. Produced by [`fetch`].
+/// Owned raw (unescaped) metadata for a fetched post. Passed into
+/// [`Fetched::from_meta`] by site adapters so every adapter shares one
+/// normalization contract.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostMeta {
+    pub author: String,
+    pub author_url: String,
+    pub title: String,
+    pub content: String,
+    pub tags: String,
+}
+
+/// The result of fetching a post: canonical URL, HTML caption, raw metadata
+/// (`title`, `content`, `author`, `author_url`, `tags`), media list and
+/// spoiler flag. Produced by [`fetch`].
 #[derive(Debug)]
 pub struct Fetched {
     /// Canonical URL: `x.com/{author}/status/{id}` |
@@ -48,76 +61,81 @@ pub struct Fetched {
     pub source_url: String,
     /// The exact HTML produced by the site's caption().
     pub caption: String,
-    /// The post's own title, where the platform has one: a pixiv artwork's
+    /// The post's own raw title, where the platform has one: a pixiv artwork's
     /// title, the headline of a bilibili opus post or the title of the video
-    /// an AV dynamic attaches. Empty on the platforms whose posts are text
-    /// only (x/twitter, bsky, misskey) and on bilibili posts without a
-    /// headline.
+    /// an AV dynamic attaches. Empty on platforms whose posts are text only
+    /// (x/twitter, bsky, misskey) and on bilibili posts without a headline.
     pub title: String,
-    /// The post's body text, as the platform exposes it: a tweet, a bsky or
+    /// The post's raw body text, as the platform exposes it: a tweet, a bsky or
     /// misskey post, a bilibili dynamic's text, a pixiv artwork's description
     /// (HTML flattened). Empty when the post has no text at all.
     pub content: String,
+    /// Raw author display name.
+    pub author: String,
+    /// Canonical author profile URL.
+    pub author_url: String,
+    /// Raw space-separated tags (e.g. `#tag1 #tag2` on pixiv, topic on bilibili).
+    pub tags: String,
     pub media: Vec<crate::media::Media>,
     /// Spoiler flag for all media of this post.
     pub sensitive: bool,
-    /// Site id (`"twitter"` / `"bsky"` / `"pixiv"` / `"bilibili"`): the single source of
-    /// truth for site identity — caption-format lookup, cache-key prefix and
-    /// the SetFormat whitelist all derive from it. Set by the producing site.
+    /// Site id (`"twitter"` / `"bsky"` / `"misskey"` / `"pixiv"` / `"bilibili"`):
+    /// the single source of truth for site identity — caption-format lookup,
+    /// cache-key prefix and the SetFormat whitelist all derive from it.
     pub site_id: &'static str,
-    /// Raw values (pre-escaped) for user-customizable caption formats.
-    pub(crate) render_data: Option<RenderData>,
     /// Additional normalized cache keys (for example, a Bluesky post's
     /// `bsky:<did>/<rkey>` alongside its canonical `bsky:<handle>/<rkey>`).
-    pub(crate) alias_cache_keys: Vec<String>,
-}
-
-/// Values for the `{url} {author} {author_url} {title} {content} {tags}`
-/// placeholders in user-supplied caption formats, substituted by
-/// [`caption_from_fields`] as HTML text (never as an attribute value).
-///
-/// `author`, `title`, `content` and `tags` come from the site API (post
-/// text, display names, descriptions) and are HTML-escaped at construction.
-/// `author_url` stays raw: it is a canonical URL the adapter builds from
-/// numeric ids and API-constrained handles/DIDs, so it carries no escapable
-/// character — the bot's `/debug` report relies on that when it embeds it.
-/// `{url}` needs no copy here: [`Fetched::source_url`] is the same canonical
-/// URL every adapter would have handed this struct, and `caption_with` reads
-/// it from there.
-#[derive(Debug)]
-pub(crate) struct RenderData {
-    pub author: String,
-    pub author_url: String,
-    pub title: String,
-    pub content: String,
-    pub tags: String,
+    pub alias_cache_keys: Vec<String>,
 }
 
 impl Fetched {
-    /// Renders a user-supplied caption format. The format string is
-    /// HTML-escaped in full, then the (already-escaped) placeholder values
-    /// are substituted — users can structure text but never inject raw HTML
-    /// or attributes. An empty/unknown format falls back to the built-in
-    /// caption. The result is truncated to [`MAX_CAPTION_CHARS`] (Telegram's
-    /// caption limit for HTML parse mode).
-    pub fn caption_with(&self, format: &str) -> String {
-        match (self.render_fields(), format.is_empty()) {
-            (Some(fields), false) => caption_from_fields(format, "", &self.source_url, fields),
-            _ => truncate_caption(&self.caption),
+    /// Builds a [`Fetched`] from its site id, canonical URL, built-in HTML
+    /// caption, raw [`PostMeta`], media list, and spoiler flag.
+    pub fn from_meta(
+        site_id: &'static str,
+        source_url: String,
+        caption: String,
+        meta: PostMeta,
+        media: Vec<crate::media::Media>,
+        sensitive: bool,
+    ) -> Self {
+        Self {
+            source_url,
+            caption,
+            title: meta.title,
+            content: meta.content,
+            author: meta.author,
+            author_url: meta.author_url,
+            tags: meta.tags,
+            media,
+            sensitive,
+            site_id,
+            alias_cache_keys: Vec::new(),
         }
     }
 
-    /// The pre-escaped placeholder values a caller needs to rebuild a caption
-    /// later, e.g. for a cached post where the [`Fetched`] is no longer
-    /// available.
-    pub fn render_fields(&self) -> Option<CaptionFields<'_>> {
-        self.render_data.as_ref().map(|d| CaptionFields {
-            author: d.author.as_str(),
-            author_url: d.author_url.as_str(),
-            title: d.title.as_str(),
-            content: d.content.as_str(),
-            tags: d.tags.as_str(),
-        })
+    pub fn with_alias_keys(mut self, alias_cache_keys: Vec<String>) -> Self {
+        self.alias_cache_keys = alias_cache_keys;
+        self
+    }
+
+    /// Borrowed view of this post's raw (unescaped) caption fields.
+    pub fn fields(&self) -> CaptionFields<'_> {
+        CaptionFields {
+            author: &self.author,
+            author_url: &self.author_url,
+            title: &self.title,
+            content: &self.content,
+            tags: &self.tags,
+        }
+    }
+
+    /// Renders a user-supplied caption format. Both the format string and raw
+    /// placeholder values are HTML-escaped once in [`caption_from_fields`] so
+    /// users can structure text without injecting HTML. An empty format falls
+    /// back to the built-in caption. Truncated to [`MAX_CAPTION_CHARS`].
+    pub fn caption_with(&self, format: &str) -> String {
+        caption_from_fields(format, &self.caption, &self.source_url, self.fields())
     }
 
     /// Distinct temp dirs keeping this post's locally produced media (ugoira
@@ -528,12 +546,12 @@ mod tests {
         let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let file = dir.path().join("media.mp4");
         std::fs::write(&file, b"mp4").unwrap();
-        let fetched = Fetched {
-            source_url: "https://x.com/u/status/1".into(),
-            caption: String::new(),
-            title: String::new(),
-            content: String::new(),
-            media: vec![
+        let fetched = Fetched::from_meta(
+            "twitter",
+            "https://x.com/u/status/1".into(),
+            String::new(),
+            PostMeta::default(),
+            vec![
                 crate::media::Media::Video {
                     source: crate::media::MediaSource::local(
                         file.clone(),
@@ -551,11 +569,8 @@ mod tests {
                     fallback_url: None,
                 },
             ],
-            sensitive: false,
-            site_id: "twitter",
-            render_data: None,
-            alias_cache_keys: Vec::new(),
-        };
+            false,
+        );
         drop(dir);
 
         let dirs = fetched.keep_alive_dirs();

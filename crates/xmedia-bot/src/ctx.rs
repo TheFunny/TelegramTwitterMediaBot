@@ -127,6 +127,7 @@ pub(crate) mod test_support {
                 "https://pbs.twimg.com/media/photo.jpg",
             )],
             alias_keys: Vec::new(),
+            pre_escaped: false,
         }
     }
 

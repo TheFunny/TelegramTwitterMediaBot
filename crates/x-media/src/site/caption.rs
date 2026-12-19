@@ -10,9 +10,9 @@ pub const MAX_CAPTION_CHARS: usize = 1024;
 pub const FORMAT_PLACEHOLDERS: [&str; 6] =
     ["url", "author", "author_url", "title", "content", "tags"];
 
-/// Borrowed view of a post's pre-escaped placeholder values, used to render a
-/// user-supplied caption format or build a debug report without exposing the
-/// internal owned [`super::RenderData`].
+/// Borrowed view of a post's raw (unescaped) placeholder values, used to render
+/// a user-supplied caption format or build a debug report. HTML escaping is
+/// applied once at render time inside [`caption_from_fields`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptionFields<'a> {
     pub author: &'a str,
@@ -207,11 +207,10 @@ pub fn truncate_caption(caption: &str) -> String {
     truncate_html(caption, MAX_CAPTION_CHARS)
 }
 
-/// Renders a user-supplied caption format from raw (already-escaped) field
-/// values with the same escaping/substitution rules as
-/// [`super::Fetched::caption_with`]. An empty format returns `built_in`
-/// unchanged. The result is truncated to [`MAX_CAPTION_CHARS`] (Telegram's
-/// caption limit for HTML parse mode).
+/// Renders a user-supplied caption format from raw (unescaped) field values
+/// with HTML escaping applied once in a single pass. An empty format returns
+/// `built_in` truncated. The result is truncated to [`MAX_CAPTION_CHARS`]
+/// (Telegram's caption limit for HTML parse mode).
 pub fn caption_from_fields(
     format: &str,
     built_in: &str,
@@ -223,7 +222,11 @@ pub fn caption_from_fields(
     }
     let escaped = html_escape::encode_text(format);
     let url = html_escape::encode_text(url);
+    let author = html_escape::encode_text(fields.author);
     let author_url = html_escape::encode_text(fields.author_url);
+    let title = html_escape::encode_text(fields.title);
+    let content = html_escape::encode_text(fields.content);
+    let tags = html_escape::encode_text(fields.tags);
     let mut rendered = String::with_capacity(escaped.len());
     let mut rest = escaped.as_ref();
     while let Some(open) = rest.find('{') {
@@ -237,11 +240,11 @@ pub fn caption_from_fields(
         let token = &after[..close];
         let replacement = match token {
             "url" => Some(url.as_ref()),
-            "author" => Some(fields.author),
+            "author" => Some(author.as_ref()),
             "author_url" => Some(author_url.as_ref()),
-            "title" => Some(fields.title),
-            "content" => Some(fields.content),
-            "tags" => Some(fields.tags),
+            "title" => Some(title.as_ref()),
+            "content" => Some(content.as_ref()),
+            "tags" => Some(tags.as_ref()),
             _ => None,
         };
         match replacement {
@@ -264,23 +267,23 @@ mod tests {
 
     #[test]
     fn caption_from_fields_substitutes_and_escapes() {
-        // The format string is escaped, the field values are substituted
-        // verbatim (callers pass the already-escaped render data).
+        // Both the format string and raw field values are HTML-escaped once
+        // inside `caption_from_fields`.
         let out = caption_from_fields(
-            "see {author} at {url} — {title}: {content}",
+            "<b>see</b> {author} at {url} — {title}: {content} {tags}",
             "",
             "https://x.com/u/status/1",
             CaptionFields {
-                author: "A &amp; B",
+                author: "A & B",
                 author_url: "https://x.com/u",
                 title: "hello <world>",
-                content: "the body",
-                tags: "",
+                content: "the & body",
+                tags: "#a & #b",
             },
         );
         assert_eq!(
             out,
-            "see A &amp; B at https://x.com/u/status/1 — hello <world>: the body"
+            "&lt;b&gt;see&lt;/b&gt; A &amp; B at https://x.com/u/status/1 — hello &lt;world&gt;: the &amp; body #a &amp; #b"
         );
         // Empty format keeps the built-in caption untouched.
         assert_eq!(

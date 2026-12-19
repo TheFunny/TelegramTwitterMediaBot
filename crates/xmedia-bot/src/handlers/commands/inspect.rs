@@ -156,16 +156,14 @@ pub(super) async fn handle_debug(
                 &format,
                 &fetched.caption,
                 &fetched.source_url,
-                fetched.render_fields(),
+                fetched.fields(),
                 ctx.config.caption_quote_text_chars,
             );
             let report = debug_report(&DebugReportInput {
                 url,
                 site_id: fetched.site_id,
                 source_url: &fetched.source_url,
-                title: &fetched.title,
-                content: &fetched.content,
-                render: fetched.render_fields(),
+                fields: fetched.fields(),
                 sensitive: fetched.sensitive,
                 caption: &caption,
                 media: &fetched.media,
@@ -186,16 +184,11 @@ fn preview_caption(
     format: &str,
     built_in: &str,
     url: &str,
-    fields: Option<CaptionFields<'_>>,
+    fields: CaptionFields<'_>,
     quote_chars: usize,
 ) -> String {
-    let caption = match fields {
-        Some(fields) => x_media::site::caption_from_fields(format, built_in, url, fields),
-        None => x_media::site::truncate_caption(built_in),
-    };
-    let text = fields
-        .map(|f| x_media::site::compose_text(f.title, f.content))
-        .unwrap_or_default();
+    let caption = x_media::site::caption_from_fields(format, built_in, url, fields);
+    let text = x_media::site::compose_text(fields.title, fields.content);
     crate::send::quote_long_caption(&caption, &text, quote_chars).into_owned()
 }
 
@@ -203,9 +196,7 @@ struct DebugReportInput<'a> {
     url: &'a str,
     site_id: &'a str,
     source_url: &'a str,
-    title: &'a str,
-    content: &'a str,
-    render: Option<CaptionFields<'a>>,
+    fields: CaptionFields<'a>,
     sensitive: bool,
     caption: &'a str,
     media: &'a [x_media::media::Media],
@@ -225,17 +216,18 @@ fn debug_report(input: &DebugReportInput<'_>) -> String {
             )
         ),
         format!("source_url: {}", html_escape::encode_text(input.source_url)),
-        format!("title: {}", html_escape::encode_text(input.title)),
-        format!("content: {}", html_escape::encode_text(input.content)),
-    ];
-    if let Some(fields) = input.render {
-        lines.push(format!("author: {}", fields.author));
-        lines.push(format!(
+        format!("title: {}", html_escape::encode_text(input.fields.title)),
+        format!(
+            "content: {}",
+            html_escape::encode_text(input.fields.content)
+        ),
+        format!("author: {}", html_escape::encode_text(input.fields.author)),
+        format!(
             "author_url: {}",
-            html_escape::encode_text(fields.author_url)
-        ));
-        lines.push(format!("tags: {}", fields.tags));
-    }
+            html_escape::encode_text(input.fields.author_url)
+        ),
+        format!("tags: {}", html_escape::encode_text(input.fields.tags)),
+    ];
     lines.push(format!("sensitive: {}", input.sensitive));
     let caption = if input.caption.contains("<blockquote") {
         x_media::site::truncate_html(input.caption, x_media::site::MAX_CAPTION_CHARS + 128)
@@ -317,15 +309,13 @@ mod tests {
             url: "https://x.com/u/status/1",
             site_id: "twitter",
             source_url: "https://x.com/u/status/1",
-            title: "My title",
-            content: "My content",
-            render: Some(CaptionFields {
+            fields: CaptionFields {
                 author: "Author",
                 author_url: "https://x.com/u",
                 title: "My title",
                 content: "My content",
                 tags: "tag1 tag2",
-            }),
+            },
             sensitive: false,
             caption: "<a href=\"https://x.com/u\">Author</a> · My title",
             media: &media,
@@ -347,36 +337,18 @@ mod tests {
     }
 
     #[test]
-    fn debug_report_without_render_data_has_no_author_line() {
-        let report = debug_report(&DebugReportInput {
-            url: "u",
-            site_id: "pixiv",
-            source_url: "s",
-            title: "t",
-            content: "c",
-            render: None,
-            sensitive: true,
-            caption: "p",
-            media: &[],
-        });
-        assert!(!report.contains("author:"), "{report}");
-    }
-
-    #[test]
     fn debug_report_wraps_caption_in_blockquote() {
         let report = debug_report(&DebugReportInput {
             url: "https://x.com/u/status/1",
             site_id: "twitter",
             source_url: "https://x.com/u/status/1",
-            title: "A & B <C>",
-            content: "body & <more>",
-            render: Some(CaptionFields {
-                author: "A &amp; B",
+            fields: CaptionFields {
+                author: "A & B",
                 author_url: "https://x.com/u",
-                title: "A &amp; B &lt;C&gt;",
-                content: "body &amp; &lt;more&gt;",
-                tags: "#a &amp; #b",
-            }),
+                title: "A & B <C>",
+                content: "body & <more>",
+                tags: "#a & #b",
+            },
             sensitive: false,
             caption: "<a href=\"https://x.com/u\">A &amp; B</a>: C &lt;D&gt; &amp; E",
             media: &[],
@@ -403,9 +375,13 @@ mod tests {
             url: "https://x.com/u/status/1",
             site_id: "twitter",
             source_url: "https://x.com/u/status/1",
-            title: "t",
-            content: "c",
-            render: None,
+            fields: CaptionFields {
+                author: "",
+                author_url: "",
+                title: "t",
+                content: "c",
+                tags: "",
+            },
             sensitive: false,
             caption: quoted,
             media: &[],
@@ -434,9 +410,13 @@ mod tests {
             url: "u",
             site_id: "twitter",
             source_url: "s",
-            title: "t",
-            content: "c",
-            render: None,
+            fields: CaptionFields {
+                author: "",
+                author_url: "",
+                title: "t",
+                content: "c",
+                tags: "",
+            },
             sensitive: false,
             caption: "p",
             media: &media,
@@ -452,9 +432,13 @@ mod tests {
             url: "u",
             site_id: "twitter",
             source_url: "s",
-            title: "t",
-            content: "c",
-            render: None,
+            fields: CaptionFields {
+                author: "",
+                author_url: "",
+                title: "t",
+                content: "c",
+                tags: "",
+            },
             sensitive: false,
             caption: &quoted,
             media: &[],
@@ -474,9 +458,13 @@ mod tests {
             url: "https://x.com/u/status/1",
             site_id: "twitter",
             source_url: "https://x.com/u/status/1",
-            title: "",
-            content: &long_content,
-            render: None,
+            fields: CaptionFields {
+                author: "",
+                author_url: "",
+                title: "",
+                content: &long_content,
+                tags: "",
+            },
             sensitive: false,
             caption: &caption,
             media: &[],
@@ -495,13 +483,13 @@ mod tests {
 
     #[test]
     fn preview_caption_applies_the_chat_format_and_the_long_post_quote() {
-        let fields = Some(CaptionFields {
+        let fields = CaptionFields {
             author: "Author",
             author_url: "https://x.com/u",
             title: "Pinned title",
             content: "Pinned body",
             tags: "#tag",
-        });
+        };
 
         assert_eq!(
             preview_caption(
@@ -535,13 +523,13 @@ mod tests {
         );
 
         let long = "正".repeat(300);
-        let fields = Some(CaptionFields {
+        let fields = CaptionFields {
             author: "Author",
             author_url: "https://x.com/u",
             title: "",
             content: long.as_str(),
             tags: "",
-        });
+        };
         let quoted = preview_caption(
             "",
             "https://x.com/u/status/1\n<a href=\"https://x.com/u\">Author</a>: 正…",
@@ -550,11 +538,6 @@ mod tests {
             200,
         );
         assert!(quoted.contains("<blockquote expandable>"), "{quoted}");
-
-        assert_eq!(
-            preview_caption("", "built-in", "https://x.com/u/status/1", None, 200),
-            "built-in"
-        );
     }
 
     #[tokio::test]

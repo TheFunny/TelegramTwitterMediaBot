@@ -1,7 +1,6 @@
 use super::model;
 use crate::media::{Media, MediaSource};
-use crate::site::{FetchError, Fetched, Site, SiteFuture};
-use html_escape::encode_text;
+use crate::site::{FetchError, Fetched, PostMeta, Site, SiteFuture};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -532,14 +531,7 @@ impl From<Post> for Fetched {
     fn from(post: Post) -> Self {
         let url = post.url();
         let author_url = post.author_url();
-        let render_data = Some(crate::site::RenderData {
-            author: encode_text(&post.author).into_owned(),
-            author_url: author_url.clone(),
-            // A post has no title: its text is all content.
-            title: String::new(),
-            content: encode_text(&post.text).into_owned(),
-            tags: String::new(),
-        });
+        let caption = post.caption();
         let alias_cache_keys = post
             .author_did
             .as_deref()
@@ -547,17 +539,22 @@ impl From<Post> for Fetched {
             .filter(|did| *did != post.author_id.to_ascii_lowercase())
             .map(|did| vec![format!("bsky:{}/{}", did, post.id)])
             .unwrap_or_default();
-        Fetched {
-            source_url: url,
-            caption: post.caption(),
-            title: String::new(),
-            content: post.text.clone(),
-            media: post.media,
-            sensitive: post.sensitive,
-            site_id: "bsky",
-            render_data,
-            alias_cache_keys,
-        }
+        // A post has no title: its text is all content.
+        Fetched::from_meta(
+            "bsky",
+            url,
+            caption,
+            PostMeta {
+                author: post.author,
+                author_url,
+                title: String::new(),
+                content: post.text,
+                tags: String::new(),
+            },
+            post.media,
+            post.sensitive,
+        )
+        .with_alias_keys(alias_cache_keys)
     }
 }
 

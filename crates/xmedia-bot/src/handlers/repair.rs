@@ -85,7 +85,7 @@ async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetc
     let chat_data = ctx.chat_store.get(chat_id).await;
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
-    let cache_data = cached_snapshot(fetched);
+    let cache_data = Some(cached_snapshot(fetched));
     let items: Vec<MediaItemPayload> = fetched
         .media
         .iter()

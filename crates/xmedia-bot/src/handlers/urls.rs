@@ -184,11 +184,11 @@ fn dedupe_supported_urls(urls: impl IntoIterator<Item = String>) -> Vec<(String,
 }
 
 /// The link-cache snapshot of a freshly fetched post: its caption and raw
-/// render fields, with no media yet — the send fills in the Telegram file ids
-/// and persists the entry. `None` for a post that carries no render data
-/// (nothing to rebuild a caption format from later).
-pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> Option<CachedPost> {
-    fetched.render_fields().map(|fields| CachedPost {
+/// metadata, with no media yet — the send fills in the Telegram file ids and
+/// persists the entry.
+pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> CachedPost {
+    let fields = fetched.fields();
+    CachedPost {
         url: fetched.source_url.clone(),
         caption: fetched.caption.clone(),
         title: fields.title.to_string(),
@@ -199,7 +199,8 @@ pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> Option<Cached
         sensitive: fetched.sensitive,
         media: vec![],
         alias_keys: fetched.alias_cache_keys().to_vec(),
-    })
+        pre_escaped: false,
+    }
 }
 
 pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
@@ -707,18 +708,7 @@ async fn send_cached_post(
     // value a fresh fetch would read from Fetched::site_id.
     let site = key.split(':').next().unwrap_or("");
     let format = chat_data.format_for(site);
-    let caption = x_media::site::caption_from_fields(
-        &format,
-        &cached.caption,
-        &cached.url,
-        x_media::site::CaptionFields {
-            author: &cached.author,
-            author_url: &cached.author_url,
-            title: &cached.title,
-            content: &cached.content,
-            tags: &cached.tags,
-        },
-    );
+    let caption = cached.render_caption(&format);
     let items: Vec<MediaItemPayload> = cached
         .media
         .iter()
@@ -770,10 +760,7 @@ async fn send_fetched_post(
     if items.is_empty() {
         // A post with no sendable media is still a post: send its text through
         // the same caption pipeline the media path would attach.
-        let text = fetched
-            .render_fields()
-            .map(|f| x_media::site::compose_text(f.title, f.content))
-            .unwrap_or_default();
+        let text = x_media::site::compose_text(&fetched.title, &fetched.content);
         let caption =
             send::quote_long_caption(&caption, &text, ctx.config.caption_quote_text_chars);
         send::send_text_post(
@@ -786,7 +773,7 @@ async fn send_fetched_post(
         .await;
         return;
     }
-    let cache_data = cached_snapshot(fetched);
+    let cache_data = Some(cached_snapshot(fetched));
     *hint.lock() = ActionHint::for_items(&items);
     let task = build_send_task(
         &chat_data,

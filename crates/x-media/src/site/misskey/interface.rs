@@ -3,8 +3,7 @@
 
 use super::model;
 use crate::media::{Media, MediaSource};
-use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture};
-use html_escape::encode_text;
+use crate::site::{FetchError, Fetched, PostMeta, Site, SiteFuture};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -298,24 +297,21 @@ impl From<model::Note> for Fetched {
         let sensitive = content.cw.is_some() || content.files.iter().any(|f| f.is_sensitive);
         let media: Vec<Media> = content.files.iter().filter_map(media_from_file).collect();
 
-        Fetched {
-            source_url: url.clone(),
+        // A note has no title: its text (CW marker included) is content.
+        Fetched::from_meta(
+            "misskey",
+            url,
             caption,
-            // A note has no title: its text (CW marker included) is content.
-            title: String::new(),
-            content: text.clone(),
+            PostMeta {
+                author,
+                author_url,
+                title: String::new(),
+                content: text,
+                tags: String::new(),
+            },
             media,
             sensitive,
-            site_id: "misskey",
-            render_data: Some(RenderData {
-                author: encode_text(&author).into_owned(),
-                author_url: author_url.clone(),
-                title: String::new(),
-                content: encode_text(&text).into_owned(),
-                tags: String::new(),
-            }),
-            alias_cache_keys: Vec::new(),
-        }
+        )
     }
 }
 

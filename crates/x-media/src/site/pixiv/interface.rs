@@ -1,6 +1,6 @@
 use super::model::{IllustrationModel, ImageUrlsModel};
 use crate::media::{Media, MediaSource};
-use crate::site::{FetchError, Fetched, Site, SiteFuture};
+use crate::site::{FetchError, Fetched, PostMeta, Site, SiteFuture};
 use html_escape::{encode_double_quoted_attribute, encode_text};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -279,30 +279,27 @@ impl From<Illustration> for Fetched {
     fn from(illustration: Illustration) -> Self {
         let url = illustration.url();
         let author_url = illustration.author_url();
+        let caption = illustration.caption();
         let tags = illustration
             .tags
             .iter()
             .map(|tag| format!("#{tag}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let render_data = Some(crate::site::RenderData {
-            author: encode_text(&illustration.author).into_owned(),
-            author_url: author_url.clone(),
-            title: encode_text(&illustration.title).into_owned(),
-            content: encode_text(&illustration.content).into_owned(),
-            tags: encode_text(&tags).into_owned(),
-        });
-        Fetched {
-            source_url: url,
-            caption: illustration.caption(),
-            title: illustration.title.clone(),
-            content: illustration.content.clone(),
-            media: illustration.media,
-            sensitive: illustration.nsfw,
-            site_id: "pixiv",
-            render_data,
-            alias_cache_keys: Vec::new(),
-        }
+        Fetched::from_meta(
+            "pixiv",
+            url,
+            caption,
+            PostMeta {
+                author: illustration.author,
+                author_url,
+                title: illustration.title,
+                content: illustration.content,
+                tags,
+            },
+            illustration.media,
+            illustration.nsfw,
+        )
     }
 }
 
@@ -372,10 +369,7 @@ mod tests {
         // The built-in caption keeps its layout: the description stays out of
         // it and is available through `{content}`.
         assert!(!fetched.caption.contains("一行说明"), "{}", fetched.caption);
-        assert_eq!(
-            fetched.render_fields().unwrap().content,
-            "一行说明\n二行 链接 &amp; 结尾"
-        );
+        assert_eq!(fetched.fields().content, "一行说明\n二行 链接 & 结尾");
         assert!(
             fetched
                 .caption_with("{title}: {content}")

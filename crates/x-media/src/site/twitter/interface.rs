@@ -1,7 +1,7 @@
 use super::model;
 use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, Site, SiteFuture};
-use html_escape::{decode_html_entities, encode_text};
+use html_escape::decode_html_entities;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -310,25 +310,22 @@ impl From<Tweet> for Fetched {
     fn from(tweet: Tweet) -> Self {
         let url = tweet.url();
         let author_url = tweet.author_url();
+        let caption = tweet.caption();
         // A tweet has no title: its text is all content.
-        let render_data = Some(crate::site::RenderData {
-            author: encode_text(&tweet.author).into_owned(),
-            author_url: author_url.clone(),
-            title: String::new(),
-            content: encode_text(&tweet.text).into_owned(),
-            tags: String::new(),
-        });
-        Fetched {
-            source_url: url,
-            caption: tweet.caption(),
-            title: String::new(),
-            content: tweet.text.clone(),
-            media: tweet.media,
-            sensitive: tweet.sensitive,
-            site_id: "twitter",
-            render_data,
-            alias_cache_keys: Vec::new(),
-        }
+        Fetched::from_meta(
+            "twitter",
+            url,
+            caption,
+            crate::site::PostMeta {
+                author: tweet.author,
+                author_url,
+                title: String::new(),
+                content: tweet.text,
+                tags: String::new(),
+            },
+            tweet.media,
+            tweet.sensitive,
+        )
     }
 }
 

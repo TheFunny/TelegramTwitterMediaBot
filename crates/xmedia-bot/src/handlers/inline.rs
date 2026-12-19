@@ -304,10 +304,7 @@ async fn answer_inline_query(
             // an inline answer can use: there is no chat whose per-site format
             // could apply, so the render fields come from the fetch itself.
             let caption = x_media::site::truncate_caption(&fetched.caption);
-            let text = fetched
-                .render_fields()
-                .map(|f| x_media::site::compose_text(f.title, f.content))
-                .unwrap_or_default();
+            let text = x_media::site::compose_text(&fetched.title, &fetched.content);
             let caption = crate::send::quote_long_caption(
                 &caption,
                 &text,
@@ -446,7 +443,7 @@ fn fetched_inline_results(
 /// sent (the site's built-in one, truncated) plus the long-post quoting the
 /// send paths apply.
 fn inline_caption(cached: &CachedPost, quote_chars: usize) -> String {
-    let text = x_media::site::compose_text(&cached.title, &cached.content);
+    let text = cached.raw_text();
     crate::send::quote_long_caption(
         &x_media::site::truncate_caption(&cached.caption),
         &text,
@@ -535,9 +532,9 @@ fn cached_result(
 /// fetch path; a *file id* needs no headers, which is what makes a pixiv post
 /// answerable inline.
 fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryResult> {
-    let decoded_title = html_escape::decode_html_entities(&cached.title);
-    let decoded_content = html_escape::decode_html_entities(&cached.content);
-    let video_title = inline_video_title(&decoded_title, &decoded_content, &cached.url);
+    let raw_title = cached.raw_title();
+    let raw_content = cached.raw_content();
+    let video_title = inline_video_title(&raw_title, &raw_content, &cached.url);
     cached
         .media
         .iter()
@@ -835,8 +832,10 @@ mod tests {
         use super::Media;
         use teloxide::types::InlineQueryResult;
 
-        // 1. Cached video with empty title falls back to non-empty title.
+        // 1. Cached video with empty title falls back to non-empty title
+        //    (including legacy pre_escaped rows decoded back to raw text).
         let mut entry = cached_photo();
+        entry.pre_escaped = true;
         entry.title = String::new();
         entry.content = "First line &amp; more\nSecond line".into();
         entry.media = vec![CachedMedia::new(

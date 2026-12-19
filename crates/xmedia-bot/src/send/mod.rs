@@ -471,24 +471,28 @@ fn updated_sequence_task(task: &Task, batch_index: usize, sent_message_ids: Vec<
 /// The caption's text tail: everything after the author link, provided it
 /// really is the post's text.
 ///
-/// `text` is the *escaped* title + content the caption embeds; the caption may
-/// have been truncated inside it, in which case only its prefix is present, so
-/// the tail only has to match the text's start. `None` for a caption with
+/// `raw_text` is the *unescaped* title + content; the caption itself is HTML
+/// escaped and may have been truncated inside it, so `visible` is matched
+/// against the prefix of `encode_text(raw_text)`. `None` for a caption with
 /// another layout — pixiv's title-inside-a-link, a `/set_format` that moves
 /// `{title}`/`{content}` off the author line — which is left unquoted instead
 /// of guessing where the text begins.
-fn text_tail<'c>(caption: &'c str, text: &str) -> Option<&'c str> {
+fn text_tail<'c>(caption: &'c str, raw_text: &str) -> Option<&'c str> {
     let (_, tail) = caption.rsplit_once("</a>: ")?;
     let visible = tail.strip_suffix('\u{2026}').unwrap_or(tail);
-    (!visible.is_empty() && text.starts_with(visible)).then_some(tail)
+    if visible.is_empty() {
+        return None;
+    }
+    let escaped = html_escape::encode_text(raw_text);
+    escaped.starts_with(visible).then_some(tail)
 }
 
-/// The text a task's caption embeds, read from the same cache snapshot the
+/// The raw text a task's caption embeds, read from the same cache snapshot the
 /// caption came from: `title` and `content` joined the way the sites' built-in
 /// captions join them.
 fn task_text(task: &Task) -> String {
     task.cache_data()
-        .map(|data| x_media::site::compose_text(&data.title, &data.content))
+        .map(CachedPost::raw_text)
         .unwrap_or_default()
 }
 
@@ -1398,6 +1402,7 @@ mod tests {
                     sensitive: false,
                     media: vec![],
                     alias_keys: vec![],
+                    pre_escaped: false,
                 }),
                 locale: None,
             },
@@ -1459,6 +1464,18 @@ mod tests {
         assert_eq!(
             quote_long_caption(&caption, text, 5),
             format!("{prefix}<blockquote expandable>一二三四五…</blockquote>")
+        );
+
+        // Raw visible length (5 chars), not escaped length (9 chars for `a &amp; b`),
+        // decides whether the threshold is reached.
+        let escaped_caption = format!("{prefix}a &amp; b");
+        assert_eq!(
+            quote_long_caption(&escaped_caption, "a & b", 6),
+            escaped_caption
+        );
+        assert_eq!(
+            quote_long_caption(&escaped_caption, "a & b", 5),
+            format!("{prefix}<blockquote expandable>a &amp; b</blockquote>")
         );
     }
 
