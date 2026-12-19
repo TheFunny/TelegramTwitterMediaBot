@@ -47,22 +47,8 @@ fn is_webm_mime(mime: &str) -> bool {
         .is_some_and(|base| base.trim().eq_ignore_ascii_case("video/webm"))
 }
 
-/// Alignment flags (one per `Fetched::media` element) indicating which items
-/// originate from `video/webm` DriveFiles.
-fn webm_item_flags(note: &model::Note) -> Vec<bool> {
-    effective(note)
-        .files
-        .iter()
-        .filter_map(|file| {
-            media_from_file(file)
-                .map(|_| file.mime_type.starts_with("video/") && is_webm_mime(&file.mime_type))
-        })
-        .collect()
-}
-
 fn strip_webm_for_inline(note: model::Note) -> Fetched {
-    let flags = webm_item_flags(&note);
-    let mut fetched: Fetched = note.into();
+    let (mut fetched, flags) = note_to_fetched_with_webm_flags(note);
     let mut iter = flags.into_iter();
     fetched.media.retain(|_| !iter.next().unwrap_or(false));
     fetched
@@ -82,50 +68,31 @@ async fn transcode_webm_ffmpeg(
     audio_bitrate: &str,
 ) -> Result<u64, String> {
     let in_str = in_path.to_string_lossy().into_owned();
-    let out_str = out_path.to_string_lossy().into_owned();
-    let mut args = vec![
-        "-y",
-        "-i",
-        &in_str,
-        "-vf",
+    crate::site::encode_h264_mp4(
+        &["-i", &in_str],
         crate::site::EVEN_DIMENSIONS_VF,
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        "veryfast",
-        "-threads",
-        crate::site::ffmpeg_threads_arg(),
-    ];
-    args.extend_from_slice(extra_video_args);
-    args.extend_from_slice(&[
-        "-c:a",
-        "aac",
-        "-b:a",
-        audio_bitrate,
-        "-movflags",
-        "+faststart",
-        &out_str,
-    ]);
-    crate::site::run_ffmpeg(&args, std::time::Duration::from_secs(300)).await?;
-    tokio::fs::metadata(out_path)
-        .await
-        .map(|m| m.len())
-        .map_err(|e| format!("misskey mp4 metadata: {e}"))
+        extra_video_args,
+        &["-c:a", "aac", "-b:a", audio_bitrate],
+        out_path,
+        std::time::Duration::from_secs(300),
+    )
+    .await
 }
 
 async fn transcode_webm_to_mp4(
     url: &str,
     out_dir: &std::path::Path,
     idx: usize,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<std::path::PathBuf, FetchError> {
     let in_file = crate::site::download_to_temp_file(url, ".webm", 100 * 1024 * 1024)
         .await
-        .map_err(|e| format!("misskey webm download: {e}"))?;
+        .map_err(|e| crate::site::map_media_download_error("misskey webm download", e))?;
 
     let output = out_dir.join(format!("webm_{idx}.mp4"));
-    let size = transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "23"], "128k").await?;
+    let prep_err = |e: String| FetchError::MediaPrep(format!("misskey webm transcode failed: {e}"));
+    let size = transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "23"], "128k")
+        .await
+        .map_err(prep_err)?;
     if size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
         return Ok(output);
     }
@@ -145,12 +112,17 @@ async fn transcode_webm_to_mp4(
                 &["-b:v", &bv, "-maxrate", &maxrate, "-bufsize", &bufsize],
                 "96k",
             )
-            .await?
+            .await
+            .map_err(prep_err)?
         }
-        _ => transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "30"], "96k").await?,
+        _ => transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "30"], "96k")
+            .await
+            .map_err(prep_err)?,
     };
     if fit_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
-        return Err("misskey webm mp4 exceeds Telegram 50 MiB upload limit".to_string());
+        return Err(prep_err(
+            "misskey webm mp4 exceeds Telegram 50 MiB upload limit".to_string(),
+        ));
     }
     Ok(output)
 }
@@ -159,53 +131,24 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     let caps = PATTERN.captures(url).ok_or(FetchError::NotFound)?;
     let note_id = caps.get(1).ok_or(FetchError::NotFound)?.as_str();
     let note = fetch(note_id).await?;
-    let flags = webm_item_flags(&note);
-    let mut fetched: Fetched = note.into();
+    let (mut fetched, flags) = note_to_fetched_with_webm_flags(note);
     if !flags.iter().any(|&b| b) || crate::site::ffmpeg_missing() {
         return Ok(fetched);
     }
 
     let key = cache_key(url).unwrap_or_else(|| "?".into());
-    let out_dir = std::sync::Arc::new(
-        tempfile::Builder::new()
-            .prefix(crate::TEMP_FILE_PREFIX)
-            .tempdir()
-            .map_err(|e| FetchError::MediaPrep(format!("misskey webm tempdir: {e}")))?,
-    );
-    let mut media = Vec::with_capacity(fetched.media.len());
-    let mut failure: Option<String> = None;
-
-    for (idx, (item, is_webm)) in fetched.media.into_iter().zip(flags).enumerate() {
-        if !is_webm {
-            media.push(item);
-            continue;
-        }
-        let thumbnail_url = match &item {
-            Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
-            _ => None,
-        };
-        match transcode_webm_to_mp4(item.url(), out_dir.path(), idx).await {
-            Ok(mp4_path) => {
-                media.push(Media::Video {
-                    source: MediaSource::local(mp4_path, std::sync::Arc::clone(&out_dir)),
-                    thumbnail_url,
-                    fallback_url: None,
-                });
-            }
-            Err(e) => {
-                log::warn!("misskey webm transcode failed for [key={key}]: {e}");
-                failure = Some(e);
-            }
-        }
-    }
-    if media.is_empty()
-        && let Some(reason) = failure
-    {
-        return Err(FetchError::MediaPrep(format!(
-            "misskey webm transcode failed: {reason}"
-        )));
-    }
-    fetched.media = media;
+    crate::site::transcode_videos_in_place(
+        &mut fetched,
+        &flags,
+        "misskey webm transcode",
+        &key,
+        |idx, item_url, out_dir| async move {
+            transcode_webm_to_mp4(&item_url, out_dir.path(), idx)
+                .await
+                .map(Some)
+        },
+    )
+    .await?;
     Ok(fetched)
 }
 
@@ -261,80 +204,101 @@ fn effective(note: &model::Note) -> &model::Note {
     }
 }
 
+fn note_to_fetched_with_webm_flags(note: model::Note) -> (Fetched, Vec<bool>) {
+    let note = &note;
+    let content = effective(note);
+    let url = format!("https://misskey.io/notes/{}", note.id);
+    let author = content
+        .user
+        .name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&content.user.username)
+        .to_string();
+    let host = content
+        .user
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c == '/'));
+    let author_url = match host {
+        Some(host) => format!("https://misskey.io/@{}@{host}", content.user.username),
+        None => format!("https://misskey.io/@{}", content.user.username),
+    };
+    let cw = content.cw.as_deref().unwrap_or_default();
+    // Notes carry hashtags inline in the text (no structured tags array);
+    // a CW note gets the marker prefixed so recipients see the spoiler.
+    let mut text = cw.to_string();
+    if !cw.is_empty() && !text.ends_with(' ') {
+        text.push(' ');
+    }
+    text.push_str(content.text.as_deref().unwrap_or_default().trim());
+    let text = text.trim().to_string();
+
+    let caption = crate::site::caption(&url, &author_url, &author, &text);
+    let sensitive = content.cw.is_some() || content.files.iter().any(|f| f.is_sensitive);
+    let mut media = Vec::with_capacity(content.files.len());
+    let mut webm_flags = Vec::with_capacity(content.files.len());
+    for file in &content.files {
+        if let Some((item, is_webm)) = media_from_file(file) {
+            media.push(item);
+            webm_flags.push(is_webm);
+        }
+    }
+
+    // A note has no title: its text (CW marker included) is content.
+    let fetched = Fetched::from_meta(
+        "misskey",
+        url,
+        caption,
+        PostMeta {
+            author,
+            author_url,
+            title: String::new(),
+            content: text,
+            tags: String::new(),
+        },
+        media,
+        sensitive,
+    );
+    (fetched, webm_flags)
+}
+
 impl From<model::Note> for Fetched {
     fn from(note: model::Note) -> Self {
-        let note = &note;
-        let content = effective(note);
-        let url = format!("https://misskey.io/notes/{}", note.id);
-        let author = content
-            .user
-            .name
-            .as_deref()
-            .filter(|n| !n.is_empty())
-            .unwrap_or(&content.user.username)
-            .to_string();
-        let host = content
-            .user
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c == '/'));
-        let author_url = match host {
-            Some(host) => format!("https://misskey.io/@{}@{host}", content.user.username),
-            None => format!("https://misskey.io/@{}", content.user.username),
-        };
-        let cw = content.cw.as_deref().unwrap_or_default();
-        // Notes carry hashtags inline in the text (no structured tags array);
-        // a CW note gets the marker prefixed so recipients see the spoiler.
-        let mut text = cw.to_string();
-        if !cw.is_empty() && !text.ends_with(' ') {
-            text.push(' ');
-        }
-        text.push_str(content.text.as_deref().unwrap_or_default().trim());
-        let text = text.trim().to_string();
-
-        let caption = crate::site::caption(&url, &author_url, &author, &text);
-        let sensitive = content.cw.is_some() || content.files.iter().any(|f| f.is_sensitive);
-        let media: Vec<Media> = content.files.iter().filter_map(media_from_file).collect();
-
-        // A note has no title: its text (CW marker included) is content.
-        Fetched::from_meta(
-            "misskey",
-            url,
-            caption,
-            PostMeta {
-                author,
-                author_url,
-                title: String::new(),
-                content: text,
-                tags: String::new(),
-            },
-            media,
-            sensitive,
-        )
+        note_to_fetched_with_webm_flags(note).0
     }
 }
 
-/// Maps a Misskey DriveFile to a [`Media`] item; unknown/audio/other types
-/// are skipped (twitter's `_ => {}` precedent). GIF must be matched before
-/// the generic image arm.
-fn media_from_file(file: &model::DriveFile) -> Option<Media> {
+/// Maps a Misskey DriveFile to a `(Media, is_webm)` pair; unknown/audio/other
+/// types are skipped (twitter's `_ => {}` precedent). GIF must be matched
+/// before the generic image arm.
+fn media_from_file(file: &model::DriveFile) -> Option<(Media, bool)> {
     let thumbnail_url = file.thumbnail_url.clone().filter(|s| !s.is_empty());
     match file.mime_type.as_str() {
-        "image/gif" => Some(Media::Animated {
-            source: MediaSource::remote(file.url.clone()),
-            thumbnail_url,
-        }),
-        mime if mime.starts_with("image/") => Some(Media::Illustration {
-            source: MediaSource::remote(file.url.clone()),
-            thumbnail_url,
-            fallback_url: None,
-        }),
-        mime if mime.starts_with("video/") => Some(Media::Video {
-            source: MediaSource::remote(file.url.clone()),
-            thumbnail_url,
-            fallback_url: None,
-        }),
+        "image/gif" => Some((
+            Media::Animated {
+                source: MediaSource::remote(file.url.clone()),
+                thumbnail_url,
+            },
+            false,
+        )),
+        mime if mime.starts_with("image/") => Some((
+            Media::Illustration {
+                source: MediaSource::remote(file.url.clone()),
+                thumbnail_url,
+                fallback_url: None,
+            },
+            false,
+        )),
+        mime if mime.starts_with("video/") => Some((
+            Media::Video {
+                source: MediaSource::remote(file.url.clone()),
+                thumbnail_url,
+                fallback_url: None,
+            },
+            is_webm_mime(mime),
+        )),
         _ => None,
     }
 }

@@ -73,56 +73,22 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     let mut fetched = fetch_post_raw(url).await?;
     // bsky video embeds expose only an HLS playlist URL, which Telegram
     // cannot fetch; remux it to a single MP4 (mirrors the pixiv ugoira
-    // encode path — the temp file stays alive via `_keep_alive`). On any
-    // failure the video item is dropped and the post degrades to its text.
-    if !fetched.media.iter().any(is_hls_media) {
+    // encode path — the temp dir stays alive via `MediaSource::Local`). On any
+    // failure the video item is dropped and the post degrades to remaining
+    // media, or returns the failure when no media survives.
+    let targets: Vec<bool> = fetched.media.iter().map(is_hls_media).collect();
+    if !targets.iter().any(|&b| b) {
         return Ok(fetched);
     }
-    let out_dir = std::sync::Arc::new(
-        tempfile::Builder::new()
-            .prefix(crate::TEMP_FILE_PREFIX)
-            .tempdir()
-            .map_err(|e| FetchError::MediaPrep(format!("bsky video tempdir: {e}")))?,
-    );
-    let mut media = Vec::with_capacity(fetched.media.len());
     let key = cache_key(url).unwrap_or_else(|| "?".into());
-    let mut remux_failure: Option<String> = None;
-    for (idx, item) in fetched.media.into_iter().enumerate() {
-        if !is_hls_media(&item) {
-            media.push(item);
-            continue;
-        }
-        let url = item.url().to_string();
-        match resolve_bsky_video(&url, out_dir.path(), idx).await {
-            Ok(Some(mp4_path)) => {
-                let thumbnail_url = match &item {
-                    Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
-                    _ => None,
-                };
-                media.push(Media::Video {
-                    source: MediaSource::local(mp4_path, std::sync::Arc::clone(&out_dir)),
-                    thumbnail_url,
-                    fallback_url: None,
-                });
-            }
-            // No ffmpeg: a deployment gap, not a bad moment — retrying it
-            // would only waste the fetch budget, so the post degrades (and an
-            // all-video post reports the media type as unsupported).
-            Ok(None) => log::warn!("bsky video remux unavailable for [key={key}]"),
-            Err(e) => {
-                log::warn!("bsky video remux failed for [key={key}]: {e}");
-                remux_failure = Some(e);
-            }
-        }
-    }
-    if media.is_empty()
-        && let Some(reason) = remux_failure
-    {
-        return Err(FetchError::MediaPrep(format!(
-            "bsky video remux failed: {reason}"
-        )));
-    }
-    fetched.media = media;
+    crate::site::transcode_videos_in_place(
+        &mut fetched,
+        &targets,
+        "bsky video remux",
+        &key,
+        |idx, item_url, out_dir| async move { resolve_bsky_video(&item_url, out_dir.path(), idx).await },
+    )
+    .await?;
     Ok(fetched)
 }
 
@@ -226,30 +192,163 @@ fn concat_list(files: &mut [(usize, std::path::PathBuf)]) -> String {
         .collect()
 }
 
-/// One HLS fetch (a playlist or a segment) with an in-place retry for a
-/// retryable class (transport, 429/5xx). These used to get their retry from the
-/// outer fetch loop, which pays for it by replaying the whole post: master
-/// playlist, variant playlist and every segment again. A segment failing near
-/// the end of a 500-segment video meant downloading the entire thing twice
-/// more, so the second attempt belongs on the request that actually failed.
-async fn fetch_hls(url: &str, cap: u64) -> Result<bytes::Bytes, String> {
+/// Longest `Retry-After` we will wait in-place on a single HLS request while
+/// holding a `FETCH_SLOTS` permit. Longer 429 windows propagate `RateLimited`
+/// to the outer fetch loop so `FETCH_SLOTS` is released before sleeping.
+const MAX_HLS_INPLACE_RETRY_SECS: u64 = 5;
+
+fn remux_prep_error(msg: impl std::fmt::Display) -> FetchError {
+    FetchError::MediaPrep(format!("bsky video remux failed: {msg}"))
+}
+
+/// One HLS fetch (a playlist or a segment) with an in-place retry for short
+/// transient errors. Long 429 backoff windows propagate [`FetchError::RateLimited`]
+/// so the outer fetch gate releases its concurrency slot before sleeping.
+async fn fetch_hls(url: &str, cap: u64, context: &str) -> Result<bytes::Bytes, FetchError> {
     match crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT).await {
+        Err(FetchError::RateLimited {
+            site,
+            retry_after_secs,
+        }) if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => Err(FetchError::RateLimited {
+            site,
+            retry_after_secs,
+        }),
         Err(FetchError::RateLimited {
             retry_after_secs, ..
         }) => {
             tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
             crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| match e {
+                    FetchError::RateLimited {
+                        site,
+                        retry_after_secs,
+                    } if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => FetchError::RateLimited {
+                        site,
+                        retry_after_secs,
+                    },
+                    other => remux_prep_error(format!("{context}: {other}")),
+                })
         }
         Err(FetchError::Http(_) | FetchError::Transient(_)) => {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| match e {
+                    FetchError::RateLimited {
+                        site,
+                        retry_after_secs,
+                    } if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => FetchError::RateLimited {
+                        site,
+                        retry_after_secs,
+                    },
+                    other => remux_prep_error(format!("{context}: {other}")),
+                })
         }
-        other => other.map_err(|e| e.to_string()),
+        Ok(bytes) => Ok(bytes),
+        Err(other) => Err(remux_prep_error(format!("{context}: {other}"))),
     }
+}
+
+enum VariantRemuxOutcome {
+    Done(std::path::PathBuf),
+    TryLower,
+}
+
+async fn remux_hls_variant(
+    bandwidth: u64,
+    segments: &[String],
+    out_dir: &std::path::Path,
+    idx: usize,
+) -> Result<VariantRemuxOutcome, FetchError> {
+    let frames_dir = crate::site::create_tempdir("bsky video segments tempdir")?;
+    let outcome: Result<VariantRemuxOutcome, FetchError> = async {
+        // Segments are fetched concurrently under a small bound, and written with
+        // `tokio::fs` (a multi-megabyte `std::fs::write` blocks the executor
+        // thread). Serially, a several-hundred-segment video made the user wait
+        // for every round trip in turn — the dominant cost of a remux.
+        let mut total: u64 = 0;
+        let mut written: Vec<(usize, std::path::PathBuf)> = Vec::with_capacity(segments.len());
+        let mut next = 0;
+        let mut set = tokio::task::JoinSet::new();
+        let mut exceeded_budget = false;
+        loop {
+            while set.len() < SEGMENT_CONCURRENCY && next < segments.len() {
+                let i = next;
+                next += 1;
+                let seg = segments[i].clone();
+                let path = frames_dir.path().join(format!("seg_{i:04}.ts"));
+                set.spawn(async move {
+                    let context = format!("bsky segment {i}");
+                    let bytes = fetch_hls(&seg, 20 * 1024 * 1024, &context).await?;
+                    tokio::fs::write(&path, &bytes)
+                        .await
+                        .map_err(|e| remux_prep_error(format!("bsky segment {i}: {e}")))?;
+                    Ok::<_, FetchError>((i, bytes.len() as u64, path))
+                });
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (i, len, path) = joined
+                .map_err(|e| remux_prep_error(format!("bsky segment task panicked: {e}")))??;
+            total += len;
+            if total > MAX_HLS_TS_BYTES {
+                exceeded_budget = true;
+                break;
+            }
+            written.push((i, path));
+        }
+        drop(set);
+        if exceeded_budget {
+            log::debug!("bsky variant (bandwidth={bandwidth}) exceeded TS size cap; trying lower");
+            return Ok(VariantRemuxOutcome::TryLower);
+        }
+        let list = concat_list(&mut written);
+        let list_path = frames_dir.path().join("list.txt");
+        tokio::fs::write(&list_path, &list)
+            .await
+            .map_err(remux_prep_error)?;
+
+        let output = out_dir.join(format!("video_{idx}.mp4"));
+        let list_str = list_path.to_string_lossy().into_owned();
+        let output_str = output.to_string_lossy().into_owned();
+        crate::site::run_ffmpeg(
+            &[
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                &list_str,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                &output_str,
+            ],
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .map_err(remux_prep_error)?;
+        let out_size = tokio::fs::metadata(&output)
+            .await
+            .map_err(|e| remux_prep_error(format!("bsky mp4 metadata: {e}")))?
+            .len();
+        if out_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+            return Ok(VariantRemuxOutcome::Done(output));
+        }
+        log::debug!(
+            "bsky variant (bandwidth={bandwidth}) remuxed to {out_size} bytes (> 50 MiB); trying lower"
+        );
+        Ok(VariantRemuxOutcome::TryLower)
+    }
+    .await;
+    // `frames_dir` may hold hundreds of segment files; clean it up off the
+    // async executor thread regardless of outcome.
+    crate::site::cleanup_tempdir(frames_dir).await;
+    outcome
 }
 
 /// Downloads an HLS playlist (master or media) and remuxes its segments to a
@@ -265,21 +364,17 @@ async fn resolve_bsky_video(
     playlist_url: &str,
     out_dir: &std::path::Path,
     idx: usize,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<Option<std::path::PathBuf>, FetchError> {
     if crate::site::ffmpeg_missing() {
         return Ok(None);
     }
-    let master = fetch_hls(playlist_url, 1_048_576)
-        .await
-        .map_err(|e| format!("bsky video master playlist: {e}"))?;
+    let master = fetch_hls(playlist_url, 1_048_576, "bsky video master playlist").await?;
     let master = String::from_utf8_lossy(&master);
 
     let (candidates, mut cached_first) = if master.contains("#EXT-X-STREAM-INF") {
-        let variants = parse_master_variants(&master, playlist_url)?;
+        let variants = parse_master_variants(&master, playlist_url).map_err(remux_prep_error)?;
         let first_url = variants[0].1.clone();
-        let first_bytes = fetch_hls(&first_url, 1_048_576)
-            .await
-            .map_err(|e| format!("bsky video media playlist: {e}"))?;
+        let first_bytes = fetch_hls(&first_url, 1_048_576, "bsky video media playlist").await?;
         let first_text = String::from_utf8_lossy(&first_bytes).into_owned();
         let duration_secs = parse_playlist_duration_secs(&first_text);
         let start_idx = select_starting_variant_index(&variants, duration_secs, MAX_HLS_TS_BYTES);
@@ -304,113 +399,36 @@ async fn resolve_bsky_video(
         let variant = match cached_first.take() {
             Some(text) => text,
             None => {
-                let bytes = fetch_hls(&variant_url, 1_048_576)
-                    .await
-                    .map_err(|e| format!("bsky video media playlist: {e}"))?;
+                let bytes = fetch_hls(&variant_url, 1_048_576, "bsky video media playlist").await?;
                 String::from_utf8_lossy(&bytes).into_owned()
             }
         };
         // Segment URIs: non-#, non-empty lines, resolved relative to the playlist.
-        let base = url::Url::parse(&variant_url).map_err(|e| format!("bsky playlist URL: {e}"))?;
+        let base = url::Url::parse(&variant_url)
+            .map_err(|e| remux_prep_error(format!("bsky playlist URL: {e}")))?;
         let segments: Vec<String> = variant
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| base.join(l).map(|u| u.to_string()))
             .collect::<Result<_, _>>()
-            .map_err(|e| format!("bsky segment URL: {e}"))?;
+            .map_err(|e| remux_prep_error(format!("bsky segment URL: {e}")))?;
         if segments.is_empty() {
-            return Err("bsky video playlist has no segments".to_string());
+            return Err(remux_prep_error("bsky video playlist has no segments"));
         }
         if segments.len() > 500 {
-            return Err("bsky video has too many segments".to_string());
+            return Err(remux_prep_error("bsky video has too many segments"));
         }
 
-        let frames_dir = tempfile::Builder::new()
-            .prefix(crate::TEMP_FILE_PREFIX)
-            .tempdir()
-            .map_err(|e| e.to_string())?;
-        // Segments are fetched concurrently under a small bound, and written with
-        // `tokio::fs` (a multi-megabyte `std::fs::write` blocks the executor
-        // thread). Serially, a several-hundred-segment video made the user wait
-        // for every round trip in turn — the dominant cost of a remux.
-        let mut total: u64 = 0;
-        let mut written: Vec<(usize, std::path::PathBuf)> = Vec::with_capacity(segments.len());
-        let mut next = 0;
-        let mut set = tokio::task::JoinSet::new();
-        let mut exceeded_budget = false;
-        loop {
-            while set.len() < SEGMENT_CONCURRENCY && next < segments.len() {
-                let i = next;
-                next += 1;
-                let seg = segments[i].clone();
-                let path = frames_dir.path().join(format!("seg_{i:04}.ts"));
-                set.spawn(async move {
-                    let bytes = fetch_hls(&seg, 20 * 1024 * 1024)
-                        .await
-                        .map_err(|e| format!("bsky segment {i}: {e}"))?;
-                    tokio::fs::write(&path, &bytes)
-                        .await
-                        .map_err(|e| format!("bsky segment {i}: {e}"))?;
-                    Ok::<_, String>((i, bytes.len() as u64, path))
-                });
-            }
-            let Some(joined) = set.join_next().await else {
-                break;
-            };
-            let (i, len, path) =
-                joined.map_err(|e| format!("bsky segment task panicked: {e}"))??;
-            total += len;
-            if total > MAX_HLS_TS_BYTES {
-                exceeded_budget = true;
-                break;
-            }
-            written.push((i, path));
-        }
-        drop(set);
-        if exceeded_budget {
-            log::debug!("bsky variant (bandwidth={bandwidth}) exceeded TS size cap; trying lower");
-            continue;
-        }
-        let list = concat_list(&mut written);
-        let list_path = frames_dir.path().join("list.txt");
-        tokio::fs::write(&list_path, &list)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let output = out_dir.join(format!("video_{idx}.mp4"));
-        let list_str = list_path.to_string_lossy().into_owned();
-        let output_str = output.to_string_lossy().into_owned();
-        crate::site::run_ffmpeg(
-            &[
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                &list_str,
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                &output_str,
-            ],
-            std::time::Duration::from_secs(300),
-        )
-        .await?;
-        let out_size = tokio::fs::metadata(&output)
-            .await
-            .map_err(|e| format!("bsky mp4 metadata: {e}"))?
-            .len();
-        if out_size <= crate::site::MAX_TELEGRAM_VIDEO_BYTES {
+        if let VariantRemuxOutcome::Done(output) =
+            remux_hls_variant(bandwidth, &segments, out_dir, idx).await?
+        {
             return Ok(Some(output));
         }
-        log::debug!(
-            "bsky variant (bandwidth={bandwidth}) remuxed to {out_size} bytes (> 50 MiB); trying lower"
-        );
     }
-    Err("bsky video exceeds Telegram 50 MiB upload limit".to_string())
+    Err(remux_prep_error(
+        "bsky video exceeds Telegram 50 MiB upload limit",
+    ))
 }
 
 /// Fetches a post thread by handle or DID (`at://` URIs work for both).

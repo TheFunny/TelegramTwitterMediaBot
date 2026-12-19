@@ -2,9 +2,12 @@
 //! escaping, duration probing, and 50 MiB bitrate fitting used by the pixiv
 //! ugoira encoder, bsky HLS remuxer, and misskey WebM transcoder.
 
-use std::path::Path;
-use std::sync::LazyLock;
+use crate::media::{Media, MediaSource};
+use crate::site::{FetchError, Fetched};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// Whether a usable `ffmpeg` binary is on PATH (probed once). Shared by the
@@ -121,6 +124,118 @@ async fn run_command_with_timeout(
 /// child instead of leaving an orphan encoder running.
 pub(crate) async fn run_ffmpeg(args: &[&str], timeout: Duration) -> Result<(), String> {
     run_command_with_timeout(&FFMPEG_SLOTS, "ffmpeg", args, timeout).await
+}
+
+/// Creates a temp directory tagged with [`crate::TEMP_FILE_PREFIX`] so startup
+/// sweeps recognize leftovers after a hard crash.
+pub(crate) fn create_tempdir(context: &str) -> Result<tempfile::TempDir, FetchError> {
+    tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .tempdir()
+        .map_err(|e| FetchError::MediaPrep(format!("{context}: {e}")))
+}
+
+/// Drops a potentially large temp directory (hundreds of ugoira frames or HLS
+/// segments) on the blocking thread pool instead of stalling a tokio worker.
+pub(crate) async fn cleanup_tempdir(dir: tempfile::TempDir) {
+    let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+}
+
+/// Encodes an H.264/yuv420p MP4 with `+faststart` and returns the resulting
+/// output file size in bytes. Shared by the pixiv ugoira encoder and misskey
+/// WebM transcoder so codec flags, thread capping, and metadata checks stay in
+/// one place.
+pub(crate) async fn encode_h264_mp4(
+    input_args: &[&str],
+    vf: &str,
+    extra_video_args: &[&str],
+    audio_args: &[&str],
+    output: &Path,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let out_str = output.to_string_lossy().into_owned();
+    let mut args =
+        Vec::with_capacity(input_args.len() + extra_video_args.len() + audio_args.len() + 14);
+    args.push("-y");
+    args.extend_from_slice(input_args);
+    args.extend_from_slice(&[
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "veryfast",
+        "-threads",
+        ffmpeg_threads_arg(),
+    ]);
+    args.extend_from_slice(extra_video_args);
+    args.extend_from_slice(audio_args);
+    args.extend_from_slice(&["-movflags", "+faststart", &out_str]);
+    run_ffmpeg(&args, timeout).await?;
+    tokio::fs::metadata(output)
+        .await
+        .map(|m| m.len())
+        .map_err(|e| format!("mp4 metadata: {e}"))
+}
+
+/// Replaces each media item marked `true` in `targets` with a locally produced
+/// MP4 returned by `convert`. Items marked `false` pass through unchanged;
+/// `Ok(None)` drops the item (e.g. missing ffmpeg); `Err(e)` drops the item so
+/// mixed-media posts still deliver remaining items, and surfaces `Err(e)` when
+/// no media survives.
+pub(crate) async fn transcode_videos_in_place<F, Fut>(
+    fetched: &mut Fetched,
+    targets: &[bool],
+    label: &str,
+    key: &str,
+    mut convert: F,
+) -> Result<(), FetchError>
+where
+    F: FnMut(usize, String, Arc<tempfile::TempDir>) -> Fut,
+    Fut: Future<Output = Result<Option<PathBuf>, FetchError>> + Send,
+{
+    let out_dir = Arc::new(create_tempdir(&format!("{label} tempdir"))?);
+    let mut media = Vec::with_capacity(fetched.media.len());
+    let mut failure: Option<FetchError> = None;
+
+    for (idx, (item, &should_transcode)) in std::mem::take(&mut fetched.media)
+        .into_iter()
+        .zip(targets.iter())
+        .enumerate()
+    {
+        if !should_transcode {
+            media.push(item);
+            continue;
+        }
+        let thumbnail_url = match &item {
+            Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
+            _ => None,
+        };
+        let url = item.url().to_string();
+        match convert(idx, url, Arc::clone(&out_dir)).await {
+            Ok(Some(mp4_path)) => {
+                media.push(Media::Video {
+                    source: MediaSource::local(mp4_path, Arc::clone(&out_dir)),
+                    thumbnail_url,
+                    fallback_url: None,
+                });
+            }
+            Ok(None) => log::warn!("{label} unavailable for [key={key}]"),
+            Err(e) => {
+                log::warn!("{label} failed for [key={key}]: {e}");
+                failure = Some(e);
+            }
+        }
+    }
+    if media.is_empty()
+        && let Some(err) = failure
+    {
+        return Err(err);
+    }
+    fetched.media = media;
+    Ok(())
 }
 
 /// Probes the media duration (seconds) using `ffmpeg -nostdin -i <path>`.

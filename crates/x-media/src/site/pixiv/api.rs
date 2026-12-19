@@ -78,46 +78,26 @@ async fn encode_ugoira_with_bitrate(
     list_str: &str,
     vf: &str,
     kbps: u64,
-    output_str: &str,
+    output: &Path,
     timeout: Duration,
 ) -> Result<u64, String> {
     let [bitrate_arg, maxrate_arg, bufsize_arg] = crate::site::bitrate_args(kbps);
-    crate::site::run_ffmpeg(
+    crate::site::encode_h264_mp4(
+        &["-f", "concat", "-safe", "0", "-i", list_str],
+        vf,
         &[
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            list_str,
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "veryfast",
-            "-threads",
-            crate::site::ffmpeg_threads_arg(),
             "-b:v",
             &bitrate_arg,
             "-maxrate",
             &maxrate_arg,
             "-bufsize",
             &bufsize_arg,
-            "-movflags",
-            "+faststart",
-            output_str,
         ],
+        &[],
+        output,
         timeout,
     )
-    .await?;
-    tokio::fs::metadata(output_str)
-        .await
-        .map(|m| m.len())
-        .map_err(|e| format!("ugoira mp4 metadata: {e}"))
+    .await
 }
 
 /// Builds an ffmpeg concat demuxer playlist honoring each ugoira frame's
@@ -343,18 +323,7 @@ impl PixivAPI {
         // download_media_limited path spiked RAM up to the size cap.
         let zip_file = crate::site::download_to_temp_file(&zip_url, ".zip", 512 * 1024 * 1024)
             .await
-            .map_err(|e| match e {
-                // Keep transient transport / rate-limit / temp-write hiccups
-                // retryable (preserving Retry-After on 429).
-                e @ (FetchError::Http(_) | FetchError::RateLimited { .. }) => e,
-                FetchError::Transient(msg) => {
-                    FetchError::Transient(format!("frame zip download failed: {msg}"))
-                }
-                FetchError::Io(io) => {
-                    FetchError::Transient(format!("frame zip download failed: {io}"))
-                }
-                other => FetchError::MediaPrep(format!("frame zip download failed: {other}")),
-            })?;
+            .map_err(|e| crate::site::map_media_download_error("frame zip download failed", e))?;
         let frames = metadata.frames;
         let duration_secs = ugoira_duration_secs(&frames);
         let unpacked = tokio::task::spawn_blocking(
@@ -450,49 +419,26 @@ impl PixivAPI {
         let encode_result: Result<PathBuf, String> = async {
             let output = out_dir.path().join("ugoira.mp4");
             let list_str = list_path.to_string_lossy().into_owned();
-            let output_str = output.to_string_lossy().into_owned();
             let timeout = std::time::Duration::from_secs(300);
             // libx264 needs even dimensions; pixiv ugoira frames can be
             // odd-sized (e.g. 277x405).
-            crate::site::run_ffmpeg(
-                &[
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    &list_str,
-                    "-vf",
-                    crate::site::EVEN_DIMENSIONS_VF,
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-preset",
-                    "veryfast",
-                    "-threads",
-                    crate::site::ffmpeg_threads_arg(),
-                    "-movflags",
-                    "+faststart",
-                    &output_str,
-                ],
+            let encoded_size = crate::site::encode_h264_mp4(
+                &["-f", "concat", "-safe", "0", "-i", &list_str],
+                crate::site::EVEN_DIMENSIONS_VF,
+                &[],
+                &[],
+                &output,
                 timeout,
             )
             .await?;
-            let encoded_size = tokio::fs::metadata(&output)
-                .await
-                .map_err(|e| format!("ugoira mp4 metadata: {e}"))?
-                .len();
             if encoded_size > crate::site::MAX_TELEGRAM_VIDEO_BYTES {
                 let kbps = target_ugoira_bitrate_kbps(duration_secs, TARGET_UGOIRA_BYTES);
                 let fit_output = out_dir.path().join("ugoira_fit.mp4");
-                let fit_str = fit_output.to_string_lossy().into_owned();
                 let fit_size = encode_ugoira_with_bitrate(
                     &list_str,
                     crate::site::EVEN_DIMENSIONS_VF,
                     kbps,
-                    &fit_str,
+                    &fit_output,
                     timeout,
                 )
                 .await?;
@@ -506,7 +452,7 @@ impl PixivAPI {
                         &list_str,
                         "scale=trunc(iw/4)*2:trunc(ih/4)*2",
                         (kbps * 7 / 10).max(200),
-                        &output_str,
+                        &output,
                         timeout,
                     )
                     .await?;
@@ -520,7 +466,7 @@ impl PixivAPI {
         .await;
         // `frames_dir` may hold hundreds of extracted frame files; clean it up
         // off the async executor thread.
-        let _ = tokio::task::spawn_blocking(move || drop(frames_dir)).await;
+        crate::site::cleanup_tempdir(frames_dir).await;
         match encode_result {
             Ok(output_path) => Ok(Some((output_path, out_dir))),
             Err(message) => Err(FetchError::MediaPrep(format!(

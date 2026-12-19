@@ -269,6 +269,83 @@ fn media_request(url: &str) -> Result<reqwest::RequestBuilder, FetchError> {
     Ok(request)
 }
 
+/// Maps a media-download error during local transcoding/preparation:
+/// preserves retryable network / rate-limit / transient / IO failures so the
+/// outer fetch loop retries them (keeping `Retry-After` on 429), while folding
+/// permanent download errors into [`FetchError::MediaPrep`].
+pub(crate) fn map_media_download_error(context: &str, err: FetchError) -> FetchError {
+    match err {
+        e @ (FetchError::Http(_) | FetchError::RateLimited { .. }) => e,
+        FetchError::Transient(msg) => FetchError::Transient(format!("{context}: {msg}")),
+        FetchError::Io(io) => FetchError::Transient(format!("{context}: {io}")),
+        other => FetchError::MediaPrep(format!("{context}: {other}")),
+    }
+}
+
+async fn start_media_download(url: &str, max_bytes: u64) -> Result<reqwest::Response, FetchError> {
+    let response = send_download(media_request(url)?).await?;
+    if let Some(len) = response.content_length()
+        && len > max_bytes
+    {
+        return Err(FetchError::TooLarge);
+    }
+    Ok(response)
+}
+
+enum ChunkSink<'a> {
+    Memory(&'a mut Vec<u8>),
+    File {
+        writer: tokio::io::BufWriter<&'a mut tokio::fs::File>,
+        head: [u8; 16],
+        head_len: usize,
+    },
+}
+
+impl ChunkSink<'_> {
+    async fn push(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            Self::Memory(buf) => {
+                buf.extend_from_slice(chunk);
+                Ok(())
+            }
+            Self::File {
+                writer,
+                head,
+                head_len,
+            } => {
+                if *head_len < head.len() {
+                    let take = (head.len() - *head_len).min(chunk.len());
+                    head[*head_len..*head_len + take].copy_from_slice(&chunk[..take]);
+                    *head_len += take;
+                }
+                writer.write_all(chunk).await.map_err(FetchError::Io)
+            }
+        }
+    }
+}
+
+async fn stream_response_chunks(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+    total_timeout: Duration,
+    sink: &mut ChunkSink<'_>,
+) -> Result<u64, FetchError> {
+    let mut total: u64 = 0;
+    let started = std::time::Instant::now();
+    while let Some(chunk) = next_chunk(&mut response).await? {
+        if started.elapsed() > total_timeout {
+            return Err(download_too_slow(total_timeout));
+        }
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            return Err(FetchError::TooLarge);
+        }
+        sink.push(&chunk).await?;
+    }
+    Ok(total)
+}
+
 /// Downloads a media file with a hard size cap: the body is streamed and the
 /// download aborts with [`FetchError::TooLarge`] the moment the cap is
 /// crossed (or when a declared Content-Length already exceeds it). Keeps the
@@ -289,24 +366,10 @@ pub async fn download_media_limited(
     max_bytes: u64,
     total: Duration,
 ) -> Result<bytes::Bytes, FetchError> {
-    let response = send_download(media_request(url)?).await?;
-    if let Some(len) = response.content_length()
-        && len > max_bytes
-    {
-        return Err(FetchError::TooLarge);
-    }
-    let mut response = response;
+    let response = start_media_download(url, max_bytes).await?;
     let mut buf = Vec::with_capacity(prealloc_capacity(response.content_length(), max_bytes));
-    let started = std::time::Instant::now();
-    while let Some(chunk) = next_chunk(&mut response).await? {
-        if started.elapsed() > total {
-            return Err(download_too_slow(total));
-        }
-        buf.extend_from_slice(&chunk);
-        if buf.len() as u64 > max_bytes {
-            return Err(FetchError::TooLarge);
-        }
-    }
+    let mut sink = ChunkSink::Memory(&mut buf);
+    stream_response_chunks(response, max_bytes, total, &mut sink).await?;
     Ok(bytes::Bytes::from(buf))
 }
 
@@ -340,33 +403,21 @@ pub async fn download_media_to_file_with_timeout(
     out: &mut tokio::fs::File,
 ) -> Result<StreamedDownload, FetchError> {
     use tokio::io::{AsyncWriteExt, BufWriter};
-    let response = send_download(media_request(url)?).await?;
-    if let Some(len) = response.content_length()
-        && len > max_bytes
-    {
-        return Err(FetchError::TooLarge);
-    }
-    let mut response = response;
-    let mut writer = BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, out);
-    let mut total: u64 = 0;
-    let mut head = [0u8; 16];
-    let mut head_len = 0usize;
-    let started = std::time::Instant::now();
-    while let Some(chunk) = next_chunk(&mut response).await? {
-        if started.elapsed() > total_timeout {
-            return Err(download_too_slow(total_timeout));
-        }
-        total += chunk.len() as u64;
-        if total > max_bytes {
-            return Err(FetchError::TooLarge);
-        }
-        if head_len < head.len() {
-            let take = (head.len() - head_len).min(chunk.len());
-            head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
-            head_len += take;
-        }
-        writer.write_all(&chunk).await.map_err(FetchError::Io)?;
-    }
+    let response = start_media_download(url, max_bytes).await?;
+    let mut sink = ChunkSink::File {
+        writer: BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, out),
+        head: [0u8; 16],
+        head_len: 0,
+    };
+    let total = stream_response_chunks(response, max_bytes, total_timeout, &mut sink).await?;
+    let ChunkSink::File {
+        mut writer,
+        head,
+        head_len,
+    } = sink
+    else {
+        unreachable!("file sink stays a file sink");
+    };
     writer.flush().await.map_err(FetchError::Io)?;
     Ok(StreamedDownload {
         bytes_written: total,

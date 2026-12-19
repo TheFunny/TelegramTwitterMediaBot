@@ -26,7 +26,9 @@ pub use caption::{
     CaptionFields, FORMAT_PLACEHOLDERS, MAX_CAPTION_CHARS, caption, caption_from_fields,
     compose_text, truncate_caption, truncate_html,
 };
-pub(crate) use download::{CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file};
+pub(crate) use download::{
+    CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file, map_media_download_error,
+};
 pub use download::{
     StreamedDownload, download_media_limited, download_media_to_file,
     download_media_to_file_with_timeout,
@@ -34,8 +36,9 @@ pub use download::{
 pub use error::{FetchError, MAX_RETRY_AFTER_SECS, status_error};
 pub use ffmpeg::ffmpeg_available;
 pub(crate) use ffmpeg::{
-    EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, escape_concat_path, ffmpeg_missing,
-    ffmpeg_threads_arg, probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
+    EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, cleanup_tempdir, create_tempdir,
+    encode_h264_mp4, escape_concat_path, ffmpeg_missing, probe_duration_secs_ffmpeg, run_ffmpeg,
+    target_video_bitrate_kbps, transcode_videos_in_place,
 };
 pub(crate) use token_cache::ExpiringToken;
 
