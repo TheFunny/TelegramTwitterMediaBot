@@ -110,13 +110,14 @@ pub(super) async fn handle_clear_cache(
 }
 
 async fn build_status_report(ctx: &AppContext<'_>) -> String {
-    let db_ok = ctx.db.health_check().await;
+    let snap = ctx.db.status_snapshot().await;
+    let db_ok = snap.ok;
     let queue_state = crate::queue_state_label();
-    let (pending, in_progress, done) = ctx.task_queue.counts().await;
+    let (pending, in_progress, done) = (snap.pending, snap.in_progress, snap.done);
     let (workers_running, workers_queued) = crate::handlers::url_worker_status();
-    let cache_entries = ctx.link_cache.count().await;
+    let cache_entries = snap.cache_entries;
     let (chat_cache, chat_locks) = ctx.chat_store.cache_stats();
-    let live_edits = ctx.chat_store.live_edit_count().await;
+    let live_edits = snap.live_edits;
     let (chat_buckets, user_buckets) = crate::rate_limit::bucket_counts();
     let inline_states = crate::handlers::inline_state_count();
     let sites = x_media::site::site_status_labels();

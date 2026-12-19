@@ -69,12 +69,11 @@ impl Lease {
                 "queue lease check failed",
                 false,
                 move |conn| {
-                    conn.query_row(
+                    conn.prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM tasks \
                          WHERE id=?1 AND status='in_progress' AND lease_token=?2)",
-                        params![id, token],
-                        |row| row.get::<_, bool>(0),
-                    )
+                    )?
+                    .query_row(params![id, token], |row| row.get::<_, bool>(0))
                 },
             )
             .await
@@ -178,10 +177,10 @@ struct QueueWorker {
 /// so they can be leased again (crash/panic recovery). Returns how many rows
 /// came back, which is what decides whether a worker needs waking.
 fn recover_update(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE tasks SET status='pending', locked_until=0 WHERE status='in_progress' AND locked_until < ?1",
-        params![now_f64()],
-    )
+    )?
+    .execute(params![now_f64()])
 }
 
 /// Runs [`recover_update`] and wakes a worker when something actually came
@@ -305,15 +304,16 @@ impl PersistentTaskQueue {
         );
         let payload = payload.to_string();
         log::debug!("enqueued {id} (run_after {run_after:.1})");
-        self.pool.with_conn(move |conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO tasks (id, payload, run_after, attempts, status, locked_until, created_at) \
-                 VALUES (?1, ?2, ?3, 0, 'pending', 0, ?4)",
-                params![id, payload, run_after, now_f64()],
-            )?;
-            Ok(())
-        })
-        .await?;
+        self.pool
+            .with_conn(move |conn| {
+                conn.prepare_cached(
+                    "INSERT OR REPLACE INTO tasks (id, payload, run_after, attempts, status, locked_until, created_at) \
+                     VALUES (?1, ?2, ?3, 0, 'pending', 0, ?4)",
+                )?
+                .execute(params![id, payload, run_after, now_f64()])?;
+                Ok(())
+            })
+            .await?;
         // `notify_one` stores a permit when no worker is registered, so a
         // notification fired between a worker's DB reads and its `notified()`
         // registration is not lost (notify_waiters would drop it). The
@@ -386,7 +386,8 @@ impl PersistentTaskQueue {
     pub async fn prune_done(&self) -> usize {
         self.pool
             .with_conn_or(log::Level::Warn, "queue done prune failed", 0, |conn| {
-                conn.execute("DELETE FROM tasks WHERE status='done'", [])
+                conn.prepare_cached("DELETE FROM tasks WHERE status='done'")?
+                    .execute([])
             })
             .await
     }
@@ -398,43 +399,19 @@ impl PersistentTaskQueue {
                 "queue backlog query failed",
                 None,
                 |conn| {
-                    let (count, oldest) = conn.query_row(
-                        "SELECT COUNT(*), MIN(run_after) FROM tasks WHERE status='pending'",
-                        [],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?)),
-                    )?;
+                    let (count, oldest) = conn
+                        .prepare_cached(
+                            "SELECT COUNT(*), MIN(run_after) FROM tasks WHERE status='pending'",
+                        )?
+                        .query_row([], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?))
+                        })?;
                     Ok(match oldest {
                         Some(oldest) if count > 0 => Some((count, oldest)),
                         _ => None,
                     })
                 },
             )
-            .await
-    }
-
-    /// `(pending, in_progress, done)` counts for admin `/status`.
-    pub async fn counts(&self) -> (i64, i64, i64) {
-        self.pool
-            .with_conn_or(log::Level::Warn, "queue counts query failed", (0, 0, 0), |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT status, COUNT(*) FROM tasks WHERE status IN ('pending', 'in_progress', 'done') GROUP BY status",
-                )?;
-                let mut pending = 0i64;
-                let mut in_progress = 0i64;
-                let mut done = 0i64;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let status: String = row.get(0)?;
-                    let count: i64 = row.get(1)?;
-                    match status.as_str() {
-                        "pending" => pending = count,
-                        "in_progress" => in_progress = count,
-                        "done" => done = count,
-                        _ => {}
-                    }
-                }
-                Ok((pending, in_progress, done))
-            })
             .await
     }
 }
@@ -453,10 +430,12 @@ async fn mark_done(
     let id = id.to_string();
     let lease_token = lease_token.to_string();
     pool.with_conn(move |conn| {
-        let affected = conn.execute(
-            "UPDATE tasks SET status='done', locked_until=0 WHERE id = ?1 AND lease_token = ?2 AND status='in_progress'",
-            params![id, lease_token],
-        )?;
+        let affected = conn
+            .prepare_cached(
+                "UPDATE tasks SET status='done', locked_until=0 \
+                 WHERE id = ?1 AND lease_token = ?2 AND status='in_progress'",
+            )?
+            .execute(params![id, lease_token])?;
         Ok(affected == 1)
     })
     .await
@@ -791,11 +770,11 @@ impl QueueWorker {
                     let result = self
                         .pool
                         .with_conn(move |conn| {
-                            conn.execute(
+                            conn.prepare_cached(
                                 "UPDATE tasks SET locked_until=?1 \
                                  WHERE id=?2 AND status='in_progress' AND lease_token=?3",
-                                params![now + LOCK_TTL_SECONDS, id, token],
-                            )
+                            )?
+                            .execute(params![now + LOCK_TTL_SECONDS, id, token])
                         })
                         .await;
                     match result {
@@ -878,10 +857,11 @@ impl QueueWorker {
         let lease_token = lease_token.to_string();
         self.pool
             .with_conn(move |conn| {
-                let affected = conn.execute(
-                    "DELETE FROM tasks WHERE id = ?1 AND lease_token = ?2 AND status='in_progress'",
-                    params![id, lease_token],
-                )?;
+                let affected = conn
+                    .prepare_cached(
+                        "DELETE FROM tasks WHERE id = ?1 AND lease_token = ?2 AND status='in_progress'",
+                    )?
+                    .execute(params![id, lease_token])?;
                 Ok(affected == 1)
             })
             .await
@@ -914,11 +894,12 @@ impl QueueWorker {
             let result = self
                 .pool
                 .with_conn(move |conn| {
-                    let affected = conn.execute(
-                        "UPDATE tasks SET payload=?1, run_after=?2, attempts=?3, status='pending', locked_until=0 \
-                         WHERE id=?4 AND lease_token=?5 AND status='in_progress'",
-                        params![payload, run_after, attempts, id, lease_token],
-                    )?;
+                    let affected = conn
+                        .prepare_cached(
+                            "UPDATE tasks SET payload=?1, run_after=?2, attempts=?3, status='pending', locked_until=0 \
+                             WHERE id=?4 AND lease_token=?5 AND status='in_progress'",
+                        )?
+                        .execute(params![payload, run_after, attempts, id, lease_token])?;
                     Ok(affected == 1)
                 })
                 .await;

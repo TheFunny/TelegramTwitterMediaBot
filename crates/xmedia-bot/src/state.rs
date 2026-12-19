@@ -127,13 +127,10 @@ impl ChatStore {
                 // handles the write-lock collision instead of failing the
                 // query.
                 let payload = conn
-                    .query_row(
-                        "SELECT payload FROM chat_state WHERE chat_id = ?1",
-                        params![chat_key],
-                        |row| row.get::<_, String>(0),
-                    )
+                    .prepare_cached("SELECT payload FROM chat_state WHERE chat_id = ?1")?
+                    .query_row(params![chat_key], |row| row.get::<_, String>(0))
                     .optional()?;
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT prompt_message_id, payload FROM edit_messages WHERE chat_id = ?1",
                 )?;
                 let rows = stmt.query_map(params![chat_id], |row| {
@@ -213,24 +210,28 @@ impl ChatStore {
                         if let (Some(chat_key), Some(payload)) =
                             (chat_key.as_deref(), settings_payload.as_deref())
                         {
-                            conn.execute(
+                            conn.prepare_cached(
                                 "INSERT OR REPLACE INTO chat_state (chat_id, payload) VALUES (?1, ?2)",
-                                params![chat_key, payload],
-                            )?;
+                            )?
+                            .execute(params![chat_key, payload])?;
                         }
-                        for prompt_id in &removes {
-                            conn.execute(
+                        if !removes.is_empty() {
+                            let mut stmt = conn.prepare_cached(
                                 "DELETE FROM edit_messages WHERE chat_id = ?1 AND prompt_message_id = ?2",
-                                params![chat_id, prompt_id],
                             )?;
+                            for prompt_id in &removes {
+                                stmt.execute(params![chat_id, prompt_id])?;
+                            }
                         }
-                        for (prompt_id, entry_json, created_at) in &upserts {
-                            conn.execute(
+                        if !upserts.is_empty() {
+                            let mut stmt = conn.prepare_cached(
                                 "INSERT OR REPLACE INTO edit_messages \
                                  (chat_id, prompt_message_id, payload, created_at) \
                                  VALUES (?1, ?2, ?3, ?4)",
-                                params![chat_id, prompt_id, entry_json, created_at],
                             )?;
+                            for (prompt_id, entry_json, created_at) in &upserts {
+                                stmt.execute(params![chat_id, prompt_id, entry_json, created_at])?;
+                            }
                         }
                         Ok(())
                     };
@@ -347,7 +348,7 @@ impl ChatStore {
                 "expired prompt scan failed",
                 Vec::<i64>::new(),
                 move |conn| {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT DISTINCT chat_id FROM edit_messages WHERE created_at <= ?1",
                     )?;
                     let rows = stmt.query_map(params![cutoff], |row| row.get::<_, i64>(0))?;
@@ -411,14 +412,6 @@ impl ChatStore {
 
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.lock().len(), self.locks.lock().len())
-    }
-
-    pub async fn live_edit_count(&self) -> i64 {
-        self.pool
-            .with_conn_or(log::Level::Warn, "edit_messages count failed", -1, |conn| {
-                conn.query_row("SELECT COUNT(*) FROM edit_messages", [], |row| row.get(0))
-            })
-            .await
     }
 }
 

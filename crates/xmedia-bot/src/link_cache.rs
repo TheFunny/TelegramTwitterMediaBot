@@ -9,8 +9,7 @@
 //! by the periodic prune in `main`.
 
 use crate::db::now_f64;
-use rusqlite::OptionalExtension;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,8 +72,11 @@ impl LinkCache {
         LinkCache { pool }
     }
 
-    /// Returns the cached post if present and not expired; a stale entry is
-    /// removed on the spot.
+    /// Returns the cached post if present and not expired. Expired rows are
+    /// treated as a miss without issuing a `DELETE` on the read path (avoiding
+    /// write-lock contention on reads; the periodic `prune` removes them).
+    /// Unreadable/corrupted payloads are still dropped so they do not re-fail
+    /// JSON parsing on every subsequent lookup.
     pub async fn get(&self, key: &str, ttl: Duration) -> Option<CachedPost> {
         let key = key.to_string();
         let ttl = ttl.as_secs_f64();
@@ -85,17 +87,17 @@ impl LinkCache {
                 None,
                 move |conn| {
                     let Some((payload, created_at)) = conn
-                        .query_row(
+                        .prepare_cached(
                             "SELECT payload, created_at FROM link_cache WHERE url = ?1",
-                            params![key],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
-                        )
+                        )?
+                        .query_row(params![key], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                        })
                         .optional()?
                     else {
                         return Ok(None);
                     };
                     if now_f64() - created_at > ttl {
-                        conn.execute("DELETE FROM link_cache WHERE url = ?1", params![key])?;
                         return Ok(None);
                     }
                     match serde_json::from_str::<CachedPost>(&payload) {
@@ -103,7 +105,8 @@ impl LinkCache {
                         Err(e) => {
                             // Unreadable payload (e.g. an older schema): drop it
                             // instead of re-failing the parse on every later hit.
-                            conn.execute("DELETE FROM link_cache WHERE url = ?1", params![key])?;
+                            conn.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?
+                                .execute(params![key])?;
                             Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
                         }
                     }
@@ -112,8 +115,18 @@ impl LinkCache {
             .await
     }
 
+    #[cfg(test)]
     pub async fn put(&self, key: &str, post: &CachedPost) {
-        let key = key.to_string();
+        self.put_many(&[key.to_string()], post).await;
+    }
+
+    /// Writes the same cached post under one or more keys (canonical + alias
+    /// keys) in a single transaction, serializing the JSON payload once.
+    pub async fn put_many(&self, keys: &[String], post: &CachedPost) {
+        if keys.is_empty() {
+            return;
+        }
+        let keys = keys.to_vec();
         let payload = serde_json::to_string(post).expect("cached post serializes");
         self.pool
             .with_conn_or(
@@ -121,10 +134,26 @@ impl LinkCache {
                 "link cache write failed",
                 (),
                 move |conn| {
-                    conn.execute(
-                        "INSERT OR REPLACE INTO link_cache (url, payload, created_at) VALUES (?1, ?2, ?3)",
-                        params![key, payload, now_f64()],
-                    )?;
+                    let ts = now_f64();
+                    if keys.len() == 1 {
+                        conn.prepare_cached(
+                            "INSERT OR REPLACE INTO link_cache (url, payload, created_at) \
+                             VALUES (?1, ?2, ?3)",
+                        )?
+                        .execute(params![&keys[0], &payload, ts])?;
+                    } else {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        {
+                            let mut stmt = tx.prepare_cached(
+                                "INSERT OR REPLACE INTO link_cache (url, payload, created_at) \
+                                 VALUES (?1, ?2, ?3)",
+                            )?;
+                            for key in &keys {
+                                stmt.execute(params![key, &payload, ts])?;
+                            }
+                        }
+                        tx.commit()?;
+                    }
                     Ok(())
                 },
             )
@@ -133,14 +162,36 @@ impl LinkCache {
 
     /// Drops an entry (e.g. a cached file id that turned out invalid).
     pub async fn remove(&self, key: &str) {
-        let key = key.to_string();
+        self.remove_many(&[key.to_string()]).await;
+    }
+
+    /// Drops one or more entries (canonical + alias keys) in a single
+    /// transaction.
+    pub async fn remove_many(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let keys = keys.to_vec();
         self.pool
             .with_conn_or(
                 log::Level::Warn,
                 "link cache delete failed",
                 (),
                 move |conn| {
-                    conn.execute("DELETE FROM link_cache WHERE url = ?1", params![key])?;
+                    if keys.len() == 1 {
+                        conn.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?
+                            .execute(params![&keys[0]])?;
+                    } else {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        {
+                            let mut stmt =
+                                tx.prepare_cached("DELETE FROM link_cache WHERE url = ?1")?;
+                            for key in &keys {
+                                stmt.execute(params![key])?;
+                            }
+                        }
+                        tx.commit()?;
+                    }
                     Ok(())
                 },
             )
@@ -156,10 +207,8 @@ impl LinkCache {
                 "link cache prune failed",
                 0,
                 move |conn| {
-                    conn.execute(
-                        "DELETE FROM link_cache WHERE created_at < ?1",
-                        params![cutoff],
-                    )
+                    conn.prepare_cached("DELETE FROM link_cache WHERE created_at < ?1")?
+                        .execute(params![cutoff])
                 },
             )
             .await
@@ -175,20 +224,12 @@ impl LinkCache {
                 "link cache clear failed",
                 0,
                 move |conn| match &key {
-                    Some(key) => {
-                        conn.execute("DELETE FROM link_cache WHERE url = ?1", params![key])
-                    }
-                    None => conn.execute("DELETE FROM link_cache", []),
+                    Some(key) => conn
+                        .prepare_cached("DELETE FROM link_cache WHERE url = ?1")?
+                        .execute(params![key]),
+                    None => conn.prepare_cached("DELETE FROM link_cache")?.execute([]),
                 },
             )
-            .await
-    }
-
-    pub async fn count(&self) -> i64 {
-        self.pool
-            .with_conn_or(log::Level::Warn, "link cache count failed", -1, |conn| {
-                conn.query_row("SELECT COUNT(*) FROM link_cache", [], |row| row.get(0))
-            })
             .await
     }
 }
@@ -258,17 +299,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_entry_removed_on_read() {
+    async fn expired_entry_returns_none_without_deleting_on_read() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = LinkCache::new(
-            crate::db::open_store(dir.path().join("c.db").to_str().unwrap()).unwrap(),
-        );
+        let db_path = dir.path().join("c.db");
+        let cache = LinkCache::new(crate::db::open_store(db_path.to_str().unwrap()).unwrap());
         cache.put("twitter:1", &cached_photo()).await;
-        // Force the row into the past so a 1s TTL expires it.
+        // Force the row into the past so a 1s TTL expires it, and forbid
+        // DELETEs to prove reads do not contend on SQLite's write lock.
         {
-            let conn = rusqlite::Connection::open(dir.path().join("c.db")).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute("UPDATE link_cache SET created_at = created_at - 100", [])
                 .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER forbid_cache_delete BEFORE DELETE ON link_cache \
+                 BEGIN SELECT RAISE(ABORT, 'read path must not delete expired rows'); END;",
+            )
+            .unwrap();
         }
         assert!(
             cache
@@ -276,9 +322,51 @@ mod tests {
                 .await
                 .is_none()
         );
+        // Periodic prune (not read) removes the expired row.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TRIGGER forbid_cache_delete")
+                .unwrap();
+        }
+        assert_eq!(cache.prune(Duration::from_secs(1)).await, 1);
         assert!(
             cache
                 .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn put_many_and_remove_many_batch_alias_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LinkCache::new(
+            crate::db::open_store(dir.path().join("m.db").to_str().unwrap()).unwrap(),
+        );
+        let keys = vec!["bsky:alice/1".to_string(), "bsky:did:plc:123/1".to_string()];
+        cache.put_many(&keys, &cached_photo()).await;
+        assert!(
+            cache
+                .get("bsky:alice/1", Duration::from_secs(3600))
+                .await
+                .is_some()
+        );
+        assert!(
+            cache
+                .get("bsky:did:plc:123/1", Duration::from_secs(3600))
+                .await
+                .is_some()
+        );
+        cache.remove_many(&keys).await;
+        assert!(
+            cache
+                .get("bsky:alice/1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+        assert!(
+            cache
+                .get("bsky:did:plc:123/1", Duration::from_secs(3600))
                 .await
                 .is_none()
         );

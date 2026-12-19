@@ -121,11 +121,85 @@ impl DbPool {
         .await
     }
 
-    /// Cheap connectivity check for `/status` and `/health`.
+    /// Cheap connectivity check for `/health`.
     pub async fn health_check(&self) -> bool {
-        self.with_conn(|conn| conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0)))
-            .await
-            .is_ok_and(|v| v == 1)
+        self.with_conn(|conn| {
+            conn.prepare_cached("SELECT 1")?
+                .query_row([], |row| row.get::<_, i64>(0))
+        })
+        .await
+        .is_ok_and(|v| v == 1)
+    }
+
+    /// Collects DB health plus task-queue, link-cache, and live-edit counts in
+    /// one pooled connection checkout for admin `/status`.
+    pub async fn status_snapshot(&self) -> DbStatusSnapshot {
+        self.with_conn_or(
+            log::Level::Warn,
+            "db status snapshot failed",
+            DbStatusSnapshot::default(),
+            |conn| {
+                let mut snap = DbStatusSnapshot {
+                    ok: conn
+                        .prepare_cached("SELECT 1")?
+                        .query_row([], |row| row.get::<_, i64>(0))
+                        .is_ok_and(|v| v == 1),
+                    ..DbStatusSnapshot::default()
+                };
+                if let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT status, COUNT(*) FROM tasks \
+                     WHERE status IN ('pending', 'in_progress', 'done') GROUP BY status",
+                ) && let Ok(mut rows) = stmt.query([])
+                {
+                    while let Ok(Some(row)) = rows.next() {
+                        if let (Ok(status), Ok(count)) =
+                            (row.get::<_, String>(0), row.get::<_, i64>(1))
+                        {
+                            match status.as_str() {
+                                "pending" => snap.pending = count,
+                                "in_progress" => snap.in_progress = count,
+                                "done" => snap.done = count,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                snap.cache_entries = conn
+                    .prepare_cached("SELECT COUNT(*) FROM link_cache")
+                    .and_then(|mut s| s.query_row([], |row| row.get(0)))
+                    .unwrap_or(-1);
+                snap.live_edits = conn
+                    .prepare_cached("SELECT COUNT(*) FROM edit_messages")
+                    .and_then(|mut s| s.query_row([], |row| row.get(0)))
+                    .unwrap_or(-1);
+                Ok(snap)
+            },
+        )
+        .await
+    }
+}
+
+/// Consolidated DB status metrics collected in a single connection checkout.
+#[derive(Clone, Copy, Debug)]
+pub struct DbStatusSnapshot {
+    pub ok: bool,
+    pub pending: i64,
+    pub in_progress: i64,
+    pub done: i64,
+    pub cache_entries: i64,
+    pub live_edits: i64,
+}
+
+impl Default for DbStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            pending: 0,
+            in_progress: 0,
+            done: 0,
+            cache_entries: -1,
+            live_edits: -1,
+        }
     }
 }
 
@@ -135,7 +209,7 @@ impl PoolInner {
         if let Some(conn) = self.idle.lock().pop() {
             return Ok(conn);
         }
-        open_db(&self.path)
+        open_pooled_conn(&self.path)
     }
 
     /// Returns a connection to the pool (dropped when the pool is full).
@@ -147,15 +221,29 @@ impl PoolInner {
     }
 }
 
-/// Opens the shared DB with a busy timeout.
-pub fn open_db(path: &str) -> rusqlite::Result<Connection> {
+/// Opens a pooled connection with per-connection pragmas only.
+///
+/// `journal_mode=WAL` is a persistent database-level setting applied once by
+/// [`open_db`]; skipping it here avoids taking a write lock every time the pool
+/// grows.
+fn open_pooled_conn(path: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    // WAL lets readers run alongside writer leases instead of blocking on
-    // the rollback journal; synchronous = NORMAL is safe and recommended under
-    // WAL, avoiding an extra fsync on every commit.
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // synchronous = NORMAL is safe and recommended under WAL, avoiding an extra
+    // fsync on every commit; temp_store = MEMORY keeps temp B-trees off disk;
+    // cache_size = -8000 gives each connection an 8 MiB page cache.
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -8000)?;
+    Ok(conn)
+}
+
+/// Opens the shared DB with WAL enabled and per-connection pragmas.
+pub fn open_db(path: &str) -> rusqlite::Result<Connection> {
+    let conn = open_pooled_conn(path)?;
+    // WAL lets readers run alongside writer leases instead of blocking on
+    // the rollback journal.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     Ok(conn)
 }
 
