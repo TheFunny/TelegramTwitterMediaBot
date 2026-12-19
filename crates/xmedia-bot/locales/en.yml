@@ -170,6 +170,7 @@ send:
   dead_letter_post: "Send failed permanently for %{key}: %{reason}"
   dead_letter_forward: "Forward failed permanently: %{reason}"
   retry_not_queued_reason: "retry could not be queued"
+  repair_lost_media: "%{key} — the media held for retry was lost when the bot restarted and the post could not be fetched again. Please send the link again."
 
 callback:
   expired: "Expired"

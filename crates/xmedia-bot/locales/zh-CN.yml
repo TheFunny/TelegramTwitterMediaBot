@@ -169,6 +169,7 @@ send:
   dead_letter_post: "%{key} 永久发送失败：%{reason}"
   dead_letter_forward: "永久转发失败：%{reason}"
   retry_not_queued_reason: "无法加入重试队列"
+  repair_lost_media: "%{key} — 重试暂存的媒体在机器人重启时已丢失，且无法重新获取该帖子。请重新发送链接。"
 
 callback:
   expired: "已过期"

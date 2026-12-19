@@ -202,14 +202,13 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
                 log::error!("startup repair: queue row {id} delete failed: {e}");
                 return Err(e);
             }
+            let locale =
+                crate::i18n::resolve_background_locale(ctx, notify_chat_id, task.locale()).await;
             send::notify_failure(
                 ctx.sender,
                 notify_chat_id,
                 notify_message_id,
-                &format!(
-                    "{} — the media held for retry was lost when the bot restarted and the post could not be fetched again. Please send the link again.",
-                    log_key(&url)
-                ),
+                &crate::tr!(locale, "send.repair_lost_media", key = log_key(&url)),
             )
             .await;
             Ok(false)
@@ -474,6 +473,31 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "unrepairable row must be removed from queue after notifying user"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrepairable_task_notifies_in_captured_locale() {
+        let stores = TestStores::new();
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let ctx = stores.ctx(&sender);
+        let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.source_url = "https://example.invalid/post/1".into();
+            meta.locale = Some(crate::i18n::Locale::ZhCn);
+        }
+        stores
+            .task_queue()
+            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
+            .await
+            .unwrap();
+
+        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+        assert_eq!(sender.messages().len(), 1);
+        assert!(
+            sender.messages()[0].contains("请重新发送链接"),
+            "expected zh-CN notice, got: {:?}",
+            sender.messages()
         );
     }
 
