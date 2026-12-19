@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct ChatData {
     pub forward_channel_id: Option<i64>,
     pub edit_before_forward: bool,
@@ -29,15 +29,46 @@ pub struct ChatData {
     pub language: Option<Locale>,
 }
 
+/// Borrowed serialization view of [`ChatData`]'s settings columns (everything
+/// except `edit_message`, which lives in the `edit_messages` table). Avoids
+/// cloning the full `ChatData` just to strip `edit_message` before serializing.
+#[derive(Serialize)]
+struct ChatSettingsPayload<'a> {
+    forward_channel_id: Option<i64>,
+    edit_before_forward: bool,
+    template: &'a HashMap<String, String>,
+    message_format: &'a HashMap<String, String>,
+    language: Option<Locale>,
+}
+
 impl ChatData {
     /// The chat's caption format for `site`, empty when it has none — the
     /// built-in caption then applies (`caption_from_fields`).
     pub fn format_for(&self, site: &str) -> String {
         self.message_format.get(site).cloned().unwrap_or_default()
     }
+
+    fn settings_eq(&self, other: &Self) -> bool {
+        self.forward_channel_id == other.forward_channel_id
+            && self.edit_before_forward == other.edit_before_forward
+            && self.template == other.template
+            && self.message_format == other.message_format
+            && self.language == other.language
+    }
+
+    fn serialize_settings(&self) -> String {
+        serde_json::to_string(&ChatSettingsPayload {
+            forward_channel_id: self.forward_channel_id,
+            edit_before_forward: self.edit_before_forward,
+            template: &self.template,
+            message_format: &self.message_format,
+            language: self.language,
+        })
+        .expect("chat state serializes")
+    }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditMessage {
     pub url: String,
     pub chat_id: i64,
@@ -156,51 +187,60 @@ impl ChatStore {
         self.load(chat_id).await
     }
 
-    /// Write-through: update the cache and the DB. Returns whether the DB
-    /// write landed: the cache is updated either way, so `false` means the
-    /// change lives only until the next restart and the caller has to say so
-    /// instead of reporting a save that did not happen.
-    pub async fn set(&self, chat_id: i64, data: &ChatData) -> bool {
-        self.cache.lock().insert(chat_id, data.clone());
-        let mut stripped = data.clone();
-        stripped.edit_message.clear();
-        let payload = serde_json::to_string(&stripped).expect("chat state serializes");
-        let edits: Vec<(i64, String, i64)> = data
-            .edit_message
-            .iter()
-            .map(|(prompt_id, entry)| {
-                (
-                    *prompt_id,
-                    serde_json::to_string(entry).expect("edit entry serializes"),
-                    entry.created_at,
-                )
-            })
-            .collect();
-        let chat_key = chat_id.to_string();
+    /// Persists only the diff between a prior and updated [`ChatData`] snapshot:
+    /// `chat_state` is written only when settings changed, and `edit_messages`
+    /// only touches the individual prompt rows that were inserted, modified, or
+    /// removed (avoiding O(N²) full-table rewrites during batch forwards).
+    async fn persist_diff(
+        &self,
+        chat_id: i64,
+        settings_payload: Option<String>,
+        upserts: Vec<(i64, String, i64)>,
+        removes: Vec<i64>,
+    ) -> bool {
+        let total_ops = usize::from(settings_payload.is_some()) + upserts.len() + removes.len();
+        if total_ops == 0 {
+            return true;
+        }
+        let chat_key = settings_payload.as_ref().map(|_| chat_id.to_string());
         self.pool
             .with_conn_or(
                 log::Level::Warn,
                 "chat_state write failed",
                 false,
                 move |conn| {
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO chat_state (chat_id, payload) VALUES (?1, ?2)",
-                        params![chat_key, payload],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM edit_messages WHERE chat_id = ?1",
-                        params![chat_id],
-                    )?;
-                    for (prompt_id, entry_json, created_at) in edits {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO edit_messages \
-                             (chat_id, prompt_message_id, payload, created_at) \
-                             VALUES (?1, ?2, ?3, ?4)",
-                            params![chat_id, prompt_id, entry_json, created_at],
-                        )?;
+                    let apply = |conn: &rusqlite::Connection| -> rusqlite::Result<()> {
+                        if let (Some(chat_key), Some(payload)) =
+                            (chat_key.as_deref(), settings_payload.as_deref())
+                        {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO chat_state (chat_id, payload) VALUES (?1, ?2)",
+                                params![chat_key, payload],
+                            )?;
+                        }
+                        for prompt_id in &removes {
+                            conn.execute(
+                                "DELETE FROM edit_messages WHERE chat_id = ?1 AND prompt_message_id = ?2",
+                                params![chat_id, prompt_id],
+                            )?;
+                        }
+                        for (prompt_id, entry_json, created_at) in &upserts {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO edit_messages \
+                                 (chat_id, prompt_message_id, payload, created_at) \
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![chat_id, prompt_id, entry_json, created_at],
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    if total_ops == 1 {
+                        apply(conn)?;
+                    } else {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        apply(&tx)?;
+                        tx.commit()?;
                     }
-                    tx.commit()?;
                     Ok(true)
                 },
             )
@@ -216,12 +256,14 @@ impl ChatStore {
             .clone()
     }
 
-    /// Serializes a get→mutate→set cycle per chat: concurrent handler tasks
+    /// Serializes a get→mutate→persist cycle per chat: concurrent handler tasks
     /// (the batch-forward design spawns several per chat) each snapshot the
     /// same `ChatData` and last-writer-wins would silently drop mutations,
     /// e.g. a second `edit_message` record. The per-chat lock makes the
-    /// cycle atomic. Returns the closure's result plus whether the DB write
-    /// landed (see [`Self::set`]); callers that do not care ignore the flag.
+    /// cycle atomic. Unchanged snapshots skip SQLite completely, and partial
+    /// changes write only the modified settings row or individual
+    /// `edit_messages` rows. Returns the closure's result plus whether the DB
+    /// write landed; callers that do not care ignore the flag.
     pub async fn update<R>(
         &self,
         chat_id: i64,
@@ -229,9 +271,35 @@ impl ChatStore {
     ) -> Result<(R, bool), ()> {
         let lock = self.lock_for(chat_id);
         let _guard = lock.lock().await;
-        let mut data = self.load(chat_id).await?;
-        let r = f(&mut data);
-        let saved = self.set(chat_id, &data).await;
+        let before = self.load(chat_id).await?;
+        let mut after = before.clone();
+        let r = f(&mut after);
+        let settings_payload = (!before.settings_eq(&after)).then(|| after.serialize_settings());
+        let upserts: Vec<(i64, String, i64)> = after
+            .edit_message
+            .iter()
+            .filter(|(prompt_id, entry)| before.edit_message.get(prompt_id) != Some(*entry))
+            .map(|(prompt_id, entry)| {
+                (
+                    *prompt_id,
+                    serde_json::to_string(entry).expect("edit entry serializes"),
+                    entry.created_at,
+                )
+            })
+            .collect();
+        let removes: Vec<i64> = before
+            .edit_message
+            .keys()
+            .filter(|prompt_id| !after.edit_message.contains_key(prompt_id))
+            .copied()
+            .collect();
+        if settings_payload.is_none() && upserts.is_empty() && removes.is_empty() {
+            return Ok((r, true));
+        }
+        self.cache.lock().insert(chat_id, after);
+        let saved = self
+            .persist_diff(chat_id, settings_payload, upserts, removes)
+            .await;
         Ok((r, saved))
     }
 
@@ -294,23 +362,31 @@ impl ChatStore {
         for chat_id in candidates {
             let lock = self.lock_for(chat_id);
             let _guard = lock.lock().await;
-            let mut data = self.get(chat_id).await;
-            let before = data.edit_message.len();
+            let Ok(mut data) = self.load(chat_id).await else {
+                continue;
+            };
             let chat_lang = data.language;
+            let mut expired_ids = Vec::new();
             data.edit_message.retain(|key, entry| {
                 if !entry.is_expired(now, ttl) {
                     return true;
                 }
                 removed.push((chat_id, *key, entry.locale.or(chat_lang)));
+                expired_ids.push(*key);
                 false
             });
-            if data.edit_message.len() != before {
-                self.set(chat_id, &data).await;
+            let remaining_empty = data.edit_message.is_empty();
+            if !expired_ids.is_empty() {
+                if !remaining_empty {
+                    self.cache.lock().insert(chat_id, data);
+                }
+                self.persist_diff(chat_id, None, Vec::new(), expired_ids)
+                    .await;
             }
             // Chats with no live edit records: evicted from the cache while
             // still holding the per-chat lock so a concurrent update cannot be
             // dropped between releasing the lock and removing from the cache.
-            if data.edit_message.is_empty() {
+            if remaining_empty {
                 self.cache.lock().remove(&chat_id);
             }
         }
@@ -608,7 +684,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::open_store(dir.path().join("l.db").to_str().unwrap()).unwrap();
         let store = ChatStore::new(pool);
-        store.set(1, &ChatData::default()).await;
+        store
+            .update(1, |data| {
+                data.forward_channel_id = Some(-1);
+            })
+            .await
+            .unwrap();
 
         let held = store.lock_for(1); // an update between lock_for and lock().await
         store.prune_expired(Duration::from_secs(60)).await;
@@ -631,11 +712,13 @@ mod tests {
         let pool = crate::db::open_store(dir.path().join("e.db").to_str().unwrap()).unwrap();
         let store = ChatStore::new(pool);
 
-        let persisted = ChatData {
-            forward_channel_id: Some(42),
-            ..Default::default()
-        };
-        assert!(store.set(1, &persisted).await);
+        let (_, saved) = store
+            .update(1, |data| {
+                data.forward_channel_id = Some(42);
+            })
+            .await
+            .unwrap();
+        assert!(saved);
 
         let unpersisted = ChatData {
             forward_channel_id: Some(99),
@@ -646,5 +729,116 @@ mod tests {
 
         store.evict_cached(1).await;
         assert_eq!(store.get(1).await.forward_channel_id, Some(42));
+    }
+
+    #[tokio::test]
+    async fn noop_update_skips_database_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("noop.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let store = ChatStore::new(pool);
+        store
+            .update(1, |data| {
+                data.forward_channel_id = Some(-100);
+            })
+            .await
+            .unwrap();
+
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER forbid_state_ins BEFORE INSERT ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'unexpected chat_state insert'); END;
+             CREATE TRIGGER forbid_state_upd BEFORE UPDATE ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'unexpected chat_state update'); END;
+             CREATE TRIGGER forbid_edit_ins BEFORE INSERT ON edit_messages \
+               BEGIN SELECT RAISE(ABORT, 'unexpected edit_messages insert'); END;
+             CREATE TRIGGER forbid_edit_del BEFORE DELETE ON edit_messages \
+               BEGIN SELECT RAISE(ABORT, 'unexpected edit_messages delete'); END;",
+        )
+        .unwrap();
+
+        let (val, saved) = store.update(1, |_data| 7u32).await.unwrap();
+        assert_eq!(val, 7);
+        assert!(saved, "no-op update must skip SQLite writes cleanly");
+    }
+
+    #[tokio::test]
+    async fn fine_grained_updates_isolate_chat_state_and_sibling_edit_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("granular.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let store = ChatStore::new(Arc::clone(&pool));
+        let now = unix_now();
+        store
+            .update(5, |data| {
+                data.forward_channel_id = Some(-200);
+                data.edit_message.insert(10, edit_entry(5, now));
+                data.edit_message.insert(20, edit_entry(5, now - 3600));
+            })
+            .await
+            .unwrap();
+
+        // Forbid any write to chat_state and any write/delete touching sibling
+        // prompt 10 while mutating prompt 30 and pruning expired prompt 20.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER forbid_state_ins BEFORE INSERT ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'chat_state should not be rewritten'); END;
+             CREATE TRIGGER forbid_state_upd BEFORE UPDATE ON chat_state \
+               BEGIN SELECT RAISE(ABORT, 'chat_state should not be updated'); END;
+             CREATE TRIGGER forbid_sibling_del BEFORE DELETE ON edit_messages \
+               WHEN OLD.prompt_message_id = 10 \
+               BEGIN SELECT RAISE(ABORT, 'sibling edit row must not be deleted'); END;
+             CREATE TRIGGER forbid_sibling_ins BEFORE INSERT ON edit_messages \
+               WHEN NEW.prompt_message_id = 10 \
+               BEGIN SELECT RAISE(ABORT, 'sibling edit row must not be reinserted'); END;",
+        )
+        .unwrap();
+
+        let (_, saved) = store
+            .update(5, |data| {
+                data.edit_message.insert(30, edit_entry(5, now));
+            })
+            .await
+            .unwrap();
+        assert!(saved);
+
+        let (_, saved) = store
+            .update(5, |data| {
+                data.edit_message.get_mut(&30).unwrap().template = "tpl".into();
+            })
+            .await
+            .unwrap();
+        assert!(saved);
+
+        let pruned = store.prune_expired(Duration::from_secs(60)).await;
+        assert_eq!(pruned, vec![(5, 20, None)]);
+
+        // Now test the reverse: settings-only mutation must not touch edit_messages.
+        raw.execute_batch(
+            "DROP TRIGGER forbid_state_ins;
+             DROP TRIGGER forbid_state_upd;
+             CREATE TRIGGER forbid_any_edit_ins BEFORE INSERT ON edit_messages \
+               BEGIN SELECT RAISE(ABORT, 'edit_messages should not be inserted'); END;
+             CREATE TRIGGER forbid_any_edit_del BEFORE DELETE ON edit_messages \
+               BEGIN SELECT RAISE(ABORT, 'edit_messages should not be deleted'); END;",
+        )
+        .unwrap();
+
+        let (_, saved) = store
+            .update(5, |data| {
+                data.message_format.insert("twitter".into(), "{url}".into());
+            })
+            .await
+            .unwrap();
+        assert!(saved);
+
+        // Fresh store reloads the exact persisted state from SQLite.
+        let reloaded = ChatStore::new(pool).get(5).await;
+        assert_eq!(reloaded.forward_channel_id, Some(-200));
+        assert_eq!(reloaded.format_for("twitter"), "{url}");
+        assert!(reloaded.edit_message.contains_key(&10));
+        assert!(!reloaded.edit_message.contains_key(&20));
+        assert_eq!(reloaded.edit_message[&30].template, "tpl");
     }
 }
