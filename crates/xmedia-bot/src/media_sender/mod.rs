@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use teloxide::RequestError;
 use teloxide::prelude::Requester;
 use teloxide::prelude::*;
@@ -21,6 +22,28 @@ pub enum ChannelValidation {
     NotChannel,
     SenderNotAdmin,
     BotCannotPost,
+}
+
+/// Bot's own Telegram user id, populated from startup `get_me()` (or lazily on
+/// first `validate_forward_channel` call if startup `get_me()` failed).
+static BOT_ID: OnceLock<UserId> = OnceLock::new();
+
+/// Caches the bot's Telegram user id once known (startup `get_me()`).
+pub(crate) fn set_bot_id(id: UserId) {
+    let _ = BOT_ID.set(id);
+}
+
+async fn resolve_bot_id<F, Fut>(slot: &OnceLock<UserId>, fetch: F) -> Result<UserId, RequestError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<UserId, RequestError>>,
+{
+    if let Some(&id) = slot.get() {
+        return Ok(id);
+    }
+    let id = fetch().await?;
+    let _ = slot.set(id);
+    Ok(id)
 }
 
 /// True when `member` holds group/supergroup owner or administrator status.
@@ -431,10 +454,13 @@ impl MediaSender for Bot {
             if !admins.iter().any(|admin| admin.user.id == sender_id) {
                 return Ok(ChannelValidation::SenderNotAdmin);
             }
-            let me = <Bot as Requester>::get_me(self).await?;
+            let bot_id = resolve_bot_id(&BOT_ID, || async {
+                <Bot as Requester>::get_me(self).await.map(|me| me.user.id)
+            })
+            .await?;
             let bot_ok = admins
                 .iter()
-                .any(|admin| admin.user.id == me.user.id && admin.can_post_messages());
+                .any(|admin| admin.user.id == bot_id && admin.can_post_messages());
             if !bot_ok {
                 return Ok(ChannelValidation::BotCannotPost);
             }
@@ -445,3 +471,46 @@ impl MediaSender for Bot {
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn resolve_bot_id_caches_success_and_does_not_cache_errors() {
+        let slot = OnceLock::new();
+        let calls = AtomicUsize::new(0);
+
+        let err = resolve_bot_id(&slot, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::ctx::test_support::api_error("temporary error"))
+        })
+        .await;
+        assert!(err.is_err());
+        assert!(slot.get().is_none(), "failed get_me must not be cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let first = resolve_bot_id(&slot, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(UserId(12345))
+        })
+        .await
+        .unwrap();
+        assert_eq!(first, UserId(12345));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let second = resolve_bot_id(&slot, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(UserId(99999))
+        })
+        .await
+        .unwrap();
+        assert_eq!(second, UserId(12345));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "cached bot_id must skip subsequent get_me calls"
+        );
+    }
+}

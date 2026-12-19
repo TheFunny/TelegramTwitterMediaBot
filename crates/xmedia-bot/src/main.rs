@@ -387,8 +387,11 @@ async fn main() {
         log::warn!("failed to register commands: {e}");
     }
     match me_res {
-        Ok(me) => handlers::set_bot_username(me.username().to_string()),
-        Err(e) => log::warn!("failed to fetch bot username: {e}"),
+        Ok(me) => {
+            media_sender::set_bot_id(me.user.id);
+            handlers::set_bot_username(me.username().to_string());
+        }
+        Err(e) => log::warn!("failed to fetch bot identity: {e}"),
     }
 
     ctx.url_workers.start().await;
