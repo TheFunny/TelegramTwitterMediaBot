@@ -215,3 +215,196 @@ impl SendError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use teloxide::types::{ChatId, Seconds};
+
+    #[test]
+    fn is_media_fetch_failure_matches_markers() {
+        for description in [
+            "Bad Request: WEBPAGE_MEDIA_EMPTY",
+            "Bad Request: media_empty",
+            "Bad Request: EMPTY_WEB_MEDIA",
+            "Bad Request: webpage_curl_failed",
+            "Bad Request: request timeout",
+            "Bad Request: PHOTO_INVALID_DIMENSIONS: width and height must be <= 10000",
+        ] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(is_media_fetch_failure(&api), "{description}");
+        }
+        for description in [
+            "Bad Request: message is not modified",
+            "Forbidden: bot was blocked by the user",
+        ] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(!is_media_fetch_failure(&api), "{description}");
+        }
+    }
+
+    #[test]
+    fn is_media_fetch_failure_matches_the_single_media_url_description() {
+        let api = ApiError::Unknown("Bad Request: failed to get HTTP URL content".into());
+        assert!(is_media_fetch_failure(&api));
+    }
+
+    #[test]
+    fn is_size_error_matches_known_errors() {
+        let e = ApiError::RequestEntityTooLarge;
+        assert!(is_size_error(&e), "{e:?}");
+        for description in [
+            "Bad Request: file is too large",
+            "Bad Request: media is too big",
+            "Bad Request: url file size is too big",
+        ] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(is_size_error(&api), "{description}");
+        }
+        for description in [
+            "Bad Request: WEBPAGE_MEDIA_EMPTY",
+            "Bad Request: message is not modified",
+        ] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(!is_size_error(&api), "{description}");
+        }
+    }
+
+    #[test]
+    fn classification_mapping() {
+        let e = RequestError::RetryAfter(Seconds::from_seconds(7));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Retryable { delay_seconds } if delay_seconds == 7.0
+        ));
+        let e = RequestError::Api(ApiError::Unknown("Bad Request: something".into()));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Permanent { .. }
+        ));
+        let e = RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::MediaFetchFailure
+        ));
+        let e = RequestError::Api(ApiError::Unknown("Internal Server Error".into()));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Retryable { .. }
+        ));
+        let e = RequestError::InvalidJson {
+            source: std::sync::Arc::new(
+                serde_json::from_str::<serde_json::Value>("<html>502</html>").unwrap_err(),
+            ),
+            raw: "<html>502 Bad Gateway</html>".into(),
+        };
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Retryable { .. }
+        ));
+        let e = RequestError::InvalidJson {
+            source: std::sync::Arc::new(
+                serde_json::from_str::<serde_json::Value>("x").unwrap_err(),
+            ),
+            raw: "{\"ok\":true,\"result\":true}".into(),
+        };
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Permanent { .. }
+        ));
+        let e = RequestError::MigrateToChatId(ChatId(123));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Permanent { .. }
+        ));
+    }
+
+    #[test]
+    fn gateway_timeout_is_not_a_media_fetch_failure() {
+        for description in ["Gateway Timeout", "504 Gateway Timeout"] {
+            let api = ApiError::Unknown(description.to_string());
+            assert!(
+                !is_media_fetch_failure(&api),
+                "504 must not trigger immediate reupload fallback: {description}"
+            );
+            assert!(matches!(
+                classify_request_error(&RequestError::Api(api)),
+                Classification::Retryable { .. }
+            ));
+        }
+        assert!(is_media_fetch_failure(&ApiError::Unknown(
+            "Bad Request: request timeout".into()
+        )));
+    }
+
+    #[test]
+    fn post_connect_timeout_is_permanent_while_connect_failures_retry() {
+        match classify_network_error(true, false) {
+            Classification::Permanent { message } => {
+                assert_eq!(message, POST_CONNECT_TIMEOUT_MESSAGE);
+            }
+            _ => panic!("post-connect timeout must not auto-retry"),
+        }
+        assert!(matches!(
+            classify_network_error(true, true),
+            Classification::Retryable { .. }
+        ));
+        assert!(matches!(
+            classify_network_error(false, true),
+            Classification::Retryable { .. }
+        ));
+        assert!(matches!(
+            classify_network_error(false, false),
+            Classification::Retryable { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_reqwest_post_connect_timeout_does_not_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let timeout_err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        hold.abort();
+        assert!(timeout_err.is_timeout());
+        assert!(!timeout_err.is_connect());
+
+        let req_err = RequestError::Network(std::sync::Arc::new(timeout_err));
+        match classify_request_error(&req_err) {
+            Classification::Permanent { message } => {
+                assert_eq!(message, POST_CONNECT_TIMEOUT_MESSAGE);
+            }
+            _ => panic!("real post-connect timeout must classify as Permanent"),
+        }
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let connect_err = client
+            .get(format!("http://{closed_addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(connect_err.is_connect());
+        let req_err = RequestError::Network(std::sync::Arc::new(connect_err));
+        assert!(matches!(
+            classify_request_error(&req_err),
+            Classification::Retryable { .. }
+        ));
+    }
+}

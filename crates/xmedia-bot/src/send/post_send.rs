@@ -651,3 +651,543 @@ pub(crate) async fn dead_letter_notify(
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctx::test_support::{TestStores, api_error, cached_photo, photo_item};
+    use crate::media_sender::test_support::{MockSender, Outcome};
+    use crate::send::SendMeta;
+    use std::time::Duration;
+    use teloxide::types::Seconds;
+    use teloxide::{ApiError, RequestError};
+
+    fn media_fetch_error() -> RequestError {
+        RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()))
+    }
+
+    fn sequence_task(media: &str) -> Task {
+        Task::SendMediaSequence {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+                locale: None,
+            },
+            media_batches: vec![vec![photo_item(media, false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        }
+    }
+
+    fn sent_task(forward_channel_id: Option<i64>, notify: bool) -> Task {
+        Task::SendMediaSequence {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id,
+                notify_chat_id: notify.then_some(1),
+                notify_message_id: notify.then_some(2),
+                cache_data: None,
+                locale: None,
+            },
+            media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        }
+    }
+
+    fn cached_sequence_task() -> Task {
+        Task::SendMediaSequence {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: None,
+                notify_message_id: None,
+                cache_data: Some(cached_photo()),
+                locale: None,
+            },
+            media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn edit_markup_lists_templates_sorted_then_confirm() {
+        let templates: HashMap<String, String> = ["z", "a", "m", "q", "b", "y"]
+            .into_iter()
+            .map(|name| (name.to_string(), "[]".to_string()))
+            .collect();
+        let labels: Vec<String> = build_edit_markup(Locale::En, &templates)
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|button| button.text.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            ["a", "b", "m", "q", "y", "z", "↩️ Confirm", "🛑 Skip"]
+        );
+    }
+
+    #[test]
+    fn edit_markup_folds_and_caps_the_template_buttons() {
+        let templates: HashMap<String, String> = (0..200)
+            .map(|i| (format!("t{i:03}"), "[]".to_string()))
+            .collect();
+        let keyboard = build_edit_markup(Locale::En, &templates);
+        let buttons: usize = keyboard.inline_keyboard.iter().map(Vec::len).sum();
+        assert!(
+            buttons <= 100,
+            "a keyboard Telegram rejects would lose the prompt: {buttons}"
+        );
+        assert_eq!(
+            buttons,
+            MAX_TEMPLATE_BUTTONS + 2,
+            "the cap plus the confirm/skip pair"
+        );
+        assert_eq!(keyboard.inline_keyboard[0].len(), 3);
+        assert_eq!(keyboard.inline_keyboard.last().unwrap().len(), 2);
+        assert_eq!(templates.len().saturating_sub(MAX_TEMPLATE_BUTTONS), 140);
+        let few: HashMap<String, String> = (0..4)
+            .map(|i| (format!("t{i}"), "[]".to_string()))
+            .collect();
+        assert_eq!(few.len().saturating_sub(MAX_TEMPLATE_BUTTONS), 0);
+        assert_eq!(
+            build_edit_markup(Locale::En, &few)
+                .inline_keyboard
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>(),
+            6
+        );
+    }
+
+    #[test]
+    fn edit_markup_omits_names_that_exceed_callback_data() {
+        let allowed: HashMap<String, String> =
+            [("x".repeat(55), "[]".to_string())].into_iter().collect();
+        let allowed_markup = build_edit_markup(Locale::En, &allowed);
+        assert_eq!(allowed_markup.inline_keyboard.len(), 2);
+        assert_eq!(allowed_markup.inline_keyboard[0].len(), 1);
+
+        let too_long: HashMap<String, String> =
+            [("x".repeat(56), "[]".to_string())].into_iter().collect();
+        let rejected_markup = build_edit_markup(Locale::En, &too_long);
+        assert_eq!(rejected_markup.inline_keyboard.len(), 1);
+        assert_eq!(rejected_markup.inline_keyboard[0].len(), 2);
+    }
+
+    #[test]
+    fn failure_text_names_the_post_and_the_cause() {
+        let task = sequence_task("https://x.com/u/status/1");
+        let text = failure_text(Locale::En, task.source_url(), "retries exhausted");
+        assert!(text.contains("twitter:1"), "{text}");
+        assert!(text.contains("retries exhausted"), "{text}");
+
+        let forward = Task::ForwardMessages {
+            from_chat_id: 1,
+            to_chat_id: 2,
+            message_ids: vec![1],
+            forward_offset: 0,
+            notify_chat_id: None,
+            notify_message_id: None,
+            locale: None,
+        };
+        let text = failure_text(Locale::En, forward.source_url(), "chat not found");
+        assert!(text.starts_with("Forward failed permanently"), "{text}");
+        assert!(text.contains("chat not found"), "{text}");
+    }
+
+    #[test]
+    fn edit_prompt_text_states_the_ttl_and_the_confirm_requirement() {
+        let text = edit_prompt_text(Locale::En, Duration::from_secs(24 * 3600));
+        assert!(text.contains("Expires in 24h"), "{text}");
+        assert!(text.contains("Confirm"), "{text}");
+        assert!(text.contains("Nothing is forwarded"), "{text}");
+        assert!(edit_prompt_text(Locale::En, Duration::from_secs(90)).contains("Expires in 1m"));
+        assert!(edit_prompt_text(Locale::En, Duration::from_secs(30)).contains("Expires in 30s"));
+    }
+
+    #[tokio::test]
+    async fn dead_letter_releases_keep_alive_temp_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ugoira.mp4");
+        std::fs::write(&file, b"not-a-real-mp4").unwrap();
+        let mut task = sequence_task(file.to_str().unwrap());
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.notify_chat_id = None;
+            meta.notify_message_id = None;
+        }
+        let dir_path = dir.path().to_path_buf();
+        KEEP_ALIVE.lock().push(std::sync::Arc::new(dir));
+
+        let sender = MockSender::scripted(vec![Outcome::MessageErr], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let payload = serde_json::to_value(&task).unwrap();
+        dead_letter_notify(&ctx, payload, "task failed after 2 retries".into()).await;
+
+        assert!(
+            !KEEP_ALIVE.lock().iter().any(|dir| dir.path() == dir_path),
+            "dead-lettered task kept its temp media alive"
+        );
+        assert!(
+            !dir_path.exists(),
+            "last keep-alive drop must remove the temp directory on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_settle_drops_only_one_shared_keep_alive_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ugoira.mp4");
+        std::fs::write(&file, b"not-a-real-mp4").unwrap();
+        let task = sequence_task(file.to_str().unwrap());
+        let dir_path = dir.path().to_path_buf();
+        let dir = std::sync::Arc::new(dir);
+        {
+            let mut alive = KEEP_ALIVE.lock();
+            alive.push(std::sync::Arc::clone(&dir));
+            alive.push(std::sync::Arc::clone(&dir));
+        }
+
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        settle_task(&ctx, &task, Settled::Sent).await;
+
+        let holders = KEEP_ALIVE
+            .lock()
+            .iter()
+            .filter(|d| d.path() == dir_path)
+            .count();
+        KEEP_ALIVE.lock().retain(|d| d.path() != dir_path);
+        assert_eq!(holders, 1, "one settle must drop exactly one shared holder");
+    }
+
+    #[tokio::test]
+    async fn post_send_opens_and_records_the_edit_prompt() {
+        let sender = MockSender::scripted(vec![Outcome::MessageOk], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let mut task = sent_task(None, false);
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.edit_before_forward = true;
+        }
+
+        post_send_actions(&ctx, &task, vec![10, 11]).await;
+
+        assert_eq!(sender.calls(), vec!["send_message"]);
+        let prompt_text = sender.messages().first().cloned().unwrap_or_default();
+        assert!(prompt_text.contains("Expires in"), "{prompt_text}");
+        assert!(prompt_text.contains("Confirm"), "{prompt_text}");
+        let data = stores.chat_store().get(1).await;
+        let record = data
+            .edit_message
+            .get(&MockSender::SENT_ID)
+            .expect("the prompt record must be stored");
+        assert_eq!(record.url, "https://x.com/u/status/1");
+        assert_eq!(record.forward_message_ids, vec![10, 11]);
+        assert_eq!(sender.message_replies(), vec![Some(10)]);
+    }
+
+    #[tokio::test]
+    async fn post_send_forwards_immediately_when_configured() {
+        let sender = MockSender::scripted(vec![Outcome::CopyOk], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = sent_task(Some(2), false);
+
+        post_send_actions(&ctx, &task, vec![10, 11]).await;
+
+        assert_eq!(sender.calls(), vec!["copy_messages"]);
+        assert_eq!(stores.queued_tasks().await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_send_queues_a_retryable_forward() {
+        let sender = MockSender::scripted(vec![Outcome::CopyErr], || {
+            RequestError::RetryAfter(Seconds::from_seconds(7))
+        });
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = sent_task(Some(2), false);
+
+        post_send_actions(&ctx, &task, vec![10, 11]).await;
+
+        assert_eq!(sender.calls(), vec!["copy_messages"]);
+        assert_eq!(stores.queued_tasks().await, 1, "forward retry not queued");
+        let payload = stores.queued_payload().await;
+        assert_eq!(payload["type"], "forward_messages");
+        assert_eq!(payload["to_chat_id"], 2);
+        assert_eq!(payload["message_ids"], serde_json::json!([10, 11]));
+    }
+
+    #[tokio::test]
+    async fn a_forward_skips_the_copy_once_the_lease_is_gone() {
+        let sender = MockSender::scripted(vec![], || api_error("unused"));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = Task::ForwardMessages {
+            from_chat_id: 1,
+            to_chat_id: 2,
+            message_ids: vec![10, 11],
+            forward_offset: 0,
+            notify_chat_id: None,
+            notify_message_id: None,
+            locale: None,
+        };
+        let payload = serde_json::to_value(&task).unwrap();
+        let pool = crate::db::open_store(stores.db_path()).unwrap();
+        let outcome =
+            crate::queue::scope_lease_for_test(pool, "gone", "tok", handle_task(&ctx, payload))
+                .await;
+
+        assert!(outcome.is_ok());
+        assert!(sender.calls().is_empty(), "no copy may run");
+    }
+
+    #[tokio::test]
+    async fn a_media_send_skips_post_send_actions_once_the_lease_is_gone() {
+        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
+            api_error("unused")
+        });
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let mut task = sent_task(Some(2), false);
+        if let Task::SendMediaSequence {
+            meta,
+            media_batches,
+            ..
+        } = &mut task
+        {
+            *media_batches = vec![vec![
+                photo_item("https://p/1.jpg", false, false),
+                photo_item("https://p/2.jpg", false, false),
+            ]];
+            meta.edit_before_forward = true;
+        }
+        let payload = serde_json::to_value(&task).unwrap();
+        let pool = crate::db::open_store(stores.db_path()).unwrap();
+        let outcome =
+            crate::queue::scope_lease_for_test(pool, "gone", "tok", handle_task(&ctx, payload))
+                .await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(
+            sender.calls(),
+            vec!["send_media_group"],
+            "the edit prompt must not open"
+        );
+
+        let live = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
+            api_error("unused")
+        });
+        let live_ctx = stores.ctx(&live);
+        let outcome = handle_task(&live_ctx, serde_json::to_value(&task).unwrap()).await;
+        assert!(outcome.is_ok());
+        assert_eq!(live.calls(), vec!["send_media_group", "send_message"]);
+    }
+
+    #[tokio::test]
+    async fn post_send_notifies_a_permanent_forward_failure() {
+        let sender = MockSender::scripted(vec![Outcome::CopyErr, Outcome::MessageErr], || {
+            RequestError::Api(ApiError::Unknown("Bad Request: chat not found".into()))
+        });
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = sent_task(Some(2), true);
+
+        post_send_actions(&ctx, &task, vec![10, 11]).await;
+
+        assert_eq!(sender.calls(), vec!["copy_messages", "send_message"]);
+        assert_eq!(stores.queued_tasks().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_degraded_entry_regains_the_file_ids_a_send_produced() {
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let mut degraded = cached_photo();
+        degraded.media[0].file_id.clear();
+        stores.link_cache().put("twitter:1", &degraded).await;
+        let mut task = cached_sequence_task();
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.cache_data = Some(degraded.clone());
+        }
+
+        cache_sent_task(
+            &ctx,
+            &task,
+            vec![CachedMedia::new(
+                CachedMediaKind::Photo,
+                "fresh-id",
+                "https://pbs.twimg.com/media/photo.jpg",
+            )],
+        )
+        .await;
+
+        let entry = stores
+            .link_cache()
+            .get("twitter:1", Duration::from_secs(3600))
+            .await
+            .expect("the entry must still be there");
+        assert_eq!(
+            entry.media[0].file_id, "fresh-id",
+            "a degraded entry must take the ids its send produced"
+        );
+
+        cache_sent_task(
+            &ctx,
+            &cached_sequence_task(),
+            vec![CachedMedia::new(CachedMediaKind::Photo, "other-id", "")],
+        )
+        .await;
+        let entry = stores
+            .link_cache()
+            .get("twitter:1", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(
+            entry.media[0].file_id, "fresh-id",
+            "a healthy entry is left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_writes_and_invalidates_alias_keys() {
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let mut post = cached_photo();
+        post.url = "https://bsky.app/profile/alice.bsky.social/post/3abc".into();
+        post.media[0].file_id.clear();
+        post.alias_keys = vec!["bsky:did:plc:abc123/3abc".into()];
+        let task = Task::SendMediaSequence {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "cap".into(),
+                source_url: post.url.clone(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: None,
+                notify_message_id: None,
+                cache_data: Some(post),
+                locale: None,
+            },
+            media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        };
+        let sent_media = vec![CachedMedia::new(
+            CachedMediaKind::Photo,
+            "bsky-file-id",
+            "https://cdn/1.jpg",
+        )];
+        cache_sent_task(&ctx, &task, sent_media).await;
+
+        let alias_hit = stores
+            .link_cache()
+            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+            .await
+            .expect("alias key must resolve cached entry");
+        assert_eq!(alias_hit.media[0].file_id, "bsky-file-id");
+
+        let mut cached_task = task.clone();
+        if let Task::SendMediaSequence { meta, .. } = &mut cached_task {
+            meta.cache_data = Some(alias_hit);
+        }
+        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        let degraded = stores
+            .link_cache()
+            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert!(degraded.media[0].file_id.is_empty());
+
+        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        assert!(
+            stores
+                .link_cache()
+                .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+        assert!(
+            stores
+                .link_cache()
+                .get("bsky:alice.bsky.social/3abc", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_sent_keeps_the_cache_entry() {
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = cached_sequence_task();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+
+        settle_task(&ctx, &task, Settled::Sent).await;
+
+        assert!(
+            stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .is_some(),
+            "a successful send must not drop its own cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_failed_degrades_the_cache_entry_then_drops_it() {
+        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let task = cached_sequence_task();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+
+        settle_task(&ctx, &task, Settled::Failed).await;
+
+        let entry = stores
+            .link_cache()
+            .get("twitter:1", Duration::from_secs(3600))
+            .await
+            .expect("a failed cached send must not drop the entry outright");
+        assert_eq!(entry.media.len(), 1);
+        assert!(entry.media[0].file_id.is_empty(), "the stale id must go");
+        assert_eq!(entry.media[0].url, "https://pbs.twimg.com/media/photo.jpg");
+        assert_eq!(entry.caption, "cap", "the text is still good");
+
+        settle_task(&ctx, &task, Settled::Failed).await;
+        assert!(
+            stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .is_none(),
+            "a degraded entry that fails again must be dropped"
+        );
+    }
+}

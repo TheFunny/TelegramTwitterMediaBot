@@ -601,6 +601,24 @@ pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Ve
     send_media_sequence_with(ctx, task, item_needs_direct_upload).await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn upload_and_record_batch(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    reply_to: i64,
+    batch: &[MediaItemPayload],
+    caption: Option<&str>,
+    resume_task: Task,
+    cached_media: &mut Vec<CachedMedia>,
+    sent: &mut Vec<i64>,
+) -> Result<(), SendError> {
+    let messages =
+        send_batch_via_upload(ctx.sender, chat_id, reply_to, batch, caption, resume_task).await?;
+    collect_file_ids(&messages, batch, cached_media);
+    sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
+    Ok(())
+}
+
 async fn send_media_sequence_with(
     ctx: &AppContext<'_>,
     task: &Task,
@@ -642,23 +660,18 @@ async fn send_media_sequence_with(
                 "batch {idx} for [key={}] chat={chat_id} requires site headers; uploading directly",
                 log_key(&meta.source_url)
             );
-            match send_batch_via_upload(
-                ctx.sender,
+            upload_and_record_batch(
+                ctx,
                 chat_id,
                 reply_to,
                 batch,
                 caption,
                 updated_sequence_task(task, idx, sent.clone()),
+                &mut cached_media,
+                &mut sent,
             )
-            .await
-            {
-                Ok(messages) => {
-                    collect_file_ids(&messages, batch, &mut cached_media);
-                    sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+            .await?;
+            continue;
         }
         let items = match build_media_group(batch, caption) {
             Ok(items) => items,
@@ -689,22 +702,17 @@ async fn send_media_sequence_with(
                     log_key(&meta.source_url),
                     crate::handlers::log_escape(&api.to_string())
                 );
-                match send_batch_via_upload(
-                    ctx.sender,
+                upload_and_record_batch(
+                    ctx,
                     chat_id,
                     reply_to,
                     batch,
                     caption,
                     updated_sequence_task(task, idx, sent.clone()),
+                    &mut cached_media,
+                    &mut sent,
                 )
-                .await
-                {
-                    Ok(messages) => {
-                        collect_file_ids(&messages, batch, &mut cached_media);
-                        sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
-                    }
-                    Err(e) => return Err(e),
-                }
+                .await?;
             }
             Err(e) => {
                 return Err(classify_to_send_error(
@@ -933,12 +941,9 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
-    use super::post_send::{build_edit_markup, cache_sent_task};
     use super::upload::sniff_ext;
     use super::*;
-    use crate::ctx::test_support::{TestStores, api_error, cached_photo, photo_item};
-    use std::collections::HashMap;
-    use std::time::Duration;
+    use crate::ctx::test_support::{TestStores, api_error, photo_item};
     use teloxide::ApiError;
 
     /// The two multipart upload caps, pinned where the bot draws them: photos
@@ -1062,191 +1067,6 @@ mod tests {
     }
 
     #[test]
-    fn edit_markup_lists_templates_sorted_then_confirm() {
-        // Six names: a HashMap walk would land on this order by chance only
-        // 1 time in 720.
-        let templates: HashMap<String, String> = ["z", "a", "m", "q", "b", "y"]
-            .into_iter()
-            .map(|name| (name.to_string(), "[]".to_string()))
-            .collect();
-        let labels: Vec<String> = build_edit_markup(Locale::En, &templates)
-            .inline_keyboard
-            .iter()
-            .flatten()
-            .map(|button| button.text.clone())
-            .collect();
-        assert_eq!(
-            labels,
-            ["a", "b", "m", "q", "y", "z", "↩️ Confirm", "🛑 Skip"]
-        );
-    }
-
-    #[test]
-    fn edit_markup_folds_and_caps_the_template_buttons() {
-        // Telegram rejects a keyboard over 100 buttons, which would drop the
-        // whole prompt; the cap keeps it well under that.
-        let templates: HashMap<String, String> = (0..200)
-            .map(|i| (format!("t{i:03}"), "[]".to_string()))
-            .collect();
-        let keyboard = build_edit_markup(Locale::En, &templates);
-        let buttons: usize = keyboard.inline_keyboard.iter().map(Vec::len).sum();
-        assert!(
-            buttons <= 100,
-            "a keyboard Telegram rejects would lose the prompt: {buttons}"
-        );
-        assert_eq!(
-            buttons,
-            super::post_send::MAX_TEMPLATE_BUTTONS + 2,
-            "the cap plus the confirm/skip pair"
-        );
-        // Names are folded, not one per row.
-        assert_eq!(keyboard.inline_keyboard[0].len(), 3);
-        assert_eq!(keyboard.inline_keyboard.last().unwrap().len(), 2);
-        assert_eq!(
-            templates
-                .len()
-                .saturating_sub(super::post_send::MAX_TEMPLATE_BUTTONS),
-            140
-        );
-        // Under the cap nothing is hidden and every name gets a button.
-        let few: HashMap<String, String> = (0..4)
-            .map(|i| (format!("t{i}"), "[]".to_string()))
-            .collect();
-        assert_eq!(
-            few.len()
-                .saturating_sub(super::post_send::MAX_TEMPLATE_BUTTONS),
-            0
-        );
-        assert_eq!(
-            build_edit_markup(Locale::En, &few)
-                .inline_keyboard
-                .iter()
-                .map(Vec::len)
-                .sum::<usize>(),
-            6
-        );
-    }
-
-    #[test]
-    fn edit_markup_omits_names_that_exceed_callback_data() {
-        let allowed: HashMap<String, String> =
-            [("x".repeat(55), "[]".to_string())].into_iter().collect();
-        let allowed_markup = build_edit_markup(Locale::En, &allowed);
-        assert_eq!(allowed_markup.inline_keyboard.len(), 2);
-        assert_eq!(allowed_markup.inline_keyboard[0].len(), 1);
-
-        let too_long: HashMap<String, String> =
-            [("x".repeat(56), "[]".to_string())].into_iter().collect();
-        let rejected_markup = build_edit_markup(Locale::En, &too_long);
-        assert_eq!(rejected_markup.inline_keyboard.len(), 1);
-        assert_eq!(rejected_markup.inline_keyboard[0].len(), 2);
-    }
-
-    #[test]
-    fn failure_text_names_the_post_and_the_cause() {
-        // A send failure names the post (the cache key) and the cause, so the
-        // user knows which of their links died.
-        let task = sequence_task("https://x.com/u/status/1");
-        let text =
-            super::post_send::failure_text(Locale::En, task.source_url(), "retries exhausted");
-        assert!(text.contains("twitter:1"), "{text}");
-        assert!(text.contains("retries exhausted"), "{text}");
-
-        // A channel-forward failure has no source URL: it must not claim a
-        // post failed.
-        let forward = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: vec![1],
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
-        let text =
-            super::post_send::failure_text(Locale::En, forward.source_url(), "chat not found");
-        assert!(text.starts_with("Forward failed permanently"), "{text}");
-        assert!(text.contains("chat not found"), "{text}");
-    }
-
-    #[test]
-    fn edit_prompt_text_states_the_ttl_and_the_confirm_requirement() {
-        use std::time::Duration;
-
-        let text = super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(24 * 3600));
-        assert!(text.contains("Expires in 24h"), "{text}");
-        assert!(text.contains("Confirm"), "{text}");
-        // The wording of the whole point: no Confirm, no forward.
-        assert!(text.contains("Nothing is forwarded"), "{text}");
-        // Sub-hour TTLs must not render "0h".
-        assert!(
-            super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(90))
-                .contains("Expires in 1m")
-        );
-        assert!(
-            super::post_send::edit_prompt_text(Locale::En, Duration::from_secs(30))
-                .contains("Expires in 30s")
-        );
-    }
-
-    #[test]
-    fn is_media_fetch_failure_matches_markers() {
-        for description in [
-            "Bad Request: WEBPAGE_MEDIA_EMPTY",
-            "Bad Request: media_empty",
-            "Bad Request: EMPTY_WEB_MEDIA",
-            "Bad Request: webpage_curl_failed",
-            "Bad Request: request timeout",
-            // Telegram sends the code in upper case; the comparison is against
-            // the lower-cased description.
-            "Bad Request: PHOTO_INVALID_DIMENSIONS: width and height must be <= 10000",
-        ] {
-            let api = ApiError::Unknown(description.to_string());
-            assert!(is_media_fetch_failure(&api), "{description}");
-        }
-        for description in [
-            "Bad Request: message is not modified",
-            "Forbidden: bot was blocked by the user",
-        ] {
-            let api = ApiError::Unknown(description.to_string());
-            assert!(!is_media_fetch_failure(&api), "{description}");
-        }
-    }
-
-    #[test]
-    fn is_media_fetch_failure_matches_the_single_media_url_description() {
-        // `sendPhoto`/`sendAnimation`-style URL sends answer with this one
-        // instead of the `webpage_*` markers; without it the URL send failed
-        // permanently instead of going through the reupload fallback.
-        let api = ApiError::Unknown("Bad Request: failed to get HTTP URL content".into());
-        assert!(is_media_fetch_failure(&api));
-    }
-
-    #[test]
-    fn is_size_error_matches_known_errors() {
-        // 413 upload cap.
-        let e = ApiError::RequestEntityTooLarge;
-        assert!(is_size_error(&e), "{e:?}");
-        // Unknown descriptions with size wording.
-        for description in [
-            "Bad Request: file is too large",
-            "Bad Request: media is too big",
-            "Bad Request: url file size is too big",
-        ] {
-            let api = ApiError::Unknown(description.to_string());
-            assert!(is_size_error(&api), "{description}");
-        }
-        // Unrelated errors must not match.
-        for description in [
-            "Bad Request: WEBPAGE_MEDIA_EMPTY",
-            "Bad Request: message is not modified",
-        ] {
-            let api = ApiError::Unknown(description.to_string());
-            assert!(!is_size_error(&api), "{description}");
-        }
-    }
-
-    #[test]
     fn media_item_payload_fallback_url_serde_default() {
         // `fallback_url` is optional in the wire shape: a payload written
         // without it deserializes with `None`.
@@ -1264,68 +1084,6 @@ mod tests {
             }
         ));
         assert_eq!(photo.fallback_url(), None);
-    }
-
-    #[test]
-    fn classification_mapping() {
-        use teloxide::types::Seconds;
-        // RetryAfter -> Retryable with its delay
-        let e = RequestError::RetryAfter(Seconds::from_seconds(7));
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Retryable { delay_seconds } if delay_seconds == 7.0
-        ));
-        // Api error -> Permanent
-        let e = RequestError::Api(ApiError::Unknown("Bad Request: something".into()));
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Permanent { .. }
-        ));
-        // Api media-fetch marker -> MediaFetchFailure
-        let e = RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()));
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::MediaFetchFailure
-        ));
-        // A server-error description (teloxide drops the HTTP status, so a
-        // JSON 5xx arrives as an unknown description) -> Retryable. Without
-        // this a Telegram 502 dead-lettered the post.
-        let e = RequestError::Api(ApiError::Unknown("Internal Server Error".into()));
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Retryable { .. }
-        ));
-        // An HTML/proxy error page in place of the API's JSON -> Retryable.
-        let e = RequestError::InvalidJson {
-            source: std::sync::Arc::new(
-                serde_json::from_str::<serde_json::Value>("<html>502</html>").unwrap_err(),
-            ),
-            raw: "<html>502 Bad Gateway</html>".into(),
-        };
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Retryable { .. }
-        ));
-        // A JSON body of the wrong shape is a type mismatch, not a transport
-        // problem: still permanent.
-        // (The `source` is only ever rendered, so an unrelated parse error
-        // stands in for the shape mismatch; `raw` is what the classifier reads.)
-        let e = RequestError::InvalidJson {
-            source: std::sync::Arc::new(
-                serde_json::from_str::<serde_json::Value>("x").unwrap_err(),
-            ),
-            raw: "{\"ok\":true,\"result\":true}".into(),
-        };
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Permanent { .. }
-        ));
-        // MigrateToChatId -> Permanent
-        let e = RequestError::MigrateToChatId(ChatId(123));
-        assert!(matches!(
-            classify_request_error(&e),
-            Classification::Permanent { .. }
-        ));
     }
 
     #[test]
@@ -1768,460 +1526,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn dead_letter_releases_keep_alive_temp_media() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ugoira.mp4");
-        std::fs::write(&file, b"not-a-real-mp4").unwrap();
-        let mut task = sequence_task(file.to_str().unwrap());
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            // No chat to notify → no Bot is built by the notify path.
-            meta.notify_chat_id = None;
-            meta.notify_message_id = None;
-        }
-        let dir_path = dir.path().to_path_buf();
-        KEEP_ALIVE.lock().push(std::sync::Arc::new(dir));
-
-        // No chat to notify → the notify path sends nothing (its mock would
-        // have no scripted outcome left).
-        let sender = MockSender::scripted(vec![Outcome::MessageErr], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let payload = serde_json::to_value(&task).unwrap();
-        dead_letter_notify(&ctx, payload, "task failed after 2 retries".into()).await;
-
-        assert!(
-            !KEEP_ALIVE.lock().iter().any(|dir| dir.path() == dir_path),
-            "dead-lettered task kept its temp media alive"
-        );
-        assert!(
-            !dir_path.exists(),
-            "last keep-alive drop must remove the temp directory on disk"
-        );
-    }
-
-    #[tokio::test]
-    async fn one_settle_drops_only_one_shared_keep_alive_holder() {
-        // Two pipelines of the same post (shared fetch) push the same temp
-        // dir once each. One task settling must drop only its own reference —
-        // clearing every holder would delete the file out from under the
-        // other task's queued retry, which would then dead-letter on a local
-        // media that no longer exists.
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ugoira.mp4");
-        std::fs::write(&file, b"not-a-real-mp4").unwrap();
-        let task = sequence_task(file.to_str().unwrap());
-        let dir_path = dir.path().to_path_buf();
-        let dir = std::sync::Arc::new(dir);
-        {
-            let mut alive = KEEP_ALIVE.lock();
-            alive.push(std::sync::Arc::clone(&dir));
-            alive.push(std::sync::Arc::clone(&dir));
-        }
-
-        // `Settled::Sent` never talks to the API, so no outcome is scripted.
-        let sender = MockSender::scripted(vec![], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        settle_task(&ctx, &task, Settled::Sent).await;
-
-        let holders = KEEP_ALIVE
-            .lock()
-            .iter()
-            .filter(|d| d.path() == dir_path)
-            .count();
-        // Drop this test's entries so the registry does not outlive it.
-        KEEP_ALIVE.lock().retain(|d| d.path() != dir_path);
-        assert_eq!(holders, 1, "one settle must drop exactly one shared holder");
-    }
-
-    #[tokio::test]
-    async fn post_send_opens_and_records_the_edit_prompt() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let mut task = sent_task(None, false);
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            meta.edit_before_forward = true;
-        }
-
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
-
-        assert_eq!(sender.calls(), vec!["send_message"]);
-        // The prompt explains the Confirm requirement and the TTL (see the
-        // pure `edit_prompt_text` test for the exact wording).
-        let prompt_text = sender.messages().first().cloned().unwrap_or_default();
-        assert!(prompt_text.contains("Expires in"), "{prompt_text}");
-        assert!(prompt_text.contains("Confirm"), "{prompt_text}");
-        // The prompt's own message id keys the record the reply will edit.
-        let data = stores.chat_store().get(1).await;
-        let record = data
-            .edit_message
-            .get(&MockSender::SENT_ID)
-            .expect("the prompt record must be stored");
-        assert_eq!(record.url, "https://x.com/u/status/1");
-        assert_eq!(record.forward_message_ids, vec![10, 11]);
-        // The prompt replies to the post's first media message, so several
-        // links in one user message still get distinguishable prompts.
-        assert_eq!(sender.message_replies(), vec![Some(10)]);
-    }
-
-    #[tokio::test]
-    async fn post_send_forwards_immediately_when_configured() {
-        let sender = MockSender::scripted(vec![Outcome::CopyOk], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = sent_task(Some(2), false);
-
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
-
-        assert_eq!(sender.calls(), vec!["copy_messages"]);
-        assert_eq!(stores.queued_tasks().await, 0);
-    }
-
-    #[tokio::test]
-    async fn post_send_queues_a_retryable_forward() {
-        use teloxide::types::Seconds;
-        let sender = MockSender::scripted(vec![Outcome::CopyErr], || {
-            RequestError::RetryAfter(Seconds::from_seconds(7))
-        });
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = sent_task(Some(2), false);
-
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
-
-        assert_eq!(sender.calls(), vec!["copy_messages"]);
-        assert_eq!(stores.queued_tasks().await, 1, "forward retry not queued");
-        let payload = stores.queued_payload().await;
-        assert_eq!(payload["type"], "forward_messages");
-        assert_eq!(payload["to_chat_id"], 2);
-        assert_eq!(payload["message_ids"], serde_json::json!([10, 11]));
-    }
-
-    /// A re-leased row's handler must not run the forward: the new holder owns
-    /// that copy, so running it here too would deliver the messages twice.
-    #[tokio::test]
-    async fn a_forward_skips_the_copy_once_the_lease_is_gone() {
-        // The empty script panics on any call, so a copy that sneaks through
-        // fails loudly rather than hiding behind an assertion.
-        let sender = MockSender::scripted(vec![], || api_error("unused"));
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: vec![10, 11],
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
-        let payload = serde_json::to_value(&task).unwrap();
-        // A lease the tasks table does not hold: `still_held` reads false.
-        let pool = crate::db::open_store(stores.db_path()).unwrap();
-        let outcome =
-            crate::queue::scope_lease_for_test(pool, "gone", "tok", handle_task(&ctx, payload))
-                .await;
-
-        assert!(outcome.is_ok());
-        assert!(sender.calls().is_empty(), "no copy may run");
-    }
-
-    /// The completion gate: a media send whose row was re-leased must not open
-    /// the edit-before-forward prompt (nor forward) — the new holder does, so
-    /// doing it here too would prompt and forward the post a second time.
-    #[tokio::test]
-    async fn a_media_send_skips_post_send_actions_once_the_lease_is_gone() {
-        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
-            api_error("unused")
-        });
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let mut task = sent_task(Some(2), false);
-        if let Task::SendMediaSequence {
-            meta,
-            media_batches,
-            ..
-        } = &mut task
-        {
-            // Two items so the send is one `send_media_group`; the prompt on so
-            // the completion path has an observable call — a group send alone
-            // reports no message ids, so a forward would copy nothing.
-            *media_batches = vec![vec![
-                photo_item("https://p/1.jpg", false, false),
-                photo_item("https://p/2.jpg", false, false),
-            ]];
-            meta.edit_before_forward = true;
-        }
-        let payload = serde_json::to_value(&task).unwrap();
-        let pool = crate::db::open_store(stores.db_path()).unwrap();
-        let outcome =
-            crate::queue::scope_lease_for_test(pool, "gone", "tok", handle_task(&ctx, payload))
-                .await;
-
-        assert!(outcome.is_ok());
-        assert_eq!(
-            sender.calls(),
-            vec!["send_media_group"],
-            "the edit prompt must not open"
-        );
-
-        // Control: the same task under a live lease does open the prompt — so
-        // the assertion above cannot pass because the prompt was never
-        // observable in the first place.
-        let live = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
-            api_error("unused")
-        });
-        let live_ctx = stores.ctx(&live);
-        let outcome = handle_task(&live_ctx, serde_json::to_value(&task).unwrap()).await;
-        assert!(outcome.is_ok());
-        assert_eq!(live.calls(), vec!["send_media_group", "send_message"]);
-    }
-
-    #[tokio::test]
-    async fn post_send_notifies_a_permanent_forward_failure() {
-        let sender = MockSender::scripted(vec![Outcome::CopyErr, Outcome::MessageErr], || {
-            RequestError::Api(ApiError::Unknown("Bad Request: chat not found".into()))
-        });
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = sent_task(Some(2), true);
-
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
-
-        // The copy failed permanently → the chat is told, nothing is queued.
-        assert_eq!(sender.calls(), vec!["copy_messages", "send_message"]);
-        assert_eq!(stores.queued_tasks().await, 0);
-    }
-
-    // ── Settlement: the invariant every terminal path owes ──────────────
-
-    /// An already-sent sequence task with the post-send knobs set: the state
-    /// `post_send_actions` branches on.
-    fn sent_task(forward_channel_id: Option<i64>, notify: bool) -> Task {
-        Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id,
-                notify_chat_id: notify.then_some(1),
-                notify_message_id: notify.then_some(2),
-                cache_data: None,
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        }
-    }
-
-    /// A task whose media are cached Telegram file ids (the only kind that can
-    /// hold a link-cache entry).
-    fn cached_sequence_task() -> Task {
-        Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: None,
-                notify_message_id: None,
-                cache_data: Some(cached_photo()),
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        }
-    }
-
-    #[tokio::test]
-    async fn a_degraded_entry_regains_the_file_ids_a_send_produced() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        // A degraded entry: no file ids, URL only (what `invalidate_cache`
-        // leaves behind).
-        let mut degraded = cached_photo();
-        degraded.media[0].file_id.clear();
-        stores.link_cache().put("twitter:1", &degraded).await;
-        let mut task = cached_sequence_task();
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            meta.cache_data = Some(degraded.clone());
-        }
-
-        cache_sent_task(
-            &ctx,
-            &task,
-            vec![CachedMedia::new(
-                CachedMediaKind::Photo,
-                "fresh-id",
-                "https://pbs.twimg.com/media/photo.jpg",
-            )],
-        )
-        .await;
-
-        let entry = stores
-            .link_cache()
-            .get("twitter:1", Duration::from_secs(3600))
-            .await
-            .expect("the entry must still be there");
-        assert_eq!(
-            entry.media[0].file_id, "fresh-id",
-            "a degraded entry must take the ids its send produced"
-        );
-
-        // A send served from a healthy entry must not rewrite it: the ids it
-        // already holds are exactly what the next repeat wants. Which of the
-        // two a send was is the *task's* cache snapshot — a healthy one carries
-        // file ids.
-        cache_sent_task(
-            &ctx,
-            &cached_sequence_task(),
-            vec![CachedMedia::new(CachedMediaKind::Photo, "other-id", "")],
-        )
-        .await;
-        let entry = stores
-            .link_cache()
-            .get("twitter:1", Duration::from_secs(3600))
-            .await
-            .unwrap();
-        assert_eq!(
-            entry.media[0].file_id, "fresh-id",
-            "a healthy entry is left alone"
-        );
-    }
-
-    #[tokio::test]
-    async fn cache_writes_and_invalidates_alias_keys() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-
-        let mut post = cached_photo();
-        post.url = "https://bsky.app/profile/alice.bsky.social/post/3abc".into();
-        post.media[0].file_id.clear();
-        post.alias_keys = vec!["bsky:did:plc:abc123/3abc".into()];
-        let task = Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: post.url.clone(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: None,
-                notify_message_id: None,
-                cache_data: Some(post),
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        };
-        let sent_media = vec![CachedMedia::new(
-            CachedMediaKind::Photo,
-            "bsky-file-id",
-            "https://cdn/1.jpg",
-        )];
-        cache_sent_task(&ctx, &task, sent_media).await;
-
-        let alias_hit = stores
-            .link_cache()
-            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
-            .await
-            .expect("alias key must resolve cached entry");
-        assert_eq!(alias_hit.media[0].file_id, "bsky-file-id");
-
-        let mut cached_task = task.clone();
-        if let Task::SendMediaSequence { meta, .. } = &mut cached_task {
-            meta.cache_data = Some(alias_hit);
-        }
-        // First permanent failure degrades both canonical and alias keys; second removes both.
-        settle_task(&ctx, &cached_task, Settled::Failed).await;
-        let degraded = stores
-            .link_cache()
-            .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
-            .await
-            .unwrap();
-        assert!(degraded.media[0].file_id.is_empty());
-
-        settle_task(&ctx, &cached_task, Settled::Failed).await;
-        assert!(
-            stores
-                .link_cache()
-                .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
-                .await
-                .is_none()
-        );
-        assert!(
-            stores
-                .link_cache()
-                .get("bsky:alice.bsky.social/3abc", Duration::from_secs(3600))
-                .await
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn settled_sent_keeps_the_cache_entry() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = cached_sequence_task();
-        stores.link_cache().put("twitter:1", &cached_photo()).await;
-
-        settle_task(&ctx, &task, Settled::Sent).await;
-
-        assert!(
-            stores
-                .link_cache()
-                .get("twitter:1", Duration::from_secs(3600))
-                .await
-                .is_some(),
-            "a successful send must not drop its own cache entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn settled_failed_degrades_the_cache_entry_then_drops_it() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
-        let stores = TestStores::new();
-        let ctx = stores.ctx(&sender);
-        let task = cached_sequence_task();
-        stores.link_cache().put("twitter:1", &cached_photo()).await;
-
-        settle_task(&ctx, &task, Settled::Failed).await;
-
-        // The file id is what failed, not the media: the entry survives with
-        // its source URLs, so the next request re-sends without a fetch.
-        let entry = stores
-            .link_cache()
-            .get("twitter:1", Duration::from_secs(3600))
-            .await
-            .expect("a failed cached send must not drop the entry outright");
-        assert_eq!(entry.media.len(), 1);
-        assert!(entry.media[0].file_id.is_empty(), "the stale id must go");
-        assert_eq!(entry.media[0].url, "https://pbs.twimg.com/media/photo.jpg");
-        assert_eq!(entry.caption, "cap", "the text is still good");
-
-        // A second failure — this time the URLs did not work either — drops it.
-        settle_task(&ctx, &task, Settled::Failed).await;
-        assert!(
-            stores
-                .link_cache()
-                .get("twitter:1", Duration::from_secs(3600))
-                .await
-                .is_none(),
-            "a degraded entry that fails again must be dropped"
-        );
-    }
     #[test]
     fn local_media_cache_does_not_store_a_dead_path() {
         assert_eq!(replayable_cache_url("/tmp/tgxmb-ugoira/video.mp4"), "");
@@ -2232,109 +1536,10 @@ mod tests {
     }
 
     #[test]
-    fn media_group_converts_animation_items_to_video() {
-        let delivery = Delivery {
-            chat_id: 1,
-            reply_to_message_id: 2,
-            edit_before_forward: false,
-            forward_channel_id: None,
-            notify_chat_id: Some(1),
-            notify_message_id: Some(2),
-            locale: None,
-        };
-        let task = Task::from_items(
-            delivery,
-            "https://x.com/u/status/1".into(),
-            "cap".into(),
-            vec![
-                photo_item("https://p/1.jpg", false, false),
-                MediaItemPayload::Animation {
-                    media: MediaRef::Source("https://v/1.mp4".into()),
-                    has_spoiler: true,
-                },
-            ],
-            None,
-        );
-        let Task::SendMediaSequence { media_batches, .. } = task else {
-            panic!("multi-item task must build SendMediaSequence");
-        };
-        let built = build_media_group(&media_batches[0], Some("cap")).unwrap();
-        assert!(
-            built
-                .iter()
-                .all(|m| !matches!(m, teloxide::types::InputMedia::Animation(_))),
-            "sendMediaGroup must never contain InputMedia::Animation"
-        );
-        assert!(matches!(
-            &media_batches[0][1],
-            MediaItemPayload::Video {
-                has_spoiler: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn video_media_omits_remote_http_thumbnail_and_keeps_local_thumbnail() {
-        let dir = tempfile::tempdir().unwrap();
-        let thumb_path = dir.path().join("thumb.jpg");
-        std::fs::write(&thumb_path, b"jpg").unwrap();
-
-        let batch = vec![
-            MediaItemPayload::Video {
-                media: MediaRef::Source("https://v/1.mp4".into()),
-                has_spoiler: false,
-                thumbnail: Some("https://pbs.twimg.com/thumb.jpg".into()),
-                fallback_url: None,
-            },
-            MediaItemPayload::Video {
-                media: MediaRef::Source("https://v/2.mp4".into()),
-                has_spoiler: false,
-                thumbnail: Some(thumb_path.to_string_lossy().into_owned()),
-                fallback_url: None,
-            },
-        ];
-        let built = build_media_group(&batch, Some("cap")).unwrap();
-        match &built[0] {
-            teloxide::types::InputMedia::Video(v) => assert!(
-                v.thumbnail.is_none(),
-                "remote HTTP thumbnail must be omitted from InputMediaVideo"
-            ),
-            other => panic!("expected Video, got {other:?}"),
-        }
-        assert!(
-            matches!(
-                &built[1],
-                teloxide::types::InputMedia::Video(v) if v.thumbnail.is_some()
-            ),
-            "local file thumbnail should still be attached"
-        );
-    }
-
-    #[test]
     fn send_client_timeout_exceeds_teloxide_polling_default() {
         const { assert!(SEND_REQUEST_TIMEOUT.as_secs() == 120) };
         const { assert!(SEND_CONNECT_TIMEOUT.as_secs() == 10) };
         let _client = build_send_client();
-    }
-
-    #[test]
-    fn gateway_timeout_is_not_a_media_fetch_failure() {
-        for description in ["Gateway Timeout", "504 Gateway Timeout"] {
-            let api = ApiError::Unknown(description.to_string());
-            assert!(
-                !is_media_fetch_failure(&api),
-                "504 must not trigger immediate reupload fallback: {description}"
-            );
-            assert!(matches!(
-                classify_request_error(&RequestError::Api(api)),
-                Classification::Retryable { .. }
-            ));
-        }
-        // Telegram's own URL-fetch timeout still routes to the upload fallback.
-        assert!(is_media_fetch_failure(&ApiError::Unknown(
-            "Bad Request: request timeout".into()
-        )));
     }
 
     #[tokio::test]
@@ -2383,81 +1588,6 @@ mod tests {
             Err(SendError::Retryable { .. })
         ));
         assert_eq!(anim_sender.calls(), vec!["send_animation"]);
-    }
-
-    #[test]
-    fn post_connect_timeout_is_permanent_while_connect_failures_retry() {
-        match error::classify_network_error(true, false) {
-            Classification::Permanent { message } => {
-                assert_eq!(message, error::POST_CONNECT_TIMEOUT_MESSAGE);
-            }
-            _ => panic!("post-connect timeout must not auto-retry"),
-        }
-        assert!(matches!(
-            error::classify_network_error(true, true),
-            Classification::Retryable { .. }
-        ));
-        assert!(matches!(
-            error::classify_network_error(false, true),
-            Classification::Retryable { .. }
-        ));
-        assert!(matches!(
-            error::classify_network_error(false, false),
-            Classification::Retryable { .. }
-        ));
-    }
-
-    /// Real `reqwest::Error` through `classify_request_error`: a hanging server
-    /// after TCP accept trips the total request timeout (`is_timeout && !is_connect`)
-    /// and must not auto-retry (avoiding duplicate deliveries), whereas a
-    /// refused connection never reached Telegram and retries.
-    #[tokio::test]
-    async fn real_reqwest_post_connect_timeout_does_not_retry() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hold = tokio::spawn(async move {
-            let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        });
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
-        let timeout_err = client
-            .get(format!("http://{addr}/"))
-            .send()
-            .await
-            .unwrap_err();
-        hold.abort();
-        assert!(timeout_err.is_timeout());
-        assert!(!timeout_err.is_connect());
-
-        let req_err = RequestError::Network(std::sync::Arc::new(timeout_err));
-        match classify_request_error(&req_err) {
-            Classification::Permanent { message } => {
-                assert_eq!(message, error::POST_CONNECT_TIMEOUT_MESSAGE);
-            }
-            _ => panic!("real post-connect timeout must classify as Permanent"),
-        }
-
-        // Control: a connection-refused error never reached Telegram and retries.
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
-        let connect_err = client
-            .get(format!("http://{closed_addr}/"))
-            .send()
-            .await
-            .unwrap_err();
-        assert!(connect_err.is_connect());
-        let req_err = RequestError::Network(std::sync::Arc::new(connect_err));
-        assert!(matches!(
-            classify_request_error(&req_err),
-            Classification::Retryable { .. }
-        ));
     }
 
     #[test]

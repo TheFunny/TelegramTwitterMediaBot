@@ -110,3 +110,88 @@ pub(super) fn build_media_group(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctx::test_support::photo_item;
+    use crate::send::{Delivery, Task};
+
+    #[test]
+    fn media_group_converts_animation_items_to_video() {
+        let delivery = Delivery {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            edit_before_forward: false,
+            forward_channel_id: None,
+            notify_chat_id: Some(1),
+            notify_message_id: Some(2),
+            locale: None,
+        };
+        let task = Task::from_items(
+            delivery,
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            vec![
+                photo_item("https://p/1.jpg", false, false),
+                MediaItemPayload::Animation {
+                    media: MediaRef::Source("https://v/1.mp4".into()),
+                    has_spoiler: true,
+                },
+            ],
+            None,
+        );
+        let Task::SendMediaSequence { media_batches, .. } = task else {
+            panic!("multi-item task must build SendMediaSequence");
+        };
+        let built = build_media_group(&media_batches[0], Some("cap")).unwrap();
+        assert!(
+            built.iter().all(|m| !matches!(m, InputMedia::Animation(_))),
+            "sendMediaGroup must never contain InputMedia::Animation"
+        );
+        assert!(matches!(
+            &media_batches[0][1],
+            MediaItemPayload::Video {
+                has_spoiler: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn video_media_omits_remote_http_thumbnail_and_keeps_local_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumb_path = dir.path().join("thumb.jpg");
+        std::fs::write(&thumb_path, b"jpg").unwrap();
+
+        let batch = vec![
+            MediaItemPayload::Video {
+                media: MediaRef::Source("https://v/1.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some("https://pbs.twimg.com/thumb.jpg".into()),
+                fallback_url: None,
+            },
+            MediaItemPayload::Video {
+                media: MediaRef::Source("https://v/2.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some(thumb_path.to_string_lossy().into_owned()),
+                fallback_url: None,
+            },
+        ];
+        let built = build_media_group(&batch, Some("cap")).unwrap();
+        match &built[0] {
+            InputMedia::Video(v) => assert!(
+                v.thumbnail.is_none(),
+                "remote HTTP thumbnail must be omitted from InputMediaVideo"
+            ),
+            other => panic!("expected Video, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                &built[1],
+                InputMedia::Video(v) if v.thumbnail.is_some()
+            ),
+            "local file thumbnail should still be attached"
+        );
+    }
+}
