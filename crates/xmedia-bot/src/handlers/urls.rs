@@ -176,9 +176,10 @@ pub(super) fn media_to_payload_with_key(
 ) -> Option<MediaItemPayload> {
     let url = media.url();
     // Only adapter-produced temp files may be non-HTTP. A bare path from an
-    // upstream JSON field must never reach InputFile::file().
-    let is_local_temp = x_media::is_own_temp_file(std::path::Path::new(url));
-    if !crate::send::is_http_url(url) && !is_local_temp {
+    // upstream JSON field must never reach InputFile::file(). Check the cheap
+    // HTTP prefix first so normal remote URLs skip `is_own_temp_file`'s
+    // blocking filesystem `canonicalize()` call.
+    if !crate::send::is_http_url(url) && !x_media::is_own_temp_file(std::path::Path::new(url)) {
         match key {
             Some(key) => log::warn!("dropping media with a non-URL upstream path for [key={key}]"),
             None => log::warn!("dropping media with a non-URL upstream path"),

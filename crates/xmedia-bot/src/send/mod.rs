@@ -1636,6 +1636,10 @@ mod tests {
             !KEEP_ALIVE.lock().iter().any(|dir| dir.path() == dir_path),
             "dead-lettered task kept its temp media alive"
         );
+        assert!(
+            !dir_path.exists(),
+            "last keep-alive drop must remove the temp directory on disk"
+        );
     }
 
     #[tokio::test]

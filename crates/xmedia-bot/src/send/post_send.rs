@@ -83,7 +83,7 @@ pub(crate) async fn settle_task(ctx: &AppContext<'_>, task: &Task, outcome: Sett
     if matches!(outcome, Settled::Failed) {
         invalidate_cache(ctx, task).await;
     }
-    release_keep_alive(task);
+    release_keep_alive(task).await;
 }
 
 /// A cached Telegram file id failed permanently (stale/expired). The media
@@ -149,17 +149,24 @@ pub(crate) static KEEP_ALIVE: LazyLock<parking_lot::Mutex<Vec<std::sync::Arc<tem
 /// Exactly one entry goes per call: a shared fetch pushes one per pipeline, so
 /// clearing every holder would delete the directory out from under a
 /// concurrent duplicate's queued retry.
-pub(crate) fn release_keep_alive(task: &Task) {
+///
+/// The removed `Arc<TempDir>` is dropped outside `KEEP_ALIVE`'s lock on the
+/// blocking thread pool so a final `remove_dir_all` never blocks either the
+/// global mutex or a Tokio worker thread.
+pub(crate) async fn release_keep_alive(task: &Task) {
     let paths = task.local_media_paths();
     if paths.is_empty() {
         return;
     }
-    let mut alive = KEEP_ALIVE.lock();
-    if let Some(index) = alive
-        .iter()
-        .position(|dir| paths.iter().any(|p| p.starts_with(dir.path())))
-    {
-        alive.remove(index);
+    let removed = {
+        let mut alive = KEEP_ALIVE.lock();
+        alive
+            .iter()
+            .position(|dir| paths.iter().any(|p| p.starts_with(dir.path())))
+            .map(|index| alive.swap_remove(index))
+    };
+    if let Some(dir) = removed {
+        let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
     }
 }
 
@@ -471,7 +478,7 @@ pub(crate) async fn enqueue_retry(
             .map(|u| format!(" [key={}]", log_key(u)))
             .unwrap_or_default();
         log::error!("failed to enqueue retry{chat}{key}: {e}");
-        release_keep_alive(task);
+        release_keep_alive(task).await;
         return false;
     }
     true
