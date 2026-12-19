@@ -63,6 +63,7 @@ pub(crate) async fn check_user_fetch_limit(
         return true;
     }
     if crate::rate_limit::try_acquire_user_fetch(uid).is_some() {
+        log::debug!("user fetch throttled chat={chat_id} user={uid}");
         let _ = reply(
             ctx.sender,
             chat_id,
@@ -157,11 +158,19 @@ async fn apply_caption_edit(
                         <= CAPTION_EDIT_MAX_RETRY_WAIT
                 {
                     attempt = 1;
-                    log::debug!("caption edit failed ({reason}), retrying once");
+                    log::debug!(
+                        "caption edit failed chat={} msg={} ({reason}), retrying once",
+                        chat_id.0,
+                        message_id.0
+                    );
                     tokio::time::sleep(std::time::Duration::from_secs_f64(delay_seconds)).await;
                     continue;
                 }
-                log::error!("edit_message_caption failed: {reason}");
+                log::error!(
+                    "edit_message_caption failed chat={} msg={}: {reason}",
+                    chat_id.0,
+                    message_id.0
+                );
                 return EditOutcome::Failed(reason);
             }
         }

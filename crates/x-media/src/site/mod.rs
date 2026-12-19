@@ -28,6 +28,7 @@ pub use caption::{
 pub(crate) use download::{CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file};
 pub use download::{download_media_limited, download_media_to_file};
 pub use error::{FetchError, MAX_RETRY_AFTER_SECS, status_error};
+pub use ffmpeg::ffmpeg_available;
 pub(crate) use ffmpeg::{
     EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, escape_concat_path, ffmpeg_missing,
     probe_duration_secs_ffmpeg, run_ffmpeg, target_video_bitrate_kbps,
@@ -424,7 +425,15 @@ async fn fetch_with_attempts(
                 }
                 Err(err) => {
                     if site.is_retryable(&err) && attempt + 1 < attempts {
-                        tokio::time::sleep(retry_wait(attempt, rand::random::<u64>(), &err)).await;
+                        let wait = retry_wait(attempt, rand::random::<u64>(), &err);
+                        log::debug!(
+                            "fetch attempt {}/{} failed for [key={}] (retrying in {:.1}s): {err}",
+                            attempt + 1,
+                            attempts,
+                            cache_key(url).unwrap_or_else(|| "?".into()),
+                            wait.as_secs_f64()
+                        );
+                        tokio::time::sleep(wait).await;
                     } else {
                         return Err(err);
                     }

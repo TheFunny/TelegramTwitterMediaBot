@@ -58,10 +58,14 @@ fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -
     // introduce an arbitrary host.
     builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
         if !redirect_url_allowed(attempt.url(), restrict_to_media_cdns) {
+            let scheme = attempt.url().scheme();
+            let host = attempt.url().host_str().unwrap_or("<none>");
             if restrict_to_media_cdns {
-                log::warn!("refusing a media redirect outside the CDN allowlist");
+                log::warn!(
+                    "refusing a media redirect outside the CDN allowlist (scheme={scheme}, host={host})"
+                );
             } else {
-                log::warn!("refusing an unsafe site redirect");
+                log::warn!("refusing an unsafe site redirect (scheme={scheme}, host={host})");
             }
             return attempt.error(FetchError::Blocked);
         }
@@ -81,9 +85,17 @@ fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -
     if let Some(proxy) = std::env::var("TELOXIDE_PROXY")
         .ok()
         .filter(|s| !s.is_empty())
-        && let Ok(p) = reqwest::Proxy::all(&proxy)
     {
-        builder = builder.proxy(p);
+        match reqwest::Proxy::all(&proxy) {
+            Ok(p) => {
+                builder = builder.proxy(p);
+            }
+            Err(_) => {
+                log::warn!(
+                    "invalid TELOXIDE_PROXY for x-media HTTP client; falling back to direct connection"
+                );
+            }
+        }
     }
     // Each `#[tokio::test]` runs on its own runtime; the connection pool is
     // bound to the runtime that created it, so cross-runtime reuse of idle
@@ -217,7 +229,11 @@ fn media_request(url: &str) -> Result<reqwest::RequestBuilder, FetchError> {
         FetchError::Blocked
     })?;
     if !media_url_allowed(&parsed) {
-        log::warn!("refusing media URL outside the CDN allowlist");
+        log::warn!(
+            "refusing media URL outside the CDN allowlist (scheme={}, host={})",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("<none>")
+        );
         return Err(FetchError::Blocked);
     }
     let mut request = MEDIA_CLIENT.get(parsed);

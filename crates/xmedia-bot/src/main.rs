@@ -107,7 +107,7 @@ fn sweep_temp_dir(dir: &std::path::Path, older_than: Duration) -> usize {
     removed
 }
 
-fn init_logging() {
+fn init_logging() -> String {
     // Without RUST_LOG nothing at all was logged (env_logger falls back to
     // `error`), so a deployment that forgot the variable looked like a bot
     // with no logs; and at `debug` the HTTP client's own lines (hyper_util,
@@ -123,9 +123,10 @@ fn init_logging() {
     pretty_env_logger::formatted_timed_builder()
         .parse_filters(&filter)
         .init();
+    filter
 }
 
-fn log_effective_config() {
+fn log_effective_config(log_filter: &str) {
     // The effective tunables, so an operator can see what the process actually
     // resolved (a mistyped DATA_DIR or a forgotten TTL override is otherwise
     // invisible until it bites). The proxy URL is never printed — it may embed
@@ -134,14 +135,25 @@ fn log_effective_config() {
         0 => "off".to_string(),
         n => format!("{n} chars"),
     };
+    let sites = site::site_status_labels()
+        .into_iter()
+        .map(|(id, label)| format!("{id}({label})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     log::info!(
-        "config: {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, default lang {}, proxy={}",
+        "config: v{}, log=[{log_filter}], {} admin(s), state {}, edit-message TTL {}s, link cache TTL {}s, caption quote {quote_chars}, default lang {}, proxy={}, ffmpeg={}, sites=[{sites}]",
+        env!("CARGO_PKG_VERSION"),
         CONFIG.admin_ids.len(),
         crate::handlers::db_path().display(),
         CONFIG.edit_message_ttl.as_secs(),
         CONFIG.link_cache_ttl.as_secs(),
         CONFIG.default_language.code(),
         if std::env::var("TELOXIDE_PROXY").is_ok_and(|s| !s.trim().is_empty()) {
+            "yes"
+        } else {
+            "no"
+        },
+        if site::ffmpeg_available() {
             "yes"
         } else {
             "no"
@@ -217,7 +229,6 @@ async fn run_dispatcher(bot: &Bot) {
         .build();
 
     if CONFIG.webhook_enabled {
-        log::info!("running in webhook mode");
         let url = CONFIG.webhook_url.clone().expect("WEBHOOK_URL is not set");
         // `webhooks::axum` calls set_webhook itself (with the full options,
         // secret token included) — no explicit registration here.
@@ -230,6 +241,7 @@ async fn run_dispatcher(bot: &Bot) {
             .clone()
             .expect("WEBHOOK_SECRET_TOKEN is not set (required in webhook mode)");
         let addr: std::net::SocketAddr = (listen, port).into();
+        log::info!("running in webhook mode on {addr}");
         let mut options = webhooks::Options::new(addr, url).secret_token(secret);
         if let Some(cert) = &CONFIG.webhook_cert {
             options = options.certificate(InputFile::file(cert));
@@ -314,7 +326,7 @@ async fn graceful_shutdown(
 #[tokio::main]
 async fn main() {
     dotenv().ok();
-    init_logging();
+    let log_filter = init_logging();
     log::info!("Starting bot");
 
     // Temp media (downloaded files, ugoira/remux dirs) is cleaned up by
@@ -344,7 +356,7 @@ async fn main() {
         Err(e) => log::warn!("failed to fetch bot username: {e}"),
     }
 
-    log_effective_config();
+    log_effective_config(&log_filter);
     validate_sites(&ctx).await;
 
     handlers::start_url_workers().await;
@@ -446,7 +458,9 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
                 )
                 .await
             {
-                log::info!("edit-expiry sweep: prompt message gone: {e}");
+                log::info!(
+                    "edit-expiry sweep: prompt message gone chat={chat_id} prompt={prompt_message_id}: {e}"
+                );
             }
         }
     }

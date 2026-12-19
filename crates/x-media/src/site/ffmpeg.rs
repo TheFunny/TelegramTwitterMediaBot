@@ -135,6 +135,11 @@ fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
+/// Whether a usable `ffmpeg` binary is on PATH (probed once).
+pub fn ffmpeg_available() -> bool {
+    *FFMPEG_AVAILABLE
+}
+
 /// Whether the encode step must be skipped: no ffmpeg on PATH, logged once
 /// per process. The one gate the encoders check — the probe and the
 /// log-once used to be two functions that only ever appeared together.

@@ -82,7 +82,9 @@ async fn claim_or_answer(
             crate::tr!(locale, "callback.expired")
         }
         Ok(ClaimResult::NoChannel) => {
-            log::debug!("forward callback without a forward channel set");
+            log::debug!(
+                "forward callback without a forward channel set chat={chat_id} prompt={prompt_message_id}"
+            );
             crate::tr!(locale, "callback.no_channel")
         }
         Err(()) => crate::tr!(locale, "common.chat_state_read_error"),
@@ -107,6 +109,11 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
         .config
         .is_allowed(Some(message.chat().id.0), Some(query.from.id.0 as i64))
     {
+        log::debug!(
+            "ignoring callback from unauthorized chat={} user={}",
+            message.chat().id.0,
+            query.from.id.0
+        );
         let locale = resolve_locale(&ctx, message.chat().id.0, user_lang).await;
         let _ = ctx
             .sender
@@ -161,7 +168,7 @@ async fn handle_skip(
     prompt_message_id: i64,
     locale: Locale,
 ) {
-    if claim_or_answer(
+    let Some((edit, _)) = claim_or_answer(
         ctx,
         &callback_query_id,
         chat_id,
@@ -170,14 +177,14 @@ async fn handle_skip(
         locale,
     )
     .await
-    .is_none()
-    {
+    else {
         return;
-    }
-    log::debug!("callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_SKIP}");
+    };
+    let key = super::log_key(&edit.url);
+    log::debug!("callback chat={chat_id} prompt={prompt_message_id}: {CALLBACK_SKIP}");
     // Skip works with or without a forward channel: it is the explicit
     // "do not forward this" answer, and the record was already dropped.
-    log::info!("edit-before-forward prompt {prompt_message_id} skipped");
+    log::info!("edit-before-forward prompt {prompt_message_id} skipped chat={chat_id} [key={key}]");
     let _ = ctx
         .sender
         .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
@@ -210,7 +217,8 @@ async fn handle_forward(
     else {
         return;
     };
-    log::debug!("callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_FORWARD}");
+    let key = super::log_key(&edit.url);
+    log::debug!("callback chat={chat_id} prompt={prompt_message_id}: {CALLBACK_FORWARD}");
     let Some(channel_id) = channel_id else {
         unreachable!("require_channel ensures channel_id is Some");
     };
@@ -242,7 +250,7 @@ async fn handle_forward(
     let (answer, settled, succeeded_cleanly) = match result {
         Ok(()) => {
             log::info!(
-                "forwarded {} message(s) to channel {channel_id}",
+                "forwarded {} message(s) chat={chat_id} channel={channel_id} [key={key}]",
                 edit.forward_message_ids.len()
             );
             (crate::tr!(locale, "callback.forwarded"), true, true)
@@ -253,14 +261,18 @@ async fn handle_forward(
         }) => {
             let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
             if queued {
-                log::info!("forward queued for retry in {delay_seconds:.1}s");
+                log::info!(
+                    "forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
+                );
                 (
                     crate::tr!(locale, "callback.forward_retry_queued"),
                     true,
                     false,
                 )
             } else {
-                log::error!("forward retry could not be queued");
+                log::error!(
+                    "forward retry could not be queued chat={chat_id} channel={channel_id} [key={key}]"
+                );
                 (
                     crate::tr!(locale, "callback.forward_retry_failed"),
                     true,
@@ -269,7 +281,9 @@ async fn handle_forward(
             }
         }
         Err(send::SendError::Permanent { message, task }) => {
-            log::error!("forward failed permanently: {message}");
+            log::error!(
+                "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {message}"
+            );
             // `forward_offset` is where the failed batch began, so a non-zero
             // offset means earlier messages already reached the channel.
             let partial = matches!(
@@ -353,8 +367,9 @@ async fn handle_template(
         return;
     }
 
+    let key = super::log_key(&edit.url);
     log::debug!(
-        "callback from {chat_id} on prompt {prompt_message_id}: {CALLBACK_TEMPLATE_PREFIX}{}",
+        "callback chat={chat_id} prompt={prompt_message_id}: {CALLBACK_TEMPLATE_PREFIX}{}",
         super::log_escape(name)
     );
 
@@ -381,7 +396,7 @@ async fn handle_template(
                     })
                     .await;
                 log::info!(
-                    "template '{}' applied to prompt {prompt_message_id}",
+                    "template '{}' applied to prompt {prompt_message_id} chat={chat_id} [key={key}]",
                     super::log_escape(name)
                 );
             }
@@ -390,7 +405,7 @@ async fn handle_template(
             // says why.
             super::EditOutcome::Failed(reason) => {
                 log::error!(
-                    "template '{}' could not be applied: {}",
+                    "template '{}' could not be applied to prompt {prompt_message_id} chat={chat_id} [key={key}]: {}",
                     super::log_escape(name),
                     super::log_escape(&reason)
                 );

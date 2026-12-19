@@ -138,6 +138,10 @@ static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
 pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
     let ctx = AppContext::from_statics(&bot);
     if !ctx.config.is_allowed(None, Some(query.from.id.0 as i64)) {
+        log::debug!(
+            "ignoring inline query from unauthorized user={}",
+            query.from.id.0
+        );
         return answer(ctx.sender, query.id, Vec::new()).await;
     }
     let trimmed = query.query.trim();
@@ -151,6 +155,7 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
     // Link-cache hits require no remote fetch: answer immediately without
     // debounce suppression and cancel any older typing-prefix sleep task.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
+        log::debug!("inline link cache hit for [key={key}] user={user_id}");
         INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
         if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
             log::error!(
@@ -270,7 +275,22 @@ async fn answer_inline_query(
             answer(ctx.sender, query.id, results).await?;
             Ok(non_empty)
         }
-        Ok(None) | Err(_) => {
+        Ok(None) => {
+            log::debug!("inline: no site match for [key={key}] user={uid}");
+            if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
+                log::error!(
+                    "inline empty answer failed for [key={}]: {e}",
+                    log_key(query_text)
+                );
+                return Err(e);
+            }
+            Ok(false)
+        }
+        Err(err) => {
+            log::warn!(
+                "inline fetch failed for [key={key}] user={uid}: {}",
+                super::log_escape(&err.to_string())
+            );
             if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
                 log::error!(
                     "inline empty answer failed for [key={}]: {e}",

@@ -269,7 +269,7 @@ pub(crate) async fn notify_failure(
         .send_message(ChatId(chat_id), message.to_string(), reply_to, None)
         .await
     {
-        log::error!("failed to notify about failed task: {e}");
+        log::error!("failed to notify about failed task chat={chat_id}: {e}");
     }
 }
 
@@ -327,10 +327,10 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             .await;
         match prompt {
             Ok(prompt_id) => {
+                let key = log_key(source_url);
                 log::info!(
-                    "edit-before-forward prompt {prompt_id} opened for {} message(s) [key={}] chat={chat_id}",
-                    message_ids.len(),
-                    log_key(source_url)
+                    "edit-before-forward prompt {prompt_id} opened for {} message(s) [key={key}] chat={chat_id}",
+                    message_ids.len()
                 );
                 let source_url = source_url.clone();
                 let saved = match ctx
@@ -354,7 +354,9 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                     Ok((_, false)) | Err(()) => false,
                 };
                 if !saved {
-                    log::error!("edit prompt {prompt_id} could not be persisted; removing it");
+                    log::error!(
+                        "edit prompt {prompt_id} could not be persisted chat={chat_id} [key={key}]; removing it"
+                    );
                     ctx.chat_store.evict_cached(chat_id).await;
                     let _ = ctx
                         .sender
@@ -370,7 +372,10 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 }
             }
             Err(e) => {
-                log::error!("failed to send edit prompt: {e}");
+                log::error!(
+                    "failed to send edit prompt chat={chat_id} [key={}]: {e}",
+                    log_key(source_url)
+                );
                 // Nothing is forwarded until the prompt is confirmed, so a
                 // prompt that never arrived means this post is never forwarded.
                 // Tell the chat instead of letting it wait for a prompt that
@@ -410,7 +415,12 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             }) => {
                 // The forward is already committed from the user's side; if it
                 // cannot be queued, say so rather than going quiet.
-                if !enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
+                if enqueue_retry(ctx.task_queue, &task, delay_seconds).await {
+                    log::warn!(
+                        "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={}]",
+                        log_key(source_url)
+                    );
+                } else {
                     let reason = crate::tr!(locale, "send.retry_not_queued_reason");
                     notify_failure(
                         ctx.sender,
@@ -422,6 +432,11 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                 }
             }
             Err(SendError::Permanent { message, .. }) => {
+                log::error!(
+                    "auto-forward failed permanently chat={chat_id} channel={channel_id} [key={}]: {}",
+                    log_key(source_url),
+                    crate::handlers::log_escape(&message)
+                );
                 notify_failure(
                     ctx.sender,
                     notify_chat_id,
@@ -447,7 +462,15 @@ pub(crate) async fn enqueue_retry(
     let payload = serde_json::to_value(task).expect("task serializes");
     let run_after = now_f64() + delay_seconds;
     if let Err(e) = queue.enqueue(payload, run_after).await {
-        log::error!("failed to enqueue retry: {e}");
+        let chat = task
+            .chat_id()
+            .map(|id| format!(" chat={id}"))
+            .unwrap_or_default();
+        let key = task
+            .source_url()
+            .map(|u| format!(" [key={}]", log_key(u)))
+            .unwrap_or_default();
+        log::error!("failed to enqueue retry{chat}{key}: {e}");
         release_keep_alive(task);
         return false;
     }
@@ -507,8 +530,16 @@ pub(crate) async fn handle_task(
             // skipped with them — the payload (and so its temp media) is the
             // same one the new holder is using.
             if !crate::queue::lease_still_held().await {
+                let chat = task
+                    .chat_id()
+                    .map(|id| format!(" chat={id}"))
+                    .unwrap_or_default();
+                let key = task
+                    .source_url()
+                    .map(|u| format!(" [key={}]", log_key(u)))
+                    .unwrap_or_default();
                 log::warn!(
-                    "queue: row re-leased before post-send actions; leaving the forward and the edit prompt to the new holder"
+                    "queue: row re-leased before post-send actions{chat}{key}; leaving the forward and the edit prompt to the new holder"
                 );
                 return Ok(());
             }
@@ -516,11 +547,17 @@ pub(crate) async fn handle_task(
             settle_task(ctx, &task, Settled::Sent).await;
             Ok(())
         }
-        Task::ForwardMessages { .. } => {
+        Task::ForwardMessages {
+            from_chat_id,
+            to_chat_id,
+            ..
+        } => {
             // The copy *is* the side effect here, so it is the thing to gate:
             // a re-leased row is already being copied by its new holder.
             if !crate::queue::lease_still_held().await {
-                log::warn!("queue: row re-leased before the forward; leaving it to the new holder");
+                log::warn!(
+                    "queue: row re-leased before the forward chat={from_chat_id} channel={to_chat_id}; leaving it to the new holder"
+                );
                 return Ok(());
             }
             forward_messages(ctx, &task).await.map_err(QueueError::from)

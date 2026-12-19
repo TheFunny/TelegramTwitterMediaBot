@@ -282,7 +282,10 @@ pub fn prepare_photo(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, Str
         Some(PhotoFormat::Jpeg) => prepare_jpeg(file, bytes),
         Some(PhotoFormat::WebP) => prepare_webp(file, bytes),
         None => {
-            log::warn!("photo in unsupported format; falling back to smaller media");
+            log::warn!(
+                "photo ({} bytes) in unsupported format; falling back to smaller media",
+                bytes.len()
+            );
             Ok(PhotoPrep::UseFallback)
         }
     }
@@ -485,7 +488,7 @@ fn finish_early_plan(
         }
         PhotoPlan::TooLarge => {
             log::warn!(
-                "photo decode buffer exceeds the memory budget; falling back to smaller media"
+                "{format} {w}x{h} decode buffer exceeds memory budget ({MAX_DECODE_BYTES} bytes); falling back to smaller media"
             );
             Some(PhotoPrep::UseFallback)
         }
@@ -515,7 +518,9 @@ fn finish_as_jpeg(pix: PixBuf, w: u32, h: u32) -> Result<PhotoPrep, String> {
     if let Some(jpeg_bytes) = encode_jpeg_under_cap(pix, w, h, MAX_UPLOAD_BYTES)? {
         return Ok(PhotoPrep::Upload(write_temp(&jpeg_bytes, "jpg")?));
     }
-    log::warn!("processed photo still exceeds the upload cap; falling back to smaller media");
+    log::warn!(
+        "processed photo {w}x{h} still exceeds {MAX_UPLOAD_BYTES}B upload cap; falling back to smaller media"
+    );
     Ok(PhotoPrep::UseFallback)
 }
 
@@ -566,7 +571,10 @@ fn prepare_png(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> {
     if png_bytes.len() as u64 <= MAX_UPLOAD_BYTES {
         return Ok(PhotoPrep::Upload(write_temp(&png_bytes, "png")?));
     }
-    log::debug!("PNG still over the upload cap after processing; transcoding to JPEG");
+    log::debug!(
+        "PNG {w}x{h} still over {MAX_UPLOAD_BYTES}B upload cap ({} bytes) after processing; transcoding to JPEG",
+        png_bytes.len()
+    );
     finish_as_jpeg(pix, w, h)
 }
 
@@ -595,7 +603,10 @@ fn prepare_webp(file: NamedTempFile, bytes: &[u8]) -> Result<PhotoPrep, String> 
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("webp headers: {e}"))?;
     if decoder.is_animated() {
-        log::warn!("animated WebP photo unsupported; falling back to smaller media");
+        log::warn!(
+            "animated WebP photo ({} bytes) unsupported; falling back to smaller media",
+            bytes.len()
+        );
         return Ok(PhotoPrep::UseFallback);
     }
     let (w, h) = decoder.dimensions();

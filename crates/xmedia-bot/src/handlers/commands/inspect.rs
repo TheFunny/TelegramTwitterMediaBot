@@ -69,7 +69,12 @@ pub(super) async fn handle_test(
         return Ok(());
     }
     let _command_fetch = acquire_command_fetch_slot().await;
-    log::info!("test: sending [key={}]", log_key(url));
+    let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
+    log::info!(
+        "test: sending [key={}] chat={} user={user_id}",
+        log_key(url),
+        message.chat.id.0
+    );
     let user_lang = message
         .from
         .as_ref()
@@ -109,7 +114,12 @@ pub(super) async fn handle_debug(
         return Ok(());
     }
     let _command_fetch = acquire_command_fetch_slot().await;
-    log::info!("debug: parsing [key={}]", log_key(url));
+    let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
+    let key = log_key(url);
+    log::info!(
+        "debug: parsing [key={key}] chat={} user={user_id}",
+        message.chat.id.0
+    );
     match x_media::site::fetch(url).await {
         Ok(None) => {
             reply_to_cmd(
@@ -124,6 +134,11 @@ pub(super) async fn handle_debug(
             .await?;
         }
         Err(e) => {
+            log::warn!(
+                "debug: fetch failed for [key={key}] chat={}: {}",
+                message.chat.id.0,
+                crate::handlers::log_escape(&e.to_string())
+            );
             reply_to_cmd(
                 ctx,
                 message,

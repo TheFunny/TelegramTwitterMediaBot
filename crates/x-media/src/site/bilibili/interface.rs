@@ -37,7 +37,7 @@ use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture, compose_tex
 use html_escape::encode_text;
 use regex::Regex;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const API_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail";
 
@@ -278,11 +278,15 @@ pub async fn fetch(dynamic_id: &str) -> Result<model::Item, FetchError> {
     if let Some(err) = code_error(detail.code, detail.message.as_deref().unwrap_or_default()) {
         return Err(err);
     }
-    detail
+    let item = detail
         .data
         .and_then(|data| data.item)
         .map(|item| *item)
-        .ok_or(FetchError::NotFound)
+        .ok_or(FetchError::NotFound)?;
+    // A successful response ends any active risk-control streak so a future
+    // relapse logs immediately instead of waiting out the previous cooldown.
+    LAST_RISK_CONTROL_LOG.store(0, Ordering::Relaxed);
+    Ok(item)
 }
 
 /// Maps the API's business code to an error; `None` means success.
@@ -307,11 +311,25 @@ fn code_error(code: i64, message: &str) -> Option<FetchError> {
     }
 }
 
+/// Minimum interval between repeated bilibili risk-control warnings so a
+/// blocked deployment does not flood logs while still re-surfacing persistent
+/// or recurring incidents.
+const RISK_CONTROL_LOG_COOLDOWN_SECS: u64 = 30 * 60;
+
 /// Risk control: retryable, but retrying rarely helps on its own — the
-/// operator's lever is `BILIBILI_COOKIE`, hence the hint. Logged once so a
-/// blocked deployment does not flood the log with one line per link.
+/// operator's lever is `BILIBILI_COOKIE`, hence the hint. Rate-limited by
+/// [`RISK_CONTROL_LOG_COOLDOWN_SECS`] (and reset on any successful fetch) so a
+/// blocked deployment does not flood logs per link yet still reports recurrences.
 fn risk_control(code: &str) -> FetchError {
-    if !RISK_CONTROL_LOGGED.swap(true, Ordering::Relaxed) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().max(1))
+        .unwrap_or(1);
+    if should_log_risk_control(
+        &LAST_RISK_CONTROL_LOG,
+        now_secs,
+        RISK_CONTROL_LOG_COOLDOWN_SECS,
+    ) {
         log::warn!("bilibili risk control ({code}); set BILIBILI_COOKIE if this persists");
     }
     FetchError::RiskControl {
@@ -320,7 +338,20 @@ fn risk_control(code: &str) -> FetchError {
     }
 }
 
-static RISK_CONTROL_LOGGED: AtomicBool = AtomicBool::new(false);
+fn should_log_risk_control(last: &AtomicU64, now_secs: u64, cooldown_secs: u64) -> bool {
+    let mut prev = last.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && now_secs.saturating_sub(prev) < cooldown_secs {
+            return false;
+        }
+        match last.compare_exchange_weak(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+static LAST_RISK_CONTROL_LOG: AtomicU64 = AtomicU64::new(0);
 
 impl From<model::Item> for Fetched {
     fn from(item: model::Item) -> Self {
@@ -1481,5 +1512,27 @@ mod tests {
             fetched.content,
             "转发看看\n//@A-SOUL_Official:\n原专栏\n原专栏正文"
         );
+    }
+
+    #[test]
+    fn risk_control_log_cooldown_suppresses_repeats_and_resets_after_recovery() {
+        let last = AtomicU64::new(0);
+        let cooldown = 1800;
+
+        assert!(should_log_risk_control(&last, 1000, cooldown));
+        assert!(!should_log_risk_control(
+            &last,
+            1000 + cooldown - 1,
+            cooldown
+        ));
+        assert!(should_log_risk_control(&last, 1000 + cooldown, cooldown));
+
+        // Recovery resets the stamp so the next relapse logs immediately.
+        last.store(0, Ordering::Relaxed);
+        assert!(should_log_risk_control(
+            &last,
+            1000 + cooldown + 5,
+            cooldown
+        ));
     }
 }

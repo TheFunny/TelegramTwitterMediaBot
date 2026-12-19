@@ -92,6 +92,8 @@ pub(super) enum FallbackError {
 async fn download_to_temp(
     item: &MediaItemPayload,
     media_url: &str,
+    key: &str,
+    index: usize,
 ) -> Result<(NamedTempFile, bytes::Bytes), FallbackError> {
     // The caller narrows the media to a source URL before calling (its entry
     // guard rejects a file id), so there is nothing to match on here.
@@ -129,7 +131,17 @@ async fn download_to_temp(
     .await
     {
         Ok(bytes) => bytes,
-        Err(e) => return Err(classify_download_error(e)),
+        Err(e) => {
+            let host = url::Url::parse(media_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string));
+            return Err(classify_download_error_with_ctx(
+                e,
+                key,
+                index,
+                host.as_deref(),
+            ));
+        }
     };
     let ext = sniff_ext(&bytes);
     let mut file = tempfile::Builder::new()
@@ -158,7 +170,7 @@ async fn download_to_temp(
         message: format!("upload write worker panicked: {e}"),
     })?;
     written.map_err(|e| {
-        log::error!("temp file write failed: {e}");
+        log::error!("temp file write failed for [key={key}] item={index}: {e}");
         FallbackError::Retryable {
             delay_seconds: retry_delay_seconds(0),
         }
@@ -170,19 +182,39 @@ async fn download_to_temp(
 /// server-side hiccups (429/5xx, see `download_media_limited`) are worth
 /// another attempt; a 4xx means the media itself is gone or refused, and a
 /// retry could only ask the same URL again.
+#[cfg(test)]
 fn classify_download_error(err: FetchError) -> FallbackError {
+    classify_download_error_with_ctx(err, "?", 0, None)
+}
+
+fn classify_download_error_with_ctx(
+    err: FetchError,
+    key: &str,
+    index: usize,
+    host: Option<&str>,
+) -> FallbackError {
+    let host_suffix = match host {
+        Some(host) => format!(" host={host}"),
+        None => String::new(),
+    };
     match err {
         FetchError::RateLimited {
             retry_after_secs, ..
         } => {
-            log::warn!("retryable media download rate limit (delay={retry_after_secs}s): {err}");
+            log::warn!(
+                "retryable media download rate limit for [key={key}] item={index}{host_suffix} (delay={retry_after_secs}s): {}",
+                crate::handlers::log_escape(&err.to_string())
+            );
             FallbackError::Retryable {
                 delay_seconds: retry_after_secs as f64,
             }
         }
         FetchError::Http(_) | FetchError::Transient(_) | FetchError::RiskControl { .. } => {
             let delay_seconds = retry_delay_seconds(0);
-            log::warn!("retryable media download error (delay={delay_seconds:.1}s): {err}");
+            log::warn!(
+                "retryable media download error for [key={key}] item={index}{host_suffix} (delay={delay_seconds:.1}s): {}",
+                crate::handlers::log_escape(&err.to_string())
+            );
             FallbackError::Retryable { delay_seconds }
         }
         FetchError::TooLarge => FallbackError::MediaTooLarge,
@@ -336,10 +368,16 @@ async fn prepare_fallback_item(
     fallback_url: &str,
     index: usize,
     caption: Option<&str>,
+    key: &str,
 ) -> Result<PreparedItem, FallbackError> {
-    prepare_fallback_item_with(item, fallback_url, index, caption, |item, url| async move {
-        download_to_temp(&item, &url).await
-    })
+    let key = key.to_string();
+    prepare_fallback_item_with(
+        item,
+        fallback_url,
+        index,
+        caption,
+        move |item, url| async move { download_to_temp(&item, &url, &key, index).await },
+    )
     .await
 }
 
@@ -350,6 +388,7 @@ pub(super) async fn prepare_upload_item(
     item: MediaItemPayload,
     index: usize,
     caption: Option<&str>,
+    key: &str,
 ) -> Result<PreparedItem, FallbackError> {
     // A file id is already Telegram's copy of an uploaded file: there is no
     // URL to re-fetch, and without this guard `item_url` presents the id as
@@ -393,7 +432,7 @@ pub(super) async fn prepare_upload_item(
     // the match below. A separate size probe used to issue a second GET of the
     // same URL for an answer this path already has (and issued it for photos,
     // whose answer was discarded one line later).
-    match download_to_temp(&item, media_url).await {
+    match download_to_temp(&item, media_url, key, index).await {
         Ok((file, bytes)) => {
             if matches!(item, MediaItemPayload::Photo { .. }) {
                 // Telegram rejects photos wider+taller than 10000 px combined
@@ -404,12 +443,15 @@ pub(super) async fn prepare_upload_item(
                 match prepare_photo_temp(&item, file, bytes, index, caption).await? {
                     Some(prepared) => Ok(prepared),
                     None => {
+                        log::debug!(
+                            "photo processing degraded to smaller variant for [key={key}] item={index}"
+                        );
                         let url = item.fallback_url().ok_or_else(|| FallbackError::Permanent {
                             message: "photo dimensions exceed Telegram limits and no smaller variant is available"
                                 .into(),
                         })?
                         .to_string();
-                        prepare_fallback_item(item, &url, index, caption).await
+                        prepare_fallback_item(item, &url, index, caption, key).await
                     }
                 }
             } else {
@@ -424,13 +466,14 @@ pub(super) async fn prepare_upload_item(
             }
         }
         Err(FallbackError::MediaTooLarge) => {
+            log::debug!("media exceeded upload cap for [key={key}] item={index}; trying fallback");
             let url = item
                 .fallback_url()
                 .ok_or_else(|| FallbackError::Permanent {
                     message: "media too large".into(),
                 })?
                 .to_string();
-            prepare_fallback_item(item, &url, index, caption).await
+            prepare_fallback_item(item, &url, index, caption, key).await
         }
         Err(e) => Err(e),
     }
@@ -452,6 +495,10 @@ pub(super) async fn send_batch_via_upload(
     caption: Option<&str>,
     task: Task,
 ) -> Result<Vec<Message>, SendError> {
+    let key = task
+        .source_url()
+        .map(crate::handlers::log_key)
+        .unwrap_or_else(|| "?".into());
     let mut set = tokio::task::JoinSet::new();
     for (i, item) in batch.iter().enumerate() {
         let item_caption = if i == 0 {
@@ -460,9 +507,10 @@ pub(super) async fn send_batch_via_upload(
             None
         };
         let item = item.clone();
+        let key = key.clone();
         set.spawn(async move {
             let _permit = PREP_SLOTS.acquire().await.expect("upload semaphore closed");
-            prepare_upload_item(item, i, item_caption.as_deref()).await
+            prepare_upload_item(item, i, item_caption.as_deref(), &key).await
         });
     }
     let mut prepared: Vec<Option<PreparedMedia>> = (0..batch.len()).map(|_| None).collect();
@@ -678,7 +726,7 @@ mod download_class_tests {
             has_spoiler: false,
             fallback_url: None,
         };
-        match prepare_upload_item(item, 0, None).await {
+        match prepare_upload_item(item, 0, None, "test:1").await {
             Err(FallbackError::Permanent { .. }) => {}
             Err(_) => panic!("expected a permanent classification, got a different error"),
             Ok(_) => panic!("a file id must be refused, not prepared"),
@@ -699,7 +747,7 @@ mod download_class_tests {
             fallback_url: None,
         };
         assert!(matches!(
-            prepare_upload_item(item, 0, None).await,
+            prepare_upload_item(item, 0, None, "test:1").await,
             Err(FallbackError::Permanent { .. })
         ));
     }

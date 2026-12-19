@@ -656,9 +656,9 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
             Ok(vec![id])
         }
         Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
+            let key = log_key(&meta.source_url);
             log::warn!(
-                "Telegram could not fetch animation URL for [key={}] chat={chat_id} ({}), downloading and reuploading",
-                log_key(&meta.source_url),
+                "Telegram could not fetch animation URL for [key={key}] chat={chat_id} ({}), downloading and reuploading",
                 crate::handlers::log_escape(&api.to_string())
             );
             // Single-item local preparation — the same pipeline the media
@@ -666,7 +666,7 @@ pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64
             // downscale/transcode photos, smaller-URL fallback). Animations
             // have no smaller variant, so an oversized file surfaces as a
             // permanent error here.
-            match prepare_upload_item(animation.clone(), 0, None).await {
+            match prepare_upload_item(animation.clone(), 0, None, &key).await {
                 Ok(prepared) => {
                     let PreparedItem {
                         media, keep_alive, ..

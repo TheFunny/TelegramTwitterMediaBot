@@ -166,12 +166,23 @@ pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> Option<Cached
 }
 
 pub(super) fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
+    media_to_payload_with_key(media, sensitive, None)
+}
+
+pub(super) fn media_to_payload_with_key(
+    media: &Media,
+    sensitive: bool,
+    key: Option<&str>,
+) -> Option<MediaItemPayload> {
     let url = media.url();
     // Only adapter-produced temp files may be non-HTTP. A bare path from an
     // upstream JSON field must never reach InputFile::file().
     let is_local_temp = x_media::is_own_temp_file(std::path::Path::new(url));
     if !crate::send::is_http_url(url) && !is_local_temp {
-        log::warn!("dropping media with a non-URL upstream path");
+        match key {
+            Some(key) => log::warn!("dropping media with a non-URL upstream path for [key={key}]"),
+            None => log::warn!("dropping media with a non-URL upstream path"),
+        }
         return None;
     }
     let media_ref = MediaRef::Source(url.to_string());
@@ -644,10 +655,11 @@ async fn send_fetched_post(
     );
     let format = chat_data.format_for(fetched.site_id);
     let caption = fetched.caption_with(&format);
+    let key = log_key(&fetched.source_url);
     let items: Vec<MediaItemPayload> = fetched
         .media
         .iter()
-        .filter_map(|media| media_to_payload(media, fetched.sensitive))
+        .filter_map(|media| media_to_payload_with_key(media, fetched.sensitive, Some(&key)))
         .collect();
     if items.is_empty() {
         // A post with no sendable media is still a post: send its text through
