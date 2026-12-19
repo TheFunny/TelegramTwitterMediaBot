@@ -56,31 +56,78 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str())
         .ok_or(FetchError::NotFound)?;
-    match fetch(id).await {
-        Ok(tweet) => Ok(tweet.into()),
-        // Syndication withholds NSFW/age-restricted tweets (empty `{}`).
-        // Retry as the logged-in user when TWITTER_AUTH_TOKEN is set; without
-        // the token the withholding is reported as `Sensitive`, so the bot can
-        // answer "age-restricted / needs TWITTER_AUTH_TOKEN" instead of the
-        // misleading "No media found".
-        Err(FetchError::Sensitive) => {
-            if super::auth::enabled() {
-                match super::auth::fetch(id).await {
-                    Ok(tweet) => Ok(tweet.into()),
-                    // Deleted/suspended (tombstoned) and unexpected fallback
-                    // failures keep their own class: the bot reports what
-                    // actually happened rather than "No media found".
-                    Err(e) => {
-                        log::warn!("twitter auth fallback failed for {id}: {e}");
-                        Err(e)
+    fetch_with_fallback(id, super::auth::enabled(), fetch, super::auth::fetch)
+        .await
+        .map(Into::into)
+}
+
+/// Whether a syndication error should fall back to the authenticated GraphQL
+/// `TweetDetail` endpoint when `TWITTER_AUTH_TOKEN` is configured.
+///
+/// `NotFound` stays final — a deleted or invalid tweet will not exist on
+/// GraphQL either, so spending logged-in rate-limit quota on it is wasteful.
+/// Withheld (`Sensitive`), blocked/risk-controlled (`Blocked` / `RiskControl`),
+/// rate-limited, transient, transport, and unexpected-payload errors all fall
+/// back so a syndication outage or 403 block does not break X fetching while
+/// auth is configured.
+fn should_fallback_to_auth(err: &FetchError) -> bool {
+    matches!(
+        err,
+        FetchError::Sensitive
+            | FetchError::Blocked
+            | FetchError::RateLimited { .. }
+            | FetchError::RiskControl { .. }
+            | FetchError::Transient(_)
+            | FetchError::Http(_)
+            | FetchError::Json(_)
+            | FetchError::Site { .. }
+    )
+}
+
+async fn fetch_with_fallback<'a, S, SFut, A, AFut>(
+    id: &'a str,
+    auth_enabled: bool,
+    syndication: S,
+    auth_fetch: A,
+) -> Result<Tweet, FetchError>
+where
+    S: FnOnce(&'a str) -> SFut,
+    SFut: std::future::Future<Output = Result<Tweet, FetchError>>,
+    A: FnOnce(&'a str) -> AFut,
+    AFut: std::future::Future<Output = Result<Tweet, FetchError>>,
+{
+    match syndication(id).await {
+        Ok(tweet) => Ok(tweet),
+        Err(err) if should_fallback_to_auth(&err) => {
+            if auth_enabled {
+                log::debug!(
+                    "twitter syndication failed for {id} ({err}); falling back to auth GraphQL"
+                );
+                match auth_fetch(id).await {
+                    Ok(tweet) => Ok(tweet),
+                    // Preserve auth's own error class (deleted/tombstoned,
+                    // expired token -> Blocked, rate-limited -> retryable).
+                    Err(auth_err) => {
+                        log::warn!(
+                            "twitter auth fallback failed for {id} (syndication: {err}): {auth_err}"
+                        );
+                        Err(auth_err)
                     }
                 }
             } else {
-                log::debug!("tweet {id} is sensitive; set TWITTER_AUTH_TOKEN to fetch NSFW media");
-                Err(FetchError::Sensitive)
+                if matches!(err, FetchError::Sensitive) {
+                    log::debug!(
+                        "tweet {id} is sensitive; set TWITTER_AUTH_TOKEN to fetch NSFW media"
+                    );
+                } else {
+                    log::debug!(
+                        "twitter syndication failed for {id} ({err}); set TWITTER_AUTH_TOKEN to enable GraphQL fallback"
+                    );
+                }
+                Err(err)
             }
         }
-        Err(e) => Err(e),
+        Err(err) => Err(err),
     }
 }
 
@@ -804,6 +851,132 @@ mod tests {
     fn syndication_tweet_body_passes() {
         let raw = fixture(serde_json::json!([]));
         assert!(parse_syndication_body(&raw.to_string()).is_ok());
+    }
+
+    fn sample_tweet(id: &str, text: &str) -> Tweet {
+        Tweet {
+            id: id.to_string(),
+            text: text.to_string(),
+            author: "Author".to_string(),
+            author_id: "author".to_string(),
+            media: Vec::new(),
+            sensitive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_triggers_on_blocked_sensitive_and_transient_when_auth_enabled() {
+        let errors: Vec<(&str, FetchError)> = vec![
+            ("sensitive", FetchError::Sensitive),
+            ("blocked", FetchError::Blocked),
+            (
+                "rate_limited",
+                FetchError::RateLimited {
+                    site: "twitter",
+                    retry_after_secs: 5,
+                },
+            ),
+            (
+                "risk_control",
+                FetchError::RiskControl {
+                    site: "twitter",
+                    code: "403".into(),
+                },
+            ),
+            ("transient", FetchError::Transient("503".into())),
+            (
+                "json",
+                FetchError::Json(
+                    serde_json::from_str::<serde_json::Value>("not json").unwrap_err(),
+                ),
+            ),
+            (
+                "site",
+                FetchError::Site {
+                    site: "twitter",
+                    error: Box::new(std::io::Error::other("bad utf8")),
+                },
+            ),
+        ];
+
+        for (label, err) in errors {
+            assert!(should_fallback_to_auth(&err), "{label} should fall back");
+            let mut auth_called = false;
+            let result = fetch_with_fallback(
+                "42",
+                true,
+                |_| async { Err(err) },
+                |id| {
+                    auth_called = true;
+                    async move { Ok(sample_tweet(id, "from auth")) }
+                },
+            )
+            .await;
+            assert!(auth_called, "{label}: auth fallback was not invoked");
+            let tweet = result.unwrap_or_else(|e| panic!("{label}: unexpected err {e}"));
+            assert_eq!(tweet.text, "from auth", "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_skips_auth_on_not_found_or_success() {
+        let mut auth_called = false;
+        let not_found = fetch_with_fallback(
+            "42",
+            true,
+            |_| async { Err(FetchError::NotFound) },
+            |id| {
+                auth_called = true;
+                async move { Ok(sample_tweet(id, "from auth")) }
+            },
+        )
+        .await;
+        assert!(!auth_called, "NotFound must not invoke auth fallback");
+        assert!(matches!(not_found, Err(FetchError::NotFound)));
+
+        let mut auth_called = false;
+        let ok = fetch_with_fallback(
+            "42",
+            true,
+            |id| async move { Ok(sample_tweet(id, "from syndication")) },
+            |id| {
+                auth_called = true;
+                async move { Ok(sample_tweet(id, "from auth")) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!auth_called, "successful syndication must not invoke auth");
+        assert_eq!(ok.text, "from syndication");
+    }
+
+    #[tokio::test]
+    async fn fallback_preserves_syndication_error_when_auth_disabled_and_auth_error_when_enabled() {
+        let mut auth_called = false;
+        let err = fetch_with_fallback(
+            "42",
+            false,
+            |_| async { Err(FetchError::Blocked) },
+            |id| {
+                auth_called = true;
+                async move { Ok(sample_tweet(id, "from auth")) }
+            },
+        )
+        .await;
+        assert!(!auth_called);
+        assert!(matches!(err, Err(FetchError::Blocked)));
+
+        let err = fetch_with_fallback(
+            "42",
+            true,
+            |_| async { Err(FetchError::Blocked) },
+            |_| async { Err(FetchError::NotFound) },
+        )
+        .await;
+        assert!(
+            matches!(err, Err(FetchError::NotFound)),
+            "auth's own error class should be returned, got {err:?}"
+        );
     }
 
     #[tokio::test]

@@ -82,7 +82,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 |---|---|---|
 | `TELOXIDE_TOKEN` | — | Bot token (required) |
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv refresh token; Pixiv is disabled when unset |
-| `TWITTER_AUTH_TOKEN` | — | Logged-in x.com `auth_token` cookie, used only for NSFW tweets |
+| `TWITTER_AUTH_TOKEN` | — | Logged-in x.com `auth_token` cookie, used for NSFW tweets and as a GraphQL fallback when public syndication is blocked |
 | `BILIBILI_COOKIE` | — | Full Bilibili cookie string (`SESSDATA=…; bili_jct=…`), needed only if egress IP stays risk-controlled (`-352`/412) |
 | `BOT_ADMIN` | — | Comma-separated admin chat IDs for start/stop notices, auth/risk-control alerts, and admin commands |
 | `ALLOWED_USERS` / `ALLOWED_CHATS` | — | Optional comma-separated user/chat ID allowlists; open to all when both are unset, and admins are always allowed |

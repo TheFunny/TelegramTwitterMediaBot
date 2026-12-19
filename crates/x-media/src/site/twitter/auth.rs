@@ -1,12 +1,14 @@
-//! Authenticated fallback for tweets the public syndication endpoint refuses
-//! to serve (NSFW / age-restricted tweets come back as an empty `{}`).
+//! Authenticated fallback for tweets the public syndication endpoint cannot
+//! serve (NSFW / age-restricted withholding, HTTP 403 blocks, rate limits, or
+//! syndication outages).
 //!
-//! Mirrors nazurin's web API client ([`web.py`]) and is used *only* when
-//! syndication reports [`FetchError::Sensitive`]: the private GraphQL
-//! `TweetDetail` endpoint, authenticated with a browser session cookie from
-//! `TWITTER_AUTH_TOKEN` (the `auth_token` cookie value of a logged-in x.com
-//! session). A fresh random `ct0` is generated per call; X checks that the
-//! `x-csrf-token` header matches the cookie, not that it issued the value.
+//! Mirrors nazurin's web API client ([`web.py`]) and is used whenever
+//! syndication fails with a fallback-eligible error (anything other than
+//! [`FetchError::NotFound`]): the private GraphQL `TweetDetail` endpoint,
+//! authenticated with a browser session cookie from `TWITTER_AUTH_TOKEN` (the
+//! `auth_token` cookie value of a logged-in x.com session). A fresh random
+//! `ct0` is generated per call; X checks that the `x-csrf-token` header matches
+//! the cookie, not that it issued the value.
 //!
 //! [`web.py`]: https://github.com/y-young/nazurin/blob/master/nazurin/sites/twitter/api/web.py
 //!
@@ -305,6 +307,15 @@ fn to_syndication_shape(tweet: &Value) -> Option<Value> {
         legacy.get("entities")
     };
     let text = note_text.or_else(|| legacy.get("full_text").cloned());
+    let entities = entities
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let media_details = legacy
+        .pointer("/extended_entities/media")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     Some(json!({
         "id_str": legacy.get("id_str"),
         "text": text,
@@ -314,7 +325,7 @@ fn to_syndication_shape(tweet: &Value) -> Option<Value> {
         },
         "possibly_sensitive": legacy.get("possibly_sensitive"),
         "entities": entities,
-        "mediaDetails": legacy.pointer("/extended_entities/media"),
+        "mediaDetails": media_details,
     }))
 }
 
@@ -573,5 +584,21 @@ mod tests {
             fetched.content,
             "full longform post with link https://example.com/full"
         );
+    }
+
+    #[test]
+    fn parses_graphql_text_only_tweet_without_extended_entities() {
+        let mut tweet = tweet_result();
+        tweet["legacy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extended_entities");
+        tweet["legacy"].as_object_mut().unwrap().remove("entities");
+        tweet["legacy"]["full_text"] = json!("plain text tweet");
+        let shape = to_syndication_shape(&tweet).unwrap();
+        let parsed = Tweet::from_syndication_value(shape).unwrap();
+        let fetched: crate::site::Fetched = parsed.into();
+        assert_eq!(fetched.content, "plain text tweet");
+        assert!(fetched.media.is_empty());
     }
 }
