@@ -1671,16 +1671,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pretty_env_logger"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adaec1cf216bffa4408c0c54050a8588408b293c4a9b0dbd22f442f6191e42ac"
-dependencies = [
- "env_logger",
- "log",
-]
-
-[[package]]
 name = "proc-macro-error-attr2"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3175,6 +3165,7 @@ dependencies = [
  "axum",
  "bytes",
  "dotenvy",
+ "env_logger",
  "fast_image_resize",
  "html-escape",
  "image-webp",
@@ -3182,7 +3173,6 @@ dependencies = [
  "log",
  "parking_lot",
  "png",
- "pretty_env_logger",
  "rand 0.10.5",
  "reqwest",
  "rusqlite",

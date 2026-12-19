@@ -91,7 +91,7 @@ cargo run -p xmedia-bot
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | 正文达到该字符数时用可折叠引用块展示，`0` 关闭 |
 | `DEFAULT_LANGUAGE` | `en` | 未显式设置聊天语言且用户 Telegram 语言不支持时的默认回退语言（可选 `en`、`zh-CN`） |
 | `DATA_DIR` | `data` | SQLite 数据文件 `task_queue.db` 目录 |
-| `RUST_LOG` | `info,hyper_util=warn,reqwest=warn` | 日志级别（排障可用 `info,xmedia_bot=debug,x_media=debug`） |
+| `RUST_LOG` | `info,hyper_util=warn,reqwest=warn,h2=warn,rustls=warn` | 日志级别（排障可直接用 `debug`，底层 HTTP/TLS 库仍默认保持 `warn`，或显式写 `debug,reqwest=debug`） |
 | `TELOXIDE_PROXY` | — | HTTP 代理（如 `http://127.0.0.1:10808`）；**不可留空值**，不用请删除该行；容器内需手动加入 `docker-compose.yml` 并改用 `host.docker.internal` |
 | `LOCAL_USER_ID` | `9001` | 容器内运行用户 UID |
 | `WEBHOOK` | `false` | 设为 `true` 启用 Webhook 模式（默认轮询） |

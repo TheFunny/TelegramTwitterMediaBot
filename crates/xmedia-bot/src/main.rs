@@ -14,6 +14,7 @@ mod db;
 mod handlers;
 mod i18n;
 mod link_cache;
+mod logging;
 mod media_sender;
 mod photo;
 mod queue;
@@ -108,22 +109,7 @@ fn sweep_temp_dir(dir: &std::path::Path, older_than: Duration) -> usize {
 }
 
 fn init_logging() -> String {
-    // Without RUST_LOG nothing at all was logged (env_logger falls back to
-    // `error`), so a deployment that forgot the variable looked like a bot
-    // with no logs; and at `debug` the HTTP client's own lines (hyper_util,
-    // reqwest) outnumbered the bot's by two to one. The timed builder adds
-    // the timestamp the plain `init` omitted, so a line can be compared with
-    // a user's report. An explicit RUST_LOG still wins outright — but a blank
-    // one (`RUST_LOG=` in `.env`, which is not "unset") must not silence the
-    // log the way its absence used to.
-    let filter = std::env::var("RUST_LOG")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "info,hyper_util=warn,reqwest=warn".to_string());
-    pretty_env_logger::formatted_timed_builder()
-        .parse_filters(&filter)
-        .init();
-    filter
+    logging::init()
 }
 
 fn log_effective_config(log_filter: &str) {

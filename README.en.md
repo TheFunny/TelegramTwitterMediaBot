@@ -91,7 +91,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | Collapse post body into a blockquote at or above this character count (`0` disables) |
 | `DEFAULT_LANGUAGE` | `en` | Fallback UI language when neither a per-chat override nor the user's Telegram language matches (`en`, `zh-CN`) |
 | `DATA_DIR` | `data` | Directory for the SQLite database `task_queue.db` |
-| `RUST_LOG` | `info,hyper_util=warn,reqwest=warn` | Log filter (e.g. `info,xmedia_bot=debug,x_media=debug` for debugging) |
+| `RUST_LOG` | `info,hyper_util=warn,reqwest=warn,h2=warn,rustls=warn` | Log filter (`RUST_LOG=debug` keeps noisy HTTP/TLS crates at `warn` unless overridden, e.g. `debug,reqwest=debug`) |
 | `TELOXIDE_PROXY` | — | HTTP proxy (e.g. `http://127.0.0.1:10808`); **never leave blank** (omit when unused); in Docker add it to `docker-compose.yml` using `host.docker.internal` |
 | `LOCAL_USER_ID` | `9001` | UID inside the container |
 | `WEBHOOK` | `false` | Set `true` to enable webhook mode (polling by default) |
