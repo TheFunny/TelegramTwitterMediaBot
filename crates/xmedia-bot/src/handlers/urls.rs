@@ -37,11 +37,14 @@ type SharedFetch<T> = tokio::sync::broadcast::Sender<std::sync::Arc<T>>;
 /// The sharing core, over the caller's own map so the sharing rules can
 /// be tested without a network fetch.
 ///
-/// A caller that finds a live entry subscribes to it and waits; the caller that
-/// created the entry runs `fetch` and publishes the result. Two things keep
-/// that from stranding a request: the entry is removed by a guard (so a
-/// cancelled fetch cannot leave waiters subscribed to a channel nothing will
-/// ever write to), and a waiter whose sharer vanished fetches for itself.
+/// A caller that finds a live entry subscribes *inside* the map lock and waits;
+/// the caller that created the entry runs `fetch`, removes the map entry before
+/// publishing so no late caller can subscribe to a post-send channel, and then
+/// broadcasts the result. Two things keep that from stranding a request or
+/// triggering a thundering herd: the entry is removed by a drop guard (before
+/// the leader's sender closes the channel), and a waiter whose sharer vanished
+/// loops back to compete for leadership so only one surviving waiter re-runs
+/// `fetch`.
 async fn shared_fetch<T, F, Fut>(
     map: &parking_lot::Mutex<HashMap<String, SharedFetch<T>>>,
     key: &str,
@@ -52,40 +55,50 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    let (sender, leader) = {
-        let mut map = map.lock();
-        match map.get(key) {
-            Some(sender) => (sender.clone(), false),
-            None => {
-                let (sender, _) = tokio::sync::broadcast::channel(1);
-                map.insert(key.to_string(), sender.clone());
-                (sender, true)
+    enum Role<T> {
+        Leader(tokio::sync::broadcast::Sender<std::sync::Arc<T>>),
+        Waiter(tokio::sync::broadcast::Receiver<std::sync::Arc<T>>),
+    }
+
+    loop {
+        let role = {
+            let mut map = map.lock();
+            match map.get(key) {
+                Some(sender) => Role::Waiter(sender.subscribe()),
+                None => {
+                    let (sender, _) = tokio::sync::broadcast::channel(1);
+                    map.insert(key.to_string(), sender.clone());
+                    Role::Leader(sender)
+                }
+            }
+        };
+        match role {
+            Role::Waiter(mut receiver) => {
+                if let Ok(shared) = receiver.recv().await {
+                    return shared;
+                }
+                // The leader exited without publishing (cancelled or panicked).
+                // Loop back so the surviving waiters elect a single new leader
+                // instead of every waiter running `fetch` concurrently.
+            }
+            Role::Leader(sender) => {
+                // Declared *after* `sender` so on cancellation/unwind `guard`
+                // drops first, removing `key` from `map` before `sender` drops
+                // and wakes waiters — ensuring waiters see an empty slot.
+                let guard = InFlightFetch { map, key };
+                let outcome = std::sync::Arc::new(fetch().await);
+                // Remove from `map` *before* `sender.send`: every waiter that
+                // saw this entry already subscribed inside `map.lock()`, so it
+                // is guaranteed to receive `outcome`; any caller arriving after
+                // sees an empty slot instead of a post-send channel.
+                drop(guard);
+                // No receiver is the common case, not an error: a lone caller
+                // has nobody to publish to.
+                let _ = sender.send(std::sync::Arc::clone(&outcome));
+                return outcome;
             }
         }
-    };
-    if !leader {
-        // `Err` means the entry is gone without a value: the sharer was
-        // cancelled, or it finished just as this caller subscribed (the
-        // message predates the subscription). Fetch for ourselves instead of
-        // failing a link that is perfectly fetchable.
-        let mut receiver = sender.subscribe();
-        // The sender clone taken from the map is dropped first: held, it would
-        // keep the channel open past the sharer's exit (a broadcast channel
-        // closes when *all* senders are gone), and `recv` would wait forever
-        // instead of reporting that the sharer vanished.
-        drop(sender);
-        match receiver.recv().await {
-            Ok(shared) => return shared,
-            Err(_) => return std::sync::Arc::new(fetch().await),
-        }
     }
-    // Removes the entry on every exit path, cancellation included.
-    let _guard = InFlightFetch { map, key };
-    let outcome = std::sync::Arc::new(fetch().await);
-    // No receiver is the common case, not an error: a lone caller has nobody
-    // to publish to.
-    let _ = sender.send(std::sync::Arc::clone(&outcome));
-    outcome
 }
 
 /// Drops the in-flight entry it was created for, however the fetch ends.
@@ -1203,6 +1216,78 @@ mod tests {
         })
         .await;
         assert_eq!(*value, 5);
+        assert!(map.lock().is_empty());
+    }
+
+    /// When a leader is cancelled while multiple waiters are subscribed, the
+    /// surviving waiters re-elect a *single* new leader instead of all running
+    /// `fetch` concurrently (no thundering herd).
+    #[tokio::test]
+    async fn cancelled_leader_elects_single_replacement_without_thundering_herd() {
+        let map: std::sync::Arc<parking_lot::Mutex<HashMap<String, SharedFetch<u32>>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader_started = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let leader = {
+            let map = std::sync::Arc::clone(&map);
+            let calls = std::sync::Arc::clone(&calls);
+            let leader_started = std::sync::Arc::clone(&leader_started);
+            tokio::spawn(async move {
+                shared_fetch(&map, "twitter:1", || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    leader_started.notify_one();
+                    std::future::pending::<()>().await;
+                    0u32
+                })
+                .await
+            })
+        };
+        leader_started.notified().await;
+
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let map = std::sync::Arc::clone(&map);
+            let calls = std::sync::Arc::clone(&calls);
+            waiters.push(tokio::spawn(async move {
+                shared_fetch(&map, "twitter:1", || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    42u32
+                })
+                .await
+            }));
+        }
+
+        // Wait deterministically until all 3 waiters have subscribed to the
+        // initial leader inside the lock.
+        loop {
+            let count = map
+                .lock()
+                .get("twitter:1")
+                .map(|sender| sender.receiver_count())
+                .unwrap_or(0);
+            if count == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        leader.abort();
+        let _ = leader.await;
+
+        let mut results = Vec::new();
+        for waiter in waiters {
+            results.push(waiter.await.unwrap());
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "1 cancelled leader + 1 newly elected leader (not 1 + 3)"
+        );
+        assert!(results.iter().all(|v| **v == 42));
+        assert!(std::sync::Arc::ptr_eq(&results[0], &results[1]));
+        assert!(std::sync::Arc::ptr_eq(&results[0], &results[2]));
         assert!(map.lock().is_empty());
     }
 
