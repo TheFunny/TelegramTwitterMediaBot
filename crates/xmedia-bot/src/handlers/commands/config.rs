@@ -403,7 +403,7 @@ pub(super) async fn handle_set_template(
                 )
             } else {
                 let template = html_escape::encode_text(reply_text);
-                if template.chars().count() > MAX_TEMPLATE_BODY_CHARS {
+                if template.encode_utf16().count() > MAX_TEMPLATE_BODY_CHARS {
                     crate::tr!(
                         locale,
                         "template.body_too_long",

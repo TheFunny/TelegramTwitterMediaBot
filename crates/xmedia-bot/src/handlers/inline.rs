@@ -1,11 +1,10 @@
 //! Inline query handling with a keystroke debounce: only a query stable for
-//! [`INLINE_DEBOUNCE`] triggers a fetch, and repeats are served by Telegram's
-//! inline cache instead of re-fetching.
+//! [`super::inline_debounce::INLINE_DEBOUNCE`] triggers a fetch, and repeats
+//! are served by Telegram's inline cache instead of re-fetching.
 
+use super::inline_debounce::{INLINE_CACHE_SECS, INLINE_DEBOUNCE, INLINE_DEBOUNCE_STATE};
 use crate::ctx::AppContext;
 use crate::link_cache::{CachedMediaKind, CachedPost};
-use std::collections::HashMap;
-use std::sync::LazyLock;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{
@@ -14,159 +13,6 @@ use teloxide::types::{
     InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InlineQueryResultVideo, ParseMode,
 };
 use x_media::media::Media;
-
-/// Debounce window for inline queries: Telegram fires an inline query on
-/// every keystroke, and each prefix of a pasted URL (e.g. `.../status/12`,
-/// `.../status/123`, ...) already matches the site patterns. Without a
-/// debounce every keystroke triggers a fetch (3 attempts!) of a half-typed
-/// post id. Only answer once the query has been stable for this long.
-const INLINE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
-
-/// Cache window Telegram holds non-empty inline results for.
-const INLINE_CACHE_SECS: u32 = 300;
-
-/// How long a debounce entry is worth keeping: the window Telegram caches a
-/// non-empty inline answer for (`answer_inline_query` asks for
-/// [`INLINE_CACHE_SECS`]). Past it a repeat is sent to the bot again and has to
-/// be answered fresh, so the entry would only suppress a fetch the user is
-/// waiting for.
-const INLINE_STATE_TTL: std::time::Duration =
-    std::time::Duration::from_secs(INLINE_CACHE_SECS as u64);
-
-/// Last seen inline query per user and whether it was already answered.
-/// Guards the debounce timer: a repeat of an answered query is served by
-/// Telegram's inline cache (see `cache_time`), not by another fetch. Keyed by
-/// user id — a single shared slot would let one user's typing burst (or a
-/// different user's query) cancel another user's pending answer.
-struct InlineDebounceState {
-    query: String,
-    generation: u64,
-    answered: bool,
-    last_seen: std::time::Instant,
-    pending_task: Option<tokio::task::AbortHandle>,
-}
-
-impl Drop for InlineDebounceState {
-    fn drop(&mut self) {
-        if let Some(handle) = self.pending_task.take() {
-            handle.abort();
-        }
-    }
-}
-
-#[derive(Default)]
-struct DebounceStates {
-    entries: HashMap<u64, InlineDebounceState>,
-    generation: u64,
-}
-
-impl DebounceStates {
-    /// Records `query` as the user's newest query. Returns false when it is a
-    /// live repeat whose non-empty answer already went out (Telegram's inline
-    /// cache serves it; re-fetching would only hit the source site again).
-    fn note(&mut self, user_id: u64, query: &str) -> (bool, u64) {
-        self.note_at(user_id, query, std::time::Instant::now())
-    }
-
-    fn note_at(&mut self, user_id: u64, query: &str, now: std::time::Instant) -> (bool, u64) {
-        if let Some(prev) = self.entries.get(&user_id)
-            && prev.query == query
-            && prev.answered
-            && now.saturating_duration_since(prev.last_seen) < INLINE_STATE_TTL
-        {
-            return (false, prev.generation);
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self.entries.insert(
-            user_id,
-            InlineDebounceState {
-                query: query.to_string(),
-                generation,
-                answered: false,
-                last_seen: now,
-                pending_task: None,
-            },
-        );
-        (true, generation)
-    }
-
-    /// Associates a spawned debounce sleep task with `(user_id, generation)` so
-    /// a newer keystroke, cache hit, or idle prune aborts it immediately instead
-    /// of keeping superseded sleep tasks alive until [`INLINE_DEBOUNCE`] elapses.
-    /// If the entry was already replaced or cancelled before the handle could be
-    /// attached, the handle is aborted immediately.
-    fn attach_handle(&mut self, user_id: u64, generation: u64, handle: tokio::task::AbortHandle) {
-        let Some(state) = self.entries.get_mut(&user_id) else {
-            handle.abort();
-            return;
-        };
-        if state.generation != generation {
-            handle.abort();
-            return;
-        }
-        // If `claim` already ran for this generation, let the in-flight answer
-        // finish rather than storing a handle that a later keystroke would abort.
-        if !state.answered
-            && let Some(prev) = state.pending_task.replace(handle)
-        {
-            prev.abort();
-        }
-    }
-
-    /// Cancels any pending or remembered debounce state for `user_id` so an
-    /// earlier prefix's sleep task cannot claim and overwrite a direct hit.
-    fn cancel(&mut self, user_id: u64) {
-        self.generation = self.generation.wrapping_add(1);
-        self.entries.remove(&user_id);
-    }
-
-    /// Drops entries no query has touched for `idle_for`. Split from the clock
-    /// so the boundary is testable without ageing a monotonic instant.
-    fn prune_idle_at(&mut self, now: std::time::Instant, idle_for: std::time::Duration) -> usize {
-        let before = self.entries.len();
-        self.entries
-            .retain(|_, state| now.saturating_duration_since(state.last_seen) < idle_for);
-        before - self.entries.len()
-    }
-    fn claim(&mut self, user_id: u64, query: &str, generation: u64) -> bool {
-        let Some(state) = self.entries.get_mut(&user_id) else {
-            return false;
-        };
-        if state.query != query || state.generation != generation || state.answered {
-            return false;
-        }
-        state.answered = true;
-        state.pending_task = None;
-        state.last_seen = std::time::Instant::now();
-        true
-    }
-
-    fn release(&mut self, user_id: u64, query: &str, generation: u64) {
-        if let Some(state) = self.entries.get_mut(&user_id)
-            && state.query == query
-            && state.generation == generation
-        {
-            state.answered = false;
-            state.last_seen = std::time::Instant::now();
-        }
-    }
-}
-
-/// Drops debounce entries idle for [`INLINE_STATE_TTL`]; the 300 s sweep calls
-/// this next to the rate limiter's prune. Returns how many were dropped.
-pub(crate) fn prune_idle_states() -> usize {
-    INLINE_DEBOUNCE_STATE
-        .lock()
-        .prune_idle_at(std::time::Instant::now(), INLINE_STATE_TTL)
-}
-
-pub(crate) fn state_count() -> usize {
-    INLINE_DEBOUNCE_STATE.lock().entries.len()
-}
-
-static INLINE_DEBOUNCE_STATE: LazyLock<parking_lot::Mutex<DebounceStates>> =
-    LazyLock::new(|| parking_lot::Mutex::new(DebounceStates::default()));
 
 pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
     let ctx = AppContext::from_statics(&bot);
@@ -179,13 +25,12 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
     }
     let user_id = query.from.id.0;
     let trimmed = query.query.trim();
-    if trimmed.is_empty() {
+    let Some(key) = (!trimmed.is_empty())
+        .then(|| x_media::site::cache_key(trimmed))
+        .flatten()
+    else {
         INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
-        return answer_inline_query(&ctx, query).await.map(|_| ());
-    }
-    let Some(key) = x_media::site::cache_key(trimmed) else {
-        INLINE_DEBOUNCE_STATE.lock().cancel(user_id);
-        return answer_inline_query(&ctx, query).await.map(|_| ());
+        return answer(ctx.sender, query.id, Vec::new()).await;
     };
     // Link-cache hits require no remote fetch: answer immediately without
     // debounce suppression and cancel any older typing-prefix sleep task.
@@ -316,30 +161,34 @@ async fn answer_inline_query(
         }
         Ok(None) => {
             log::debug!("inline: no site match for [key={key}] user={uid}");
-            if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
-                log::error!(
-                    "inline empty answer failed for [key={key}]: {}",
-                    super::log_escape(&e.to_string())
-                );
-                return Err(e);
-            }
-            Ok(false)
+            answer_empty(ctx.sender, query.id, &key).await
         }
         Err(err) => {
+            let err_text = err.to_string();
+            let site = key.split(':').next().unwrap_or("unknown");
+            crate::telemetry::record_fetch_error(site, &err_text);
             log::warn!(
                 "inline fetch failed for [key={key}] user={uid}: {}",
-                super::log_escape(&err.to_string())
+                super::log_escape(&err_text)
             );
-            if let Err(e) = answer(ctx.sender, query.id, Vec::new()).await {
-                log::error!(
-                    "inline empty answer failed for [key={key}]: {}",
-                    super::log_escape(&e.to_string())
-                );
-                return Err(e);
-            }
-            Ok(false)
+            answer_empty(ctx.sender, query.id, &key).await
         }
     }
+}
+
+async fn answer_empty(
+    sender: &dyn crate::media_sender::MediaSender,
+    id: teloxide::types::InlineQueryId,
+    key: &str,
+) -> Result<bool, RequestError> {
+    if let Err(e) = answer(sender, id, Vec::new()).await {
+        log::error!(
+            "inline empty answer failed for [key={key}]: {}",
+            super::log_escape(&e.to_string())
+        );
+        return Err(e);
+    }
+    Ok(false)
 }
 
 fn cap_inline_title(s: &str) -> String {
@@ -600,14 +449,11 @@ async fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::{DebounceStates, INLINE_STATE_TTL, answer_inline_query, cached_inline_results};
+    use super::{answer_inline_query, cached_inline_results};
     use crate::ctx::test_support::{TestStores, api_error, cached_photo};
     use crate::link_cache::{CachedMedia, CachedMediaKind};
     use crate::media_sender::test_support::MockSender;
     use teloxide::types::InlineQuery;
-
-    const URL_A: &str = "https://x.com/a/status/1";
-    const URL_B: &str = "https://x.com/b/status/2";
 
     fn inline_query(url: &str) -> InlineQuery {
         serde_json::from_value(serde_json::json!({
@@ -745,70 +591,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sender.inline_answers()[0].len(), 50);
-    }
-
-    #[test]
-    fn debounce_state_is_per_user() {
-        let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        assert!(states.note(2, URL_B).0);
-        let (_, generation_a) = states.note(1, URL_A);
-        let (_, generation_b) = states.note(2, URL_B);
-        assert!(states.claim(1, URL_A, generation_a));
-        assert!(states.claim(2, URL_B, generation_b));
-    }
-
-    #[test]
-    fn answered_query_is_suppressed_per_user_only() {
-        let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        let (_, generation) = states.note(1, URL_A);
-        assert!(states.claim(1, URL_A, generation));
-        assert!(!states.note(1, URL_A).0);
-        assert!(states.note(2, URL_A).0);
-        let (_, generation) = states.note(2, URL_A);
-        assert!(states.claim(2, URL_A, generation));
-    }
-
-    #[test]
-    fn idle_states_are_pruned_and_live_ones_kept() {
-        let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        let first = states.entries[&1].last_seen;
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        assert!(states.note(2, URL_B).0);
-
-        assert_eq!(
-            states.prune_idle_at(first + INLINE_STATE_TTL, INLINE_STATE_TTL),
-            1
-        );
-        assert!(!states.entries.contains_key(&1));
-        assert!(states.entries.contains_key(&2));
-        assert!(states.note(1, URL_A).0);
-    }
-
-    #[test]
-    fn stale_same_query_generation_cannot_claim_after_a_b_a() {
-        let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        assert!(states.note(1, URL_B).0);
-        let (_, stale_generation) = states.note(1, URL_A);
-        let (_, current_generation) = states.note(1, URL_A);
-        assert_ne!(stale_generation, current_generation);
-        assert!(!states.claim(1, URL_A, stale_generation));
-        assert!(states.claim(1, URL_A, current_generation));
-    }
-
-    #[test]
-    fn newer_query_supersedes_and_failed_answer_is_released() {
-        let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        let (_, generation_a) = states.note(1, URL_B);
-        assert!(!states.claim(1, URL_A, generation_a));
-        let (_, generation_b) = states.note(1, URL_B);
-        assert!(states.claim(1, URL_B, generation_b));
-        states.release(1, URL_B, generation_b);
-        assert!(states.claim(1, URL_B, generation_b));
     }
 
     #[tokio::test]
@@ -957,76 +739,5 @@ mod tests {
             vec![Vec::new(), vec!["cached_photo:AgAC-pixiv".to_string()]]
         );
         assert_eq!(sender.inline_cache_times(), vec![0, 300]);
-    }
-
-    #[test]
-    fn debounce_expires_in_note_and_cancel_invalidates_pending_generation() {
-        let mut states = DebounceStates::default();
-        let (should_answer, generation) = states.note(1, URL_A);
-        assert!(should_answer);
-        assert!(states.claim(1, URL_A, generation));
-        let claimed_at = states.entries[&1].last_seen;
-
-        // Still inside TTL -> suppressed.
-        assert!(
-            !states
-                .note_at(1, URL_A, claimed_at + std::time::Duration::from_secs(10))
-                .0
-        );
-        // Past TTL without running prune_idle_at -> allowed again.
-        assert!(states.note_at(1, URL_A, claimed_at + INLINE_STATE_TTL).0);
-
-        // cancel invalidates a pending un-claimed generation.
-        let (should_answer, pending_gen) = states.note(1, URL_B);
-        assert!(should_answer);
-        states.cancel(1);
-        assert!(!states.claim(1, URL_B, pending_gen));
-    }
-
-    #[tokio::test]
-    async fn superseded_and_cancelled_debounce_tasks_are_aborted_immediately() {
-        let mut states = DebounceStates::default();
-
-        // 1. A newer query for the same user aborts the earlier sleeping task.
-        let (_, gen_a) = states.note(1, URL_A);
-        let task_a = tokio::spawn(std::future::pending::<()>());
-        states.attach_handle(1, gen_a, task_a.abort_handle());
-
-        let (_, gen_b) = states.note(1, URL_B);
-        assert!(
-            task_a.await.unwrap_err().is_cancelled(),
-            "replacing a pending entry must abort the old sleep task"
-        );
-
-        // 2. Attaching a stale generation handle aborts it immediately.
-        let stale_task = tokio::spawn(std::future::pending::<()>());
-        states.attach_handle(1, gen_a, stale_task.abort_handle());
-        assert!(
-            stale_task.await.unwrap_err().is_cancelled(),
-            "stale handle arriving after supersession must be aborted"
-        );
-
-        // 3. `cancel` aborts the user's current sleeping task.
-        let task_b = tokio::spawn(std::future::pending::<()>());
-        states.attach_handle(1, gen_b, task_b.abort_handle());
-        states.cancel(1);
-        assert!(
-            task_b.await.unwrap_err().is_cancelled(),
-            "cancel must abort the pending sleep task"
-        );
-
-        // 4. Once claimed, the task is no longer aborted by a subsequent note.
-        let (_, gen_c) = states.note(1, URL_A);
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let claimed_task = tokio::spawn(async move {
-            let _ = rx.await;
-        });
-        states.attach_handle(1, gen_c, claimed_task.abort_handle());
-        assert!(states.claim(1, URL_A, gen_c));
-        let _ = states.note(1, URL_B);
-        tx.send(()).unwrap();
-        claimed_task
-            .await
-            .expect("a claimed in-flight answer must not be aborted by a newer keystroke");
     }
 }

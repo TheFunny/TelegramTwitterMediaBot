@@ -11,6 +11,7 @@ mod chat_action;
 mod commands;
 mod extract;
 mod inline;
+mod inline_debounce;
 mod repair;
 mod singleflight;
 mod statics;
@@ -20,7 +21,7 @@ mod urls;
 pub use callback::callback_query_handler;
 pub use commands::register_commands;
 pub use inline::inline_query_handler;
-pub(crate) use inline::{prune_idle_states, state_count as inline_state_count};
+pub(crate) use inline_debounce::{prune_idle_states, state_count as inline_state_count};
 pub(crate) use repair::{repair_lost_local_media, run_bounded};
 /// The resolved `$DATA_DIR/task_queue.db` path, for the startup config line.
 pub(crate) use statics::db_path;
@@ -182,6 +183,31 @@ async fn apply_caption_edit(
     }
 }
 
+/// Loads the chat's settings and a live edit-before-forward prompt, lazily
+/// dropping an expired record if it has aged past `edit_message_ttl`. Shared by
+/// reply-to-prompt edits and template-button callbacks so both enforce the exact
+/// same expiry semantics.
+pub(super) async fn load_live_prompt(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    prompt_message_id: i64,
+) -> (crate::state::ChatData, Option<crate::state::EditMessage>) {
+    let chat_data = ctx.chat_store.get(chat_id).await;
+    let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
+        return (chat_data, None);
+    };
+    if edit.is_expired(crate::db::unix_now(), ctx.config.edit_message_ttl) {
+        let _ = ctx
+            .chat_store
+            .update(chat_id, |data| {
+                data.edit_message.remove(&prompt_message_id);
+            })
+            .await;
+        return (chat_data, None);
+    }
+    (chat_data, Some(edit))
+}
+
 /// Edit-before-forward: a reply to the prompt swaps the caption of the first
 /// forwarded message. Returns true when the message was consumed as an edit.
 /// Body of [`message_handler`]'s edit branch, without teloxide update types so
@@ -193,23 +219,10 @@ async fn edit_message_handler(
     text: &str,
     user_lang: Option<&str>,
 ) -> bool {
-    let chat_data = ctx.chat_store.get(chat_id).await;
-    let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
-    let Some(edit) = chat_data.edit_message.get(&reply_to_message_id) else {
+    let (chat_data, Some(edit)) = load_live_prompt(ctx, chat_id, reply_to_message_id).await else {
         return false;
     };
-    // Lazy expiry, the same rule a button press gets: a record past the TTL
-    // (not yet swept) is dropped and the reply falls through to the normal
-    // message flow instead of rewriting a caption from a dead prompt.
-    if edit.is_expired(crate::db::unix_now(), ctx.config.edit_message_ttl) {
-        let _ = ctx
-            .chat_store
-            .update(chat_id, |data| {
-                data.edit_message.remove(&reply_to_message_id);
-            })
-            .await;
-        return false;
-    }
+    let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
     let Some(first_forward_id) = edit.forward_message_ids.first() else {
         return false;
     };

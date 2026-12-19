@@ -203,6 +203,156 @@ async fn handle_skip(
         .await;
 }
 
+struct ForwardOutcome {
+    answer: String,
+    settled: bool,
+    succeeded_cleanly: bool,
+}
+
+async fn run_forward_with_early_ack(
+    ctx: &AppContext<'_>,
+    callback_query_id: &CallbackQueryId,
+    forward_task: &Task,
+    locale: Locale,
+) -> (Result<(), send::SendError>, bool) {
+    let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, forward_task));
+    tokio::select! {
+        res = &mut forward_fut => (res, false),
+        () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id.clone(),
+                    Some(crate::tr!(locale, "callback.forwarding")),
+                )
+                .await;
+            (forward_fut.await, true)
+        }
+    }
+}
+
+async fn classify_forward_outcome(
+    ctx: &AppContext<'_>,
+    result: Result<(), send::SendError>,
+    chat_id: i64,
+    channel_id: i64,
+    key: &str,
+    message_count: usize,
+    locale: Locale,
+) -> ForwardOutcome {
+    match result {
+        Ok(()) => {
+            log::info!(
+                "forwarded {message_count} message(s) chat={chat_id} channel={channel_id} [key={key}]"
+            );
+            ForwardOutcome {
+                answer: crate::tr!(locale, "callback.forwarded"),
+                settled: true,
+                succeeded_cleanly: true,
+            }
+        }
+        Err(send::SendError::Retryable {
+            delay_seconds,
+            task,
+        }) => {
+            let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
+            if queued {
+                log::warn!(
+                    "forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
+                );
+                ForwardOutcome {
+                    answer: crate::tr!(locale, "callback.forward_retry_queued"),
+                    settled: true,
+                    succeeded_cleanly: false,
+                }
+            } else {
+                log::error!(
+                    "forward retry could not be queued chat={chat_id} channel={channel_id} [key={key}]"
+                );
+                ForwardOutcome {
+                    answer: crate::tr!(locale, "callback.forward_retry_failed"),
+                    settled: true,
+                    succeeded_cleanly: false,
+                }
+            }
+        }
+        Err(send::SendError::Permanent { message, task }) => {
+            log::error!(
+                "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
+                super::log_escape(&message)
+            );
+            // `forward_offset` is where the failed batch began, so a non-zero
+            // offset means earlier messages already reached the channel.
+            let partial = matches!(
+                *task,
+                Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
+            );
+            let answer = if partial {
+                crate::tr!(locale, "callback.forward_failed_partway", reason = message)
+            } else {
+                crate::tr!(locale, "callback.forward_failed", reason = message)
+            };
+            ForwardOutcome {
+                answer,
+                settled: partial,
+                succeeded_cleanly: false,
+            }
+        }
+    }
+}
+
+async fn settle_forward_prompt(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    edit: EditMessage,
+    outcome: ForwardOutcome,
+    acked_early: bool,
+) {
+    let mut restored = false;
+    if !outcome.settled {
+        // Nothing was copied yet; restore the prompt so the user can retry,
+        // unless edit-before-forward or the forward channel was disabled while
+        // the copy was in flight (which cleared pending prompts).
+        if let Ok((did_restore, true)) = ctx
+            .chat_store
+            .update(chat_id, |data| {
+                if data.edit_before_forward && data.forward_channel_id.is_some() {
+                    data.edit_message.entry(prompt_message_id).or_insert(edit);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await
+        {
+            restored = did_restore;
+        }
+    }
+    let prompt_closed = outcome.settled || !restored;
+    if prompt_closed {
+        let _ = ctx
+            .sender
+            .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
+            .await;
+    }
+    if !acked_early {
+        let _ = ctx
+            .sender
+            .answer_callback_query(callback_query_id, Some(outcome.answer))
+            .await;
+    } else if !outcome.succeeded_cleanly {
+        send::notify_failure(
+            ctx.sender,
+            Some(chat_id),
+            (!prompt_closed).then_some(prompt_message_id),
+            &outcome.answer,
+        )
+        .await;
+    }
+}
+
 async fn handle_forward(
     ctx: &AppContext<'_>,
     callback_query_id: CallbackQueryId,
@@ -236,115 +386,28 @@ async fn handle_forward(
         notify_message_id: Some(prompt_message_id),
         locale: Some(locale),
     };
-    let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, &forward_task));
-    let mut acked_early = false;
-    let result = tokio::select! {
-        res = &mut forward_fut => res,
-        () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
-            acked_early = true;
-            let _ = ctx
-                .sender
-                .answer_callback_query(
-                    callback_query_id.clone(),
-                    Some(crate::tr!(locale, "callback.forwarding")),
-                )
-                .await;
-            forward_fut.await
-        }
-    };
-    let (answer, settled, succeeded_cleanly) = match result {
-        Ok(()) => {
-            log::info!(
-                "forwarded {} message(s) chat={chat_id} channel={channel_id} [key={key}]",
-                edit.forward_message_ids.len()
-            );
-            (crate::tr!(locale, "callback.forwarded"), true, true)
-        }
-        Err(send::SendError::Retryable {
-            delay_seconds,
-            task,
-        }) => {
-            let queued = send::enqueue_retry(ctx.task_queue, &task, delay_seconds).await;
-            if queued {
-                log::warn!(
-                    "forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
-                );
-                (
-                    crate::tr!(locale, "callback.forward_retry_queued"),
-                    true,
-                    false,
-                )
-            } else {
-                log::error!(
-                    "forward retry could not be queued chat={chat_id} channel={channel_id} [key={key}]"
-                );
-                (
-                    crate::tr!(locale, "callback.forward_retry_failed"),
-                    true,
-                    false,
-                )
-            }
-        }
-        Err(send::SendError::Permanent { message, task }) => {
-            log::error!(
-                "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
-                super::log_escape(&message)
-            );
-            // `forward_offset` is where the failed batch began, so a non-zero
-            // offset means earlier messages already reached the channel.
-            let partial = matches!(
-                *task,
-                Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
-            );
-            let answer = if partial {
-                crate::tr!(locale, "callback.forward_failed_partway", reason = message)
-            } else {
-                crate::tr!(locale, "callback.forward_failed", reason = message)
-            };
-            (answer, partial, false)
-        }
-    };
-    let mut restored = false;
-    if !settled {
-        // Nothing was copied yet; restore the prompt so the user can retry,
-        // unless edit-before-forward or the forward channel was disabled while
-        // the copy was in flight (which cleared pending prompts).
-        if let Ok((did_restore, true)) = ctx
-            .chat_store
-            .update(chat_id, |data| {
-                if data.edit_before_forward && data.forward_channel_id.is_some() {
-                    data.edit_message.entry(prompt_message_id).or_insert(edit);
-                    true
-                } else {
-                    false
-                }
-            })
-            .await
-        {
-            restored = did_restore;
-        }
-    }
-    let prompt_closed = settled || !restored;
-    if prompt_closed {
-        let _ = ctx
-            .sender
-            .delete_message(ChatId(chat_id), MessageId(prompt_message_id as i32))
-            .await;
-    }
-    if !acked_early {
-        let _ = ctx
-            .sender
-            .answer_callback_query(callback_query_id, Some(answer))
-            .await;
-    } else if !succeeded_cleanly {
-        send::notify_failure(
-            ctx.sender,
-            Some(chat_id),
-            (!prompt_closed).then_some(prompt_message_id),
-            &answer,
-        )
-        .await;
-    }
+    let (result, acked_early) =
+        run_forward_with_early_ack(ctx, &callback_query_id, &forward_task, locale).await;
+    let outcome = classify_forward_outcome(
+        ctx,
+        result,
+        chat_id,
+        channel_id,
+        &key,
+        edit.forward_message_ids.len(),
+        locale,
+    )
+    .await;
+    settle_forward_prompt(
+        ctx,
+        callback_query_id,
+        chat_id,
+        prompt_message_id,
+        edit,
+        outcome,
+        acked_early,
+    )
+    .await;
 }
 
 async fn handle_template(
@@ -355,10 +418,10 @@ async fn handle_template(
     name: &str,
     user_lang: Option<&str>,
 ) {
-    let chat_data = ctx.chat_store.get(chat_id).await;
+    let (chat_data, edit) = super::load_live_prompt(ctx, chat_id, prompt_message_id).await;
     let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
-    let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
-        log::debug!("callback from {chat_id}: no edit record for prompt {prompt_message_id}");
+    let Some(edit) = edit else {
+        log::debug!("callback from {chat_id}: no live edit record for prompt {prompt_message_id}");
         let _ = ctx
             .sender
             .answer_callback_query(
@@ -368,23 +431,6 @@ async fn handle_template(
             .await;
         return;
     };
-    // Lazy expiry: a stale record (past the TTL, not yet swept) is dropped.
-    if edit.is_expired(unix_now(), ctx.config.edit_message_ttl) {
-        let _ = ctx
-            .chat_store
-            .update(chat_id, |data| {
-                data.edit_message.remove(&prompt_message_id);
-            })
-            .await;
-        let _ = ctx
-            .sender
-            .answer_callback_query(
-                callback_query_id,
-                Some(crate::tr!(locale, "callback.expired")),
-            )
-            .await;
-        return;
-    }
 
     let key = super::log_key(&edit.url);
     log::debug!(

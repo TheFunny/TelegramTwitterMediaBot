@@ -3,8 +3,8 @@
 
 use super::{is_bot_admin, reply_to_cmd, supported_sites_list};
 use crate::ctx::AppContext;
-use crate::handlers::log_key;
-use crate::handlers::urls::{PostSend, url_media};
+use crate::handlers::singleflight::fetch_shared;
+use crate::handlers::urls::{PostSend, url_media_with_cache};
 use crate::i18n::Locale;
 use std::sync::{Arc, LazyLock};
 use teloxide::RequestError;
@@ -45,7 +45,7 @@ pub(super) async fn handle_test(
     if url.is_empty() {
         return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.test_usage")).await;
     }
-    if x_media::site::cache_key(url).is_none() {
+    let Some(key) = x_media::site::cache_key(url) else {
         return reply_to_cmd(
             ctx,
             message,
@@ -56,34 +56,37 @@ pub(super) async fn handle_test(
             ),
         )
         .await;
-    }
-    if !crate::handlers::check_user_fetch_limit(
-        ctx,
-        message.chat.id.0,
-        message.id,
-        message.from.as_ref().map(|u| u.id.0 as i64),
-        locale,
-    )
-    .await
+    };
+    let cached = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
+    if cached.is_none()
+        && !crate::handlers::check_user_fetch_limit(
+            ctx,
+            message.chat.id.0,
+            message.id,
+            message.from.as_ref().map(|u| u.id.0 as i64),
+            locale,
+        )
+        .await
     {
         return Ok(());
     }
     let _command_fetch = acquire_command_fetch_slot().await;
     let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
     log::info!(
-        "test: sending [key={}] chat={} user={user_id}",
-        log_key(url),
+        "test: sending [key={key}] chat={} user={user_id}",
         message.chat.id.0
     );
     let user_lang = message
         .from
         .as_ref()
         .and_then(|u| u.language_code.as_deref());
-    url_media(
+    url_media_with_cache(
         ctx,
         message.chat.id.0,
         message.id.0 as i64,
         url,
+        Some(key),
+        cached,
         PostSend::Suppressed,
         user_lang,
     )
@@ -115,12 +118,14 @@ pub(super) async fn handle_debug(
     }
     let _command_fetch = acquire_command_fetch_slot().await;
     let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
-    let key = log_key(url);
+    let cache_key = x_media::site::cache_key(url);
+    let key = cache_key.as_deref().unwrap_or("<unsupported>");
     log::info!(
         "debug: parsing [key={key}] chat={} user={user_id}",
         message.chat.id.0
     );
-    match x_media::site::fetch(url).await {
+    let outcome = fetch_shared(url, cache_key.as_deref()).await;
+    match &*outcome {
         Ok(None) => {
             reply_to_cmd(
                 ctx,
@@ -134,10 +139,16 @@ pub(super) async fn handle_debug(
             .await?;
         }
         Err(e) => {
+            let err_text = e.to_string();
+            let site = cache_key
+                .as_deref()
+                .and_then(|k| k.split(':').next())
+                .unwrap_or("unknown");
+            crate::telemetry::record_fetch_error(site, &err_text);
             log::warn!(
                 "debug: fetch failed for [key={key}] chat={}: {}",
                 message.chat.id.0,
-                crate::handlers::log_escape(&e.to_string())
+                crate::handlers::log_escape(&err_text)
             );
             reply_to_cmd(
                 ctx,
@@ -153,7 +164,7 @@ pub(super) async fn handle_debug(
                 .await
                 .format_for(fetched.site_id);
             let caption = crate::send::render_fetched_caption(
-                &fetched,
+                fetched,
                 &format,
                 ctx.config.caption_quote_text_chars,
             );

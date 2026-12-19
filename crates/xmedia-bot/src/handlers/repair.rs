@@ -72,10 +72,16 @@ async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetc
         Ok(Some(fetched)) => fetched,
         Ok(None) => return None,
         Err(e) => {
+            let err_text = e.to_string();
+            let site = key
+                .as_deref()
+                .and_then(|k| k.split(':').next())
+                .unwrap_or("unknown");
+            crate::telemetry::record_fetch_error(site, &err_text);
             log::debug!(
                 "startup repair: refetch error for [key={}] chat={chat_id}: {}",
                 log_key(url),
-                super::log_escape(&e.to_string())
+                super::log_escape(&err_text)
             );
             return None;
         }

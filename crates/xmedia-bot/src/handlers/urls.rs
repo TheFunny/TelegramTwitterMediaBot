@@ -276,11 +276,39 @@ fn build_send_task(
 /// an action indicator after ~5s, while a fetch (ugoira encode, HLS remux) plus
 /// a download-and-reupload fallback routinely takes longer — without the
 /// refresh the chat shows nothing and the bot reads as stalled.
+#[cfg(test)]
 pub(crate) async fn url_media(
     ctx: &AppContext<'_>,
     chat_id: i64,
     reply_to_message_id: i64,
     url: &str,
+    post_send: PostSend,
+    user_lang: Option<&str>,
+) {
+    url_media_with_cache(
+        ctx,
+        chat_id,
+        reply_to_message_id,
+        url,
+        None,
+        None,
+        post_send,
+        user_lang,
+    )
+    .await;
+}
+
+/// Variant of the URL pipeline accepting an already-resolved cache key and
+/// optional cache hit (used by `/test` after checking the link cache so cache
+/// hits bypass the user fetch rate limit without re-querying SQLite).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn url_media_with_cache(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    reply_to_message_id: i64,
+    url: &str,
+    precomputed_key: Option<String>,
+    prefetched_cache: Option<CachedPost>,
     post_send: PostSend,
     user_lang: Option<&str>,
 ) {
@@ -297,7 +325,7 @@ pub(crate) async fn url_media(
         ctx.sender,
         chat_id,
         &hint,
-        url_media_inner(ctx, target, url, None, None, &hint),
+        url_media_inner(ctx, target, url, precomputed_key, prefetched_cache, &hint),
     )
     .await;
 }
