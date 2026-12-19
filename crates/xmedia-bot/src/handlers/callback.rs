@@ -40,21 +40,18 @@ async fn claim_prompt(
     let ttl = ctx.config.edit_message_ttl;
     let (outcome, saved) = ctx
         .chat_store
-        .update(chat_id, |data| {
-            let Some(entry) = data.edit_message.get(&prompt_message_id) else {
+        .update_with_edits(chat_id, |data, edits| {
+            let Some(entry) = edits.get(&prompt_message_id) else {
                 return ClaimResult::Missing;
             };
             if entry.is_expired(unix_now(), ttl) {
-                data.edit_message.remove(&prompt_message_id);
+                edits.remove(&prompt_message_id);
                 return ClaimResult::Expired;
             }
             if require_channel && data.forward_channel_id.is_none() {
                 return ClaimResult::NoChannel;
             }
-            let edit = data
-                .edit_message
-                .remove(&prompt_message_id)
-                .expect("checked present");
+            let edit = edits.remove(&prompt_message_id).expect("checked present");
             ClaimResult::Claimed {
                 edit,
                 channel_id: data.forward_channel_id,
@@ -317,9 +314,9 @@ async fn settle_forward_prompt(
         // the copy was in flight (which cleared pending prompts).
         if let Ok((did_restore, true)) = ctx
             .chat_store
-            .update(chat_id, |data| {
+            .update_with_edits(chat_id, |data, edits| {
                 if data.edit_before_forward && data.forward_channel_id.is_some() {
-                    data.edit_message.entry(prompt_message_id).or_insert(edit);
+                    edits.entry(prompt_message_id).or_insert(edit);
                     true
                 } else {
                     false
@@ -454,11 +451,7 @@ async fn handle_template(
             super::EditOutcome::Applied => {
                 let _ = ctx
                     .chat_store
-                    .update(chat_id, |data| {
-                        if let Some(entry) = data.edit_message.get_mut(&prompt_message_id) {
-                            entry.template = name.to_string();
-                        }
-                    })
+                    .set_edit_message_template(chat_id, prompt_message_id, name.to_string())
                     .await;
                 log::info!(
                     "template '{}' applied to prompt {prompt_message_id} chat={chat_id} [key={key}]",
@@ -519,8 +512,8 @@ mod tests {
         // The raw template, including the [] the user edits into.
         assert_eq!(sender.captions(), vec!["<b>[]</b>"]);
         assert_eq!(sender.answers(), vec![None]);
-        let data = ctx.chat_store.get(1).await;
-        assert_eq!(data.edit_message[&PROMPT_ID].template, "tpl");
+        let edit = ctx.chat_store.get_edit_message(1, PROMPT_ID).await.unwrap();
+        assert_eq!(edit.template, "tpl");
     }
 
     #[tokio::test]
@@ -542,7 +535,11 @@ mod tests {
             "{toast:?}"
         );
         assert_eq!(
-            ctx.chat_store.get(1).await.edit_message[&PROMPT_ID].template,
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .unwrap()
+                .template,
             ""
         );
     }
@@ -562,7 +559,10 @@ mod tests {
         );
         assert_eq!(sender.answers(), vec![Some("✅ Forwarded".to_string())]);
         assert!(
-            ctx.chat_store.get(1).await.edit_message.is_empty(),
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
             "a settled prompt must drop its record"
         );
     }
@@ -587,7 +587,10 @@ mod tests {
             vec![Some("Skipped — nothing was forwarded.".to_string())]
         );
         assert!(
-            ctx.chat_store.get(1).await.edit_message.is_empty(),
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
             "a skipped prompt must drop its record"
         );
     }
@@ -666,11 +669,10 @@ mod tests {
         );
         assert_eq!(stores.queued_tasks().await, 1);
         assert!(
-            !ctx.chat_store
-                .get(1)
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_none(),
             "the record must be dropped so the prompt cannot be used again"
         );
 
@@ -704,11 +706,8 @@ mod tests {
         // Two copy batches: the first (100) succeeds, the second fails, so the
         // failed task's offset is non-zero — a partial copy reached the channel.
         ctx.chat_store
-            .update(1, |data| {
-                data.edit_message
-                    .get_mut(&PROMPT_ID)
-                    .unwrap()
-                    .forward_message_ids = (1..=150).collect();
+            .update_with_edits(1, |_, edits| {
+                edits.get_mut(&PROMPT_ID).unwrap().forward_message_ids = (1..=150).collect();
             })
             .await
             .unwrap();
@@ -727,11 +726,10 @@ mod tests {
         let answer = sender.answers()[0].clone().unwrap();
         assert!(answer.starts_with("Forward failed partway"), "{answer}");
         assert!(
-            !ctx.chat_store
-                .get(1)
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_none(),
             "a partial copy must close the prompt so it cannot re-copy from 0"
         );
 
@@ -764,10 +762,9 @@ mod tests {
         assert!(answer.starts_with("Forward failed: "), "{answer}");
         assert!(
             ctx.chat_store
-                .get(1)
+                .get_edit_message(1, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_some(),
             "nothing was copied, so the prompt may be retried"
         );
     }
@@ -791,7 +788,10 @@ mod tests {
             vec![Some("Expired".to_string()), Some("Expired".to_string())]
         );
         assert!(
-            ctx.chat_store.get(1).await.edit_message.is_empty(),
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
             "the expired record must be dropped"
         );
         assert_eq!(sender.calls(), vec!["answer_callback_query"; 2]);
@@ -888,10 +888,9 @@ mod tests {
         );
         assert!(
             ctx.chat_store
-                .get(1)
+                .get_edit_message(1, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_some(),
             "a permanent failure that copied nothing restores the prompt for retry"
         );
     }
@@ -910,9 +909,9 @@ mod tests {
         let disable_mid_flight = async {
             copy_started.notified().await;
             ctx.chat_store
-                .update(1, |data| {
+                .update_with_edits(1, |data, edits| {
                     data.edit_before_forward = false;
-                    data.edit_message.clear();
+                    edits.clear();
                 })
                 .await
                 .unwrap();
@@ -920,7 +919,10 @@ mod tests {
         tokio::join!(forward, disable_mid_flight);
 
         assert!(
-            ctx.chat_store.get(1).await.edit_message.is_empty(),
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
             "disabling edit-before-forward mid-flight must prevent rollback from resurrecting the prompt"
         );
         assert_eq!(

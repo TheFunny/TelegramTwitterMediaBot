@@ -192,16 +192,17 @@ pub(super) async fn load_live_prompt(
     chat_id: i64,
     prompt_message_id: i64,
 ) -> (crate::state::ChatData, Option<crate::state::EditMessage>) {
-    let chat_data = ctx.chat_store.get(chat_id).await;
-    let Some(edit) = chat_data.edit_message.get(&prompt_message_id).cloned() else {
+    let (chat_data, edit) = ctx
+        .chat_store
+        .get_with_edit_message(chat_id, prompt_message_id)
+        .await;
+    let Some(edit) = edit else {
         return (chat_data, None);
     };
     if edit.is_expired(crate::db::unix_now(), ctx.config.edit_message_ttl) {
         let _ = ctx
             .chat_store
-            .update(chat_id, |data| {
-                data.edit_message.remove(&prompt_message_id);
-            })
+            .remove_edit_message(chat_id, prompt_message_id)
             .await;
         return (chat_data, None);
     }
@@ -465,7 +466,11 @@ mod tests {
             "no caption edit may reach a dead prompt"
         );
         assert!(
-            stores.chat_store().get(1).await.edit_message.is_empty(),
+            stores
+                .chat_store()
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
             "the stale record must be dropped for good"
         );
     }
@@ -673,9 +678,9 @@ mod tests {
         let stores = TestStores::new();
         stores
             .chat_store()
-            .update(1, |data| {
+            .update_with_edits(1, |data, edits| {
                 data.template.insert("t".into(), "<b>[]</b>".into());
-                data.edit_message.insert(
+                edits.insert(
                     PROMPT_ID,
                     crate::state::EditMessage {
                         url: "https://x.com/u/status/1".into(),

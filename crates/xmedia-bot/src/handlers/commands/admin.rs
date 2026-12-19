@@ -19,8 +19,15 @@ pub(super) async fn handle_bot_dict(
     if require_admin(ctx, message, locale).await?.is_none() {
         return Ok(());
     }
-    let chat_data = ctx.chat_store.get(message.chat.id.0).await;
-    let text = cap_text(format!("{chat_data:?}"), MAX_DEBUG_DUMP_CHARS);
+    let (chat_data, edit_messages) = ctx.chat_store.debug_snapshot(message.chat.id.0).await;
+    let text = if edit_messages.is_empty() {
+        cap_text(format!("{chat_data:?}"), MAX_DEBUG_DUMP_CHARS)
+    } else {
+        cap_text(
+            format!("{chat_data:?}\nedit_messages: {edit_messages:?}"),
+            MAX_DEBUG_DUMP_CHARS,
+        )
+    };
     reply_to_cmd(ctx, message, text).await
 }
 

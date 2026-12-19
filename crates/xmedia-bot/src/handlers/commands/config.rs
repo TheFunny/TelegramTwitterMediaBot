@@ -324,11 +324,11 @@ pub(super) async fn handle_remove_forward_channel(
     }
     let text = match ctx
         .chat_store
-        .update(message.chat.id.0, |data| {
+        .update_with_edits(message.chat.id.0, |data, edits| {
             if data.forward_channel_id.is_some() {
                 data.forward_channel_id = None;
                 data.edit_before_forward = false;
-                data.edit_message.clear();
+                edits.clear();
                 crate::tr!(locale, "forward_channel.removed")
             } else {
                 crate::tr!(locale, "forward_channel.none_to_remove")
@@ -354,12 +354,12 @@ pub(super) async fn handle_edit_before_forward(
     }
     let text = match ctx
         .chat_store
-        .update(message.chat.id.0, |data| {
+        .update_with_edits(message.chat.id.0, |data, edits| {
             if data.forward_channel_id.is_none() {
                 crate::tr!(locale, "edit_before_forward.need_channel")
             } else if data.edit_before_forward {
                 data.edit_before_forward = false;
-                data.edit_message.clear();
+                edits.clear();
                 crate::tr!(locale, "edit_before_forward.disabled")
             } else {
                 data.edit_before_forward = true;
@@ -607,7 +607,6 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            ..ChatData::default()
         };
         let text = settings_text(&configured, Locale::En, Locale::En);
         assert!(text.contains("Language: 简体中文 (zh-CN)"), "{text}");
@@ -714,10 +713,10 @@ mod tests {
         let stores = TestStores::new();
         stores
             .chat_store()
-            .update(1, |data| {
+            .update_with_edits(1, |data, edits| {
                 data.forward_channel_id = Some(-1001);
                 data.edit_before_forward = true;
-                data.edit_message.insert(
+                edits.insert(
                     10,
                     crate::state::EditMessage {
                         url: "https://x.com/u/status/1".into(),
@@ -739,10 +738,10 @@ mod tests {
             .await
             .unwrap();
 
-        let data = stores.chat_store().get(1).await;
+        let (data, edits) = stores.chat_store().debug_snapshot(1).await;
         assert_eq!(data.forward_channel_id, None);
         assert!(!data.edit_before_forward);
-        assert!(data.edit_message.is_empty());
+        assert!(edits.is_empty());
         assert_eq!(sender.messages(), vec!["Forward channel removed."]);
     }
 

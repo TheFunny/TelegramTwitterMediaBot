@@ -139,12 +139,12 @@ pub(crate) mod test_support {
     /// the record for the expiry cases.
     pub(crate) async fn seed_prompt(ctx: &AppContext<'_>, template: &str, created_at: i64) {
         ctx.chat_store
-            .update(1, |data| {
+            .update_with_edits(1, |data, edits| {
                 data.forward_channel_id = Some(2);
                 data.edit_before_forward = true;
                 data.template
                     .insert("tpl".to_string(), "<b>[]</b>".to_string());
-                data.edit_message.insert(
+                edits.insert(
                     PROMPT_ID,
                     EditMessage {
                         url: "https://x.com/u/status/1".into(),

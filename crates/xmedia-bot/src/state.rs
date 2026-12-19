@@ -1,5 +1,6 @@
-//! Per-chat state with SQLite persistence (table `chat_state` in
-//! `data/task_queue.db`, shared with the task queue).
+//! Per-chat durable settings (`chat_state`) and ephemeral edit-before-forward
+//! prompt records (`edit_messages`), both persisted in `data/task_queue.db`
+//! and coordinated behind per-chat async locks.
 
 use crate::db::unix_now;
 use crate::i18n::Locale;
@@ -10,13 +11,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Durable per-chat configuration persisted in `chat_state.payload`.
+/// Ephemeral edit-before-forward prompts live separately in `edit_messages`
+/// and are managed through dedicated [`ChatStore`] methods so ordinary
+/// settings reads/writes never clone or diff prompt maps.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct ChatData {
     pub forward_channel_id: Option<i64>,
     pub edit_before_forward: bool,
-    /// Key: prompt message id (stored in the `edit_messages` table).
-    #[serde(default)]
-    pub edit_message: HashMap<i64, EditMessage>,
     /// name -> HTML template containing "[]"
     pub template: HashMap<String, String>,
     /// site name (twitter/bsky/misskey/pixiv/bilibili) -> user-supplied caption format
@@ -29,18 +31,6 @@ pub struct ChatData {
     pub language: Option<Locale>,
 }
 
-/// Borrowed serialization view of [`ChatData`]'s settings columns (everything
-/// except `edit_message`, which lives in the `edit_messages` table). Avoids
-/// cloning the full `ChatData` just to strip `edit_message` before serializing.
-#[derive(Serialize)]
-struct ChatSettingsPayload<'a> {
-    forward_channel_id: Option<i64>,
-    edit_before_forward: bool,
-    template: &'a HashMap<String, String>,
-    message_format: &'a HashMap<String, String>,
-    language: Option<Locale>,
-}
-
 impl ChatData {
     /// The chat's caption format for `site`, empty when it has none — the
     /// built-in caption then applies (`caption_from_fields`).
@@ -48,23 +38,8 @@ impl ChatData {
         self.message_format.get(site).cloned().unwrap_or_default()
     }
 
-    fn settings_eq(&self, other: &Self) -> bool {
-        self.forward_channel_id == other.forward_channel_id
-            && self.edit_before_forward == other.edit_before_forward
-            && self.template == other.template
-            && self.message_format == other.message_format
-            && self.language == other.language
-    }
-
-    fn serialize_settings(&self) -> String {
-        serde_json::to_string(&ChatSettingsPayload {
-            forward_channel_id: self.forward_channel_id,
-            edit_before_forward: self.edit_before_forward,
-            template: &self.template,
-            message_format: &self.message_format,
-            language: self.language,
-        })
-        .expect("chat state serializes")
+    fn serialize(&self) -> String {
+        serde_json::to_string(self).expect("chat state serializes")
     }
 }
 
@@ -89,9 +64,16 @@ impl EditMessage {
     }
 }
 
+/// Cached per-chat entry combining durable settings and live prompts.
+#[derive(Clone, Debug, Default)]
+struct ChatEntry {
+    settings: ChatData,
+    edit_messages: HashMap<i64, EditMessage>,
+}
+
 pub struct ChatStore {
     /// In-memory cache; the DB is the source of truth on first access.
-    cache: Mutex<HashMap<i64, ChatData>>,
+    cache: Mutex<HashMap<i64, ChatEntry>>,
     /// Per-chat async locks serializing get→mutate→set so concurrent handler
     /// tasks (batch-forwards, callbacks) cannot clobber each other's writes.
     locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
@@ -100,8 +82,8 @@ pub struct ChatStore {
 
 impl ChatStore {
     /// Wraps the shared DB pool (schema initialized once by
-    /// [`crate::db::open_store`]; the `chat_state` table lives in the merged
-    /// schema alongside `tasks` and `link_cache`).
+    /// [`crate::db::open_store`]; `chat_state` and `edit_messages` live in the
+    /// merged schema alongside `tasks` and `link_cache`).
     pub fn new(pool: Arc<crate::db::DbPool>) -> Self {
         ChatStore {
             cache: Mutex::new(HashMap::new()),
@@ -115,9 +97,9 @@ impl ChatStore {
     /// settings. Only the ordinary read-only `get` path is allowed to degrade
     /// to defaults; mutations must not write those defaults back over a real
     /// row.
-    async fn load_locked(&self, chat_id: i64) -> Result<ChatData, ()> {
-        if let Some(data) = self.cache.lock().get(&chat_id) {
-            return Ok(data.clone());
+    async fn load_locked(&self, chat_id: i64) -> Result<ChatEntry, ()> {
+        if let Some(entry) = self.cache.lock().get(&chat_id) {
+            return Ok(entry.clone());
         }
         let chat_key = chat_id.to_string();
         let (payload, edit_rows) = self
@@ -145,45 +127,54 @@ impl ChatStore {
                 log::warn!("chat_state read failed chat={chat_id}: {e}");
             })?;
         let payload = payload.unwrap_or_default();
-        let mut data = if payload.is_empty() {
+        let settings = if payload.is_empty() {
             ChatData::default()
         } else {
             serde_json::from_str(&payload).map_err(|e| {
                 log::warn!("chat_state payload is invalid chat={chat_id}: {e}");
             })?
         };
+        let mut edit_messages = HashMap::with_capacity(edit_rows.len());
         for (prompt_id, entry_json) in edit_rows {
             match serde_json::from_str::<EditMessage>(&entry_json) {
                 Ok(entry) => {
-                    data.edit_message.insert(prompt_id, entry);
+                    edit_messages.insert(prompt_id, entry);
                 }
                 Err(e) => {
                     log::warn!("edit_messages row invalid chat={chat_id} prompt={prompt_id}: {e}")
                 }
             }
         }
+        let entry = ChatEntry {
+            settings,
+            edit_messages,
+        };
         // Safe to insert unconditionally: the caller holds `lock_for(chat_id)`,
         // serializing cache fills against concurrent `update` and `prune_expired`.
-        self.cache.lock().insert(chat_id, data.clone());
-        Ok(data)
+        self.cache.lock().insert(chat_id, entry.clone());
+        Ok(entry)
     }
 
     /// Reads from the in-memory cache on hit, or serializes a cache-miss fill
     /// behind the per-chat lock so a stale DB read can never repopulate an
     /// entry after a concurrent `update` + `prune_expired` eviction.
-    async fn load(&self, chat_id: i64) -> Result<ChatData, ()> {
-        if let Some(data) = self.cache.lock().get(&chat_id) {
-            return Ok(data.clone());
+    async fn load_with<R>(&self, chat_id: i64, extract: impl Fn(&ChatEntry) -> R) -> Result<R, ()> {
+        if let Some(entry) = self.cache.lock().get(&chat_id) {
+            return Ok(extract(entry));
         }
         let lock = self.lock_for(chat_id);
         let _guard = lock.lock().await;
-        self.load_locked(chat_id).await
+        let entry = self.load_locked(chat_id).await?;
+        Ok(extract(&entry))
     }
 
-    /// Read-only access may degrade to defaults for display and control flow.
-    /// Mutating callers use [`Self::update`], which refuses a failed load.
+    /// Read-only access to durable chat settings; degrades to defaults for
+    /// display and control flow. Mutating callers use [`Self::update`], which
+    /// refuses a failed load.
     pub async fn get(&self, chat_id: i64) -> ChatData {
-        self.load(chat_id).await.unwrap_or_default()
+        self.load_with(chat_id, |entry| entry.settings.clone())
+            .await
+            .unwrap_or_default()
     }
 
     /// Strict read for callers whose *behavior* depends on the settings. A
@@ -191,10 +182,49 @@ impl ChatStore {
     /// on a failed read — no channel forward, no edit prompt — and persist
     /// those defaults into the retry payload it builds.
     pub async fn try_get(&self, chat_id: i64) -> Result<ChatData, ()> {
-        self.load(chat_id).await
+        self.load_with(chat_id, |entry| entry.settings.clone())
+            .await
     }
 
-    /// Persists only the diff between a prior and updated [`ChatData`] snapshot:
+    /// Reads both durable settings and a single live edit prompt record without
+    /// cloning unrelated prompts.
+    pub async fn get_with_edit_message(
+        &self,
+        chat_id: i64,
+        prompt_id: i64,
+    ) -> (ChatData, Option<EditMessage>) {
+        self.load_with(chat_id, |entry| {
+            (
+                entry.settings.clone(),
+                entry.edit_messages.get(&prompt_id).cloned(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Reads a single edit-before-forward prompt record.
+    #[cfg(test)]
+    pub async fn get_edit_message(&self, chat_id: i64, prompt_id: i64) -> Option<EditMessage> {
+        self.load_with(chat_id, |entry| {
+            entry.edit_messages.get(&prompt_id).cloned()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Reads the full snapshot (durable settings + all live prompts) for
+    /// diagnostics (`/bot_dict`) and tests.
+    pub async fn debug_snapshot(&self, chat_id: i64) -> (ChatData, HashMap<i64, EditMessage>) {
+        self.load_with(chat_id, |entry| {
+            (entry.settings.clone(), entry.edit_messages.clone())
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Persists only the diff between a prior and updated snapshot:
     /// `chat_state` is written only when settings changed, and `edit_messages`
     /// only touches the individual prompt rows that were inserted, modified, or
     /// removed (avoiding O(N²) full-table rewrites during batch forwards).
@@ -267,14 +297,10 @@ impl ChatStore {
             .clone()
     }
 
-    /// Serializes a get→mutate→persist cycle per chat: concurrent handler tasks
-    /// (the batch-forward design spawns several per chat) each snapshot the
-    /// same `ChatData` and last-writer-wins would silently drop mutations,
-    /// e.g. a second `edit_message` record. The per-chat lock makes the
-    /// cycle atomic. Unchanged snapshots skip SQLite completely, and partial
-    /// changes write only the modified settings row or individual
-    /// `edit_messages` rows. Returns the closure's result plus whether the DB
-    /// write landed; callers that do not care ignore the flag.
+    /// Serializes a durable-settings get→mutate→persist cycle per chat.
+    /// Never clones or touches `edit_messages`. Unchanged snapshots skip SQLite
+    /// completely. Returns the closure's result plus whether the DB write
+    /// landed; callers that do not care ignore the flag.
     pub async fn update<R>(
         &self,
         chat_id: i64,
@@ -283,13 +309,50 @@ impl ChatStore {
         let lock = self.lock_for(chat_id);
         let _guard = lock.lock().await;
         let before = self.load_locked(chat_id).await?;
+        let mut after_settings = before.settings.clone();
+        let r = f(&mut after_settings);
+        if before.settings == after_settings {
+            return Ok((r, true));
+        }
+        let payload = after_settings.serialize();
+        // Persist before updating the in-memory cache so a failed SQLite write
+        // never exposes unpersisted mutations to concurrent readers.
+        let saved = self
+            .persist_diff(chat_id, Some(payload), Vec::new(), Vec::new())
+            .await;
+        if saved {
+            self.cache.lock().insert(
+                chat_id,
+                ChatEntry {
+                    settings: after_settings,
+                    edit_messages: before.edit_messages,
+                },
+            );
+        }
+        Ok((r, saved))
+    }
+
+    /// Serializes an atomic mutation touching both durable settings and
+    /// ephemeral edit-before-forward records (e.g. claiming a prompt while
+    /// checking `forward_channel_id`, or clearing prompts when disabling
+    /// edit-before-forward). Writes only changed settings and individual
+    /// inserted/modified/removed `edit_messages` rows.
+    pub async fn update_with_edits<R>(
+        &self,
+        chat_id: i64,
+        f: impl FnOnce(&mut ChatData, &mut HashMap<i64, EditMessage>) -> R,
+    ) -> Result<(R, bool), ()> {
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        let before = self.load_locked(chat_id).await?;
         let mut after = before.clone();
-        let r = f(&mut after);
-        let settings_payload = (!before.settings_eq(&after)).then(|| after.serialize_settings());
+        let r = f(&mut after.settings, &mut after.edit_messages);
+        let settings_payload =
+            (before.settings != after.settings).then(|| after.settings.serialize());
         let upserts: Vec<(i64, String, i64)> = after
-            .edit_message
+            .edit_messages
             .iter()
-            .filter(|(prompt_id, entry)| before.edit_message.get(prompt_id) != Some(*entry))
+            .filter(|(prompt_id, entry)| before.edit_messages.get(prompt_id) != Some(*entry))
             .map(|(prompt_id, entry)| {
                 (
                     *prompt_id,
@@ -299,16 +362,14 @@ impl ChatStore {
             })
             .collect();
         let removes: Vec<i64> = before
-            .edit_message
+            .edit_messages
             .keys()
-            .filter(|prompt_id| !after.edit_message.contains_key(prompt_id))
+            .filter(|prompt_id| !after.edit_messages.contains_key(prompt_id))
             .copied()
             .collect();
         if settings_payload.is_none() && upserts.is_empty() && removes.is_empty() {
             return Ok((r, true));
         }
-        // Persist before updating the in-memory cache so a failed SQLite write
-        // never exposes unpersisted mutations to concurrent readers.
         let saved = self
             .persist_diff(chat_id, settings_payload, upserts, removes)
             .await;
@@ -316,6 +377,88 @@ impl ChatStore {
             self.cache.lock().insert(chat_id, after);
         }
         Ok((r, saved))
+    }
+
+    /// Inserts or replaces a single edit-before-forward prompt row in O(1)
+    /// without cloning or diffing sibling prompts.
+    pub async fn insert_edit_message(
+        &self,
+        chat_id: i64,
+        prompt_id: i64,
+        edit: EditMessage,
+    ) -> Result<bool, ()> {
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        let mut entry = self.load_locked(chat_id).await?;
+        if entry.edit_messages.get(&prompt_id) == Some(&edit) {
+            return Ok(true);
+        }
+        let json = serde_json::to_string(&edit).expect("edit entry serializes");
+        let saved = self
+            .persist_diff(
+                chat_id,
+                None,
+                vec![(prompt_id, json, edit.created_at)],
+                Vec::new(),
+            )
+            .await;
+        if saved {
+            entry.edit_messages.insert(prompt_id, edit);
+            self.cache.lock().insert(chat_id, entry);
+        }
+        Ok(saved)
+    }
+
+    /// Removes a single edit-before-forward prompt row in O(1).
+    pub async fn remove_edit_message(&self, chat_id: i64, prompt_id: i64) -> Result<bool, ()> {
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        let mut entry = self.load_locked(chat_id).await?;
+        if !entry.edit_messages.contains_key(&prompt_id) {
+            return Ok(true);
+        }
+        let saved = self
+            .persist_diff(chat_id, None, Vec::new(), vec![prompt_id])
+            .await;
+        if saved {
+            entry.edit_messages.remove(&prompt_id);
+            self.cache.lock().insert(chat_id, entry);
+        }
+        Ok(saved)
+    }
+
+    /// Updates a single edit prompt's selected template name in O(1).
+    pub async fn set_edit_message_template(
+        &self,
+        chat_id: i64,
+        prompt_id: i64,
+        template: String,
+    ) -> Result<bool, ()> {
+        let lock = self.lock_for(chat_id);
+        let _guard = lock.lock().await;
+        let mut entry = self.load_locked(chat_id).await?;
+        let Some(existing) = entry.edit_messages.get(&prompt_id) else {
+            return Ok(true);
+        };
+        if existing.template == template {
+            return Ok(true);
+        }
+        let mut updated = existing.clone();
+        updated.template = template;
+        let json = serde_json::to_string(&updated).expect("edit entry serializes");
+        let saved = self
+            .persist_diff(
+                chat_id,
+                None,
+                vec![(prompt_id, json, updated.created_at)],
+                Vec::new(),
+            )
+            .await;
+        if saved {
+            entry.edit_messages.insert(prompt_id, updated);
+            self.cache.lock().insert(chat_id, entry);
+        }
+        Ok(saved)
     }
 
     /// Removes edit-before-forward records whose `created_at + ttl` is in the
@@ -336,12 +479,12 @@ impl ChatStore {
             let cache = self.cache.lock();
             cache
                 .iter()
-                .filter(|(_, data)| {
-                    data.edit_message.is_empty()
-                        || data
-                            .edit_message
+                .filter(|(_, entry)| {
+                    entry.edit_messages.is_empty()
+                        || entry
+                            .edit_messages
                             .values()
-                            .any(|entry| entry.is_expired(now, ttl))
+                            .any(|edit| edit.is_expired(now, ttl))
                 })
                 .map(|(chat_id, _)| *chat_id)
                 .collect()
@@ -369,21 +512,21 @@ impl ChatStore {
         for chat_id in candidates {
             let lock = self.lock_for(chat_id);
             let _guard = lock.lock().await;
-            let Ok(mut data) = self.load_locked(chat_id).await else {
+            let Ok(mut entry) = self.load_locked(chat_id).await else {
                 continue;
             };
-            let chat_lang = data.language;
+            let chat_lang = entry.settings.language;
             let mut expired_ids = Vec::new();
             let mut chat_removed = Vec::new();
-            data.edit_message.retain(|key, entry| {
-                if !entry.is_expired(now, ttl) {
+            entry.edit_messages.retain(|key, edit| {
+                if !edit.is_expired(now, ttl) {
                     return true;
                 }
-                chat_removed.push((chat_id, *key, entry.locale.or(chat_lang)));
+                chat_removed.push((chat_id, *key, edit.locale.or(chat_lang)));
                 expired_ids.push(*key);
                 false
             });
-            let remaining_empty = data.edit_message.is_empty();
+            let remaining_empty = entry.edit_messages.is_empty();
             if !expired_ids.is_empty() {
                 if !self
                     .persist_diff(chat_id, None, Vec::new(), expired_ids)
@@ -393,7 +536,7 @@ impl ChatStore {
                 }
                 removed.extend(chat_removed);
                 if !remaining_empty {
-                    self.cache.lock().insert(chat_id, data);
+                    self.cache.lock().insert(chat_id, entry);
                 }
             }
             // Chats with no live edit records: evicted from the cache while
@@ -441,19 +584,18 @@ mod tests {
             let store = Arc::clone(&store);
             handles.push(tokio::spawn(async move {
                 store
-                    .update(1001, |data| {
-                        data.edit_message.insert(
-                            i,
-                            EditMessage {
-                                url: format!("https://x.com/u/status/{i}"),
-                                chat_id: 1001,
-                                forward_message_ids: vec![i],
-                                template: String::new(),
-                                created_at: 0,
-                                locale: None,
-                            },
-                        );
-                    })
+                    .insert_edit_message(
+                        1001,
+                        i,
+                        EditMessage {
+                            url: format!("https://x.com/u/status/{i}"),
+                            chat_id: 1001,
+                            forward_message_ids: vec![i],
+                            template: String::new(),
+                            created_at: 0,
+                            locale: None,
+                        },
+                    )
                     .await
                     .unwrap();
             }));
@@ -461,11 +603,11 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        let data = store.get(1001).await;
+        let (_, edits) = store.debug_snapshot(1001).await;
         assert_eq!(
-            data.edit_message.len(),
+            edits.len(),
             4,
-            "concurrent get→mutate→set must not drop records"
+            "concurrent edit inserts must not drop records"
         );
     }
 
@@ -487,10 +629,10 @@ mod tests {
         let store = ChatStore::new(pool);
         let now = unix_now();
         store
-            .update(7, |data| {
+            .update_with_edits(7, |data, edits| {
                 data.template.insert("t".into(), "[]".into());
-                data.edit_message.insert(1, edit_entry(7, now - 3600));
-                data.edit_message.insert(2, edit_entry(7, now));
+                edits.insert(1, edit_entry(7, now - 3600));
+                edits.insert(2, edit_entry(7, now));
             })
             .await
             .unwrap();
@@ -498,8 +640,8 @@ mod tests {
         let removed = store.prune_expired(Duration::from_secs(60)).await;
 
         assert_eq!(removed, vec![(7, 1, None)]);
-        let data = store.get(7).await;
-        assert!(data.edit_message.contains_key(&2), "live record pruned");
+        let (data, edits) = store.debug_snapshot(7).await;
+        assert!(edits.contains_key(&2), "live record pruned");
         assert_eq!(
             data.template.get("t").map(String::as_str),
             Some("[]"),
@@ -515,10 +657,7 @@ mod tests {
         {
             let first = ChatStore::new(Arc::clone(&pool));
             first
-                .update(7, |data| {
-                    data.edit_message
-                        .insert(1, edit_entry(7, unix_now() - 3600));
-                })
+                .insert_edit_message(7, 1, edit_entry(7, unix_now() - 3600))
                 .await
                 .unwrap();
         }
@@ -570,9 +709,7 @@ mod tests {
         let pool = crate::db::open_store(dir.path().join("k.db").to_str().unwrap()).unwrap();
         let store = ChatStore::new(pool);
         store
-            .update(10, |data| {
-                data.edit_message.insert(1, edit_entry(10, unix_now()));
-            })
+            .insert_edit_message(10, 1, edit_entry(10, unix_now()))
             .await
             .unwrap();
 
@@ -592,9 +729,9 @@ mod tests {
         let pool = crate::db::open_store(dir.path().join("p.db").to_str().unwrap()).unwrap();
         let store = ChatStore::new(pool);
         store
-            .update(8, |data| {
+            .update_with_edits(8, |data, edits| {
                 data.template.insert("keep".into(), "[]".into());
-                data.edit_message.insert(1, edit_entry(8, 0));
+                edits.insert(1, edit_entry(8, 0));
             })
             .await
             .unwrap();
@@ -602,8 +739,8 @@ mod tests {
         let removed = store.prune_expired(Duration::from_secs(60)).await;
 
         assert_eq!(removed, vec![(8, 1, None)]);
-        let data = store.get(8).await;
-        assert!(data.edit_message.is_empty());
+        let (data, edits) = store.debug_snapshot(8).await;
+        assert!(edits.is_empty());
         assert_eq!(
             data.template.get("keep").map(String::as_str),
             Some("[]"),
@@ -757,9 +894,7 @@ mod tests {
         let store = ChatStore::new(pool);
         let stale = unix_now() - 3600;
         store
-            .update(1, |data| {
-                data.edit_message.insert(10, edit_entry(1, stale));
-            })
+            .insert_edit_message(1, 10, edit_entry(1, stale))
             .await
             .unwrap();
 
@@ -776,7 +911,7 @@ mod tests {
             "failed DB delete must not report prompts as removed"
         );
         assert!(
-            store.get(1).await.edit_message.contains_key(&10),
+            store.get_edit_message(1, 10).await.is_some(),
             "cache must remain consistent with DB when prune persistence fails"
         );
     }
@@ -820,10 +955,10 @@ mod tests {
         let store = ChatStore::new(Arc::clone(&pool));
         let now = unix_now();
         store
-            .update(5, |data| {
+            .update_with_edits(5, |data, edits| {
                 data.forward_channel_id = Some(-200);
-                data.edit_message.insert(10, edit_entry(5, now));
-                data.edit_message.insert(20, edit_entry(5, now - 3600));
+                edits.insert(10, edit_entry(5, now));
+                edits.insert(20, edit_entry(5, now - 3600));
             })
             .await
             .unwrap();
@@ -845,18 +980,14 @@ mod tests {
         )
         .unwrap();
 
-        let (_, saved) = store
-            .update(5, |data| {
-                data.edit_message.insert(30, edit_entry(5, now));
-            })
+        let saved = store
+            .insert_edit_message(5, 30, edit_entry(5, now))
             .await
             .unwrap();
         assert!(saved);
 
-        let (_, saved) = store
-            .update(5, |data| {
-                data.edit_message.get_mut(&30).unwrap().template = "tpl".into();
-            })
+        let saved = store
+            .set_edit_message_template(5, 30, "tpl".into())
             .await
             .unwrap();
         assert!(saved);
@@ -884,11 +1015,11 @@ mod tests {
         assert!(saved);
 
         // Fresh store reloads the exact persisted state from SQLite.
-        let reloaded = ChatStore::new(pool).get(5).await;
+        let (reloaded, reloaded_edits) = ChatStore::new(pool).debug_snapshot(5).await;
         assert_eq!(reloaded.forward_channel_id, Some(-200));
         assert_eq!(reloaded.format_for("twitter"), "{url}");
-        assert!(reloaded.edit_message.contains_key(&10));
-        assert!(!reloaded.edit_message.contains_key(&20));
-        assert_eq!(reloaded.edit_message[&30].template, "tpl");
+        assert!(reloaded_edits.contains_key(&10));
+        assert!(!reloaded_edits.contains_key(&20));
+        assert_eq!(reloaded_edits[&30].template, "tpl");
     }
 }

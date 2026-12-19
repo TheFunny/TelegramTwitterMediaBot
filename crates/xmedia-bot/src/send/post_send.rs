@@ -322,27 +322,22 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                     "edit-before-forward prompt {prompt_id} opened for {} message(s) [key={key}] chat={chat_id}",
                     message_ids.len()
                 );
-                let source_url = source_url.clone();
-                let saved = match ctx
+                let saved = ctx
                     .chat_store
-                    .update(chat_id, move |data| {
-                        data.edit_message.insert(
-                            prompt_id,
-                            EditMessage {
-                                url: source_url,
-                                chat_id,
-                                forward_message_ids: message_ids,
-                                template: String::new(),
-                                created_at: unix_now(),
-                                locale: Some(locale),
-                            },
-                        );
-                    })
+                    .insert_edit_message(
+                        chat_id,
+                        prompt_id,
+                        EditMessage {
+                            url: source_url.clone(),
+                            chat_id,
+                            forward_message_ids: message_ids,
+                            template: String::new(),
+                            created_at: unix_now(),
+                            locale: Some(locale),
+                        },
+                    )
                     .await
-                {
-                    Ok((_, true)) => true,
-                    Ok((_, false)) | Err(()) => false,
-                };
+                    .unwrap_or(false);
                 if !saved {
                     log::error!(
                         "edit prompt {prompt_id} could not be persisted chat={chat_id} [key={key}]; removing it"
@@ -896,10 +891,10 @@ mod tests {
         let prompt_text = sender.messages().first().cloned().unwrap_or_default();
         assert!(prompt_text.contains("Expires in"), "{prompt_text}");
         assert!(prompt_text.contains("Confirm"), "{prompt_text}");
-        let data = stores.chat_store().get(1).await;
-        let record = data
-            .edit_message
-            .get(&MockSender::SENT_ID)
+        let record = stores
+            .chat_store()
+            .get_edit_message(1, MockSender::SENT_ID)
+            .await
             .expect("the prompt record must be stored");
         assert_eq!(record.url, "https://x.com/u/status/1");
         assert_eq!(record.forward_message_ids, vec![10, 11]);

@@ -647,36 +647,34 @@ mod tests {
         seed_prompt(&ctx, "", stale).await;
         stores
             .chat_store()
-            .update(2, |data| {
-                data.edit_message.insert(
-                    PROMPT_ID,
-                    EditMessage {
-                        url: "https://x.com/u/status/1".into(),
-                        chat_id: 2,
-                        forward_message_ids: vec![FORWARDED_ID],
-                        template: String::new(),
-                        created_at: crate::db::unix_now(),
-                        locale: None,
-                    },
-                );
-            })
+            .insert_edit_message(
+                2,
+                PROMPT_ID,
+                EditMessage {
+                    url: "https://x.com/u/status/1".into(),
+                    chat_id: 2,
+                    forward_message_ids: vec![FORWARDED_ID],
+                    template: String::new(),
+                    created_at: crate::db::unix_now(),
+                    locale: None,
+                },
+            )
             .await
             .unwrap();
         stores
             .chat_store()
-            .update(3, |data| {
-                data.edit_message.insert(
-                    PROMPT_ID,
-                    EditMessage {
-                        url: "https://x.com/u/status/3".into(),
-                        chat_id: 3,
-                        forward_message_ids: vec![FORWARDED_ID],
-                        template: String::new(),
-                        created_at: stale,
-                        locale: Some(i18n::Locale::ZhCn),
-                    },
-                );
-            })
+            .insert_edit_message(
+                3,
+                PROMPT_ID,
+                EditMessage {
+                    url: "https://x.com/u/status/3".into(),
+                    chat_id: 3,
+                    forward_message_ids: vec![FORWARDED_ID],
+                    template: String::new(),
+                    created_at: stale,
+                    locale: Some(i18n::Locale::ZhCn),
+                },
+            )
             .await
             .unwrap();
 
@@ -721,19 +719,17 @@ mod tests {
             "exactly the expired prompts, rewritten in place in their own locales"
         );
         assert!(
-            !ctx.chat_store
-                .get(1)
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_none(),
             "the expired record is gone"
         );
         assert!(
             ctx.chat_store
-                .get(2)
+                .get_edit_message(2, PROMPT_ID)
                 .await
-                .edit_message
-                .contains_key(&PROMPT_ID),
+                .is_some(),
             "a live prompt keeps its record and its buttons"
         );
 
