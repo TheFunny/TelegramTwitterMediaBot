@@ -4,7 +4,7 @@
 
 Telegram bot (teloxide) that turns post links from X/Twitter, Pixiv, Bluesky, Misskey (misskey.io), and Bilibili dynamics into media messages (images, video, GIF) with the post's title, author, and tags. It supports batch media splitting, retry with persistence, inline queries, forward-channel rebinding with caption templates, Pixiv ugoira→MP4 transcoding, and localized UI (`en`, `zh-CN`). README is in Chinese (with `README.en.md` in English); user-facing bot strings live in `crates/xmedia-bot/locales/*.yml` (ops/debug outputs stay English). The project is a Rust port of a Python predecessor (see `queue.rs` comments referencing `utils/task_queue.py`).
 
-Two-crate Cargo workspace (both v1.11.2, edition 2024, resolver 3):
+Two-crate Cargo workspace (both v1.11.3, edition 2024, resolver 3):
 
 - **`crates/x-media`** — library that fetches and normalizes media from the five sites. Pure, no Telegram knowledge.
 - **`crates/xmedia-bot`** — the bot binary: teloxide dispatcher, SQLite-backed chat state, persistent task queue.
