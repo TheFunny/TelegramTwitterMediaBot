@@ -1,5 +1,5 @@
 use super::model;
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, Site, SiteFuture};
 use html_escape::{decode_html_entities, encode_text};
 use regex::Regex;
@@ -192,16 +192,16 @@ impl Tweet {
                 "photo" => media.push(photo_fallback(item.media_url_https)),
                 "video" => media.push(match mp4_variants(&item) {
                     Some((url, fallback_url)) => Media::Video {
-                        url,
-                        thumbnail_url: item.media_url_https,
+                        source: MediaSource::remote(url),
+                        thumbnail_url: Some(item.media_url_https),
                         fallback_url,
                     },
                     None => photo_fallback(item.media_url_https),
                 }),
                 "animated_gif" => media.push(match mp4_variants(&item) {
                     Some((url, _)) => Media::Animated {
-                        url,
-                        thumbnail_url: item.media_url_https,
+                        source: MediaSource::remote(url),
+                        thumbnail_url: Some(item.media_url_https),
                     },
                     None => photo_fallback(item.media_url_https),
                 }),
@@ -271,7 +271,7 @@ fn original_twimg_url(url: &str) -> String {
 
 fn photo_fallback(media_url_https: String) -> Media {
     Media::Illustration {
-        url: original_twimg_url(&media_url_https),
+        source: MediaSource::remote(original_twimg_url(&media_url_https)),
         thumbnail_url: None,
         // The param-less base URL is a reduced-size variant;
         // used as the fallback when the original is too large.
@@ -327,7 +327,6 @@ impl From<Tweet> for Fetched {
             sensitive: tweet.sensitive,
             site_id: "twitter",
             render_data,
-            _keep_alive: None,
             alias_cache_keys: Vec::new(),
         }
     }
@@ -449,18 +448,22 @@ mod tests {
         assert!(fetched.sensitive);
         assert_eq!(fetched.media.len(), 2);
         match &fetched.media[0] {
-            Media::Illustration { url, .. } => {
+            media @ Media::Illustration { .. } => {
                 // Photo URL is rewritten to request the original file.
-                assert_eq!(url, "https://pbs.twimg.com/media/photo.jpg?name=orig");
+                assert_eq!(
+                    media.url(),
+                    "https://pbs.twimg.com/media/photo.jpg?name=orig"
+                );
             }
             other => panic!("expected illustration, got {other:?}"),
         }
         match &fetched.media[1] {
-            Media::Video {
-                url, thumbnail_url, ..
-            } => {
-                assert_eq!(url, "https://video.twimg.com/v.mp4");
-                assert_eq!(thumbnail_url, "https://pbs.twimg.com/thumb.jpg");
+            media @ Media::Video { .. } => {
+                assert_eq!(media.url(), "https://video.twimg.com/v.mp4");
+                assert_eq!(
+                    media.thumbnail_url(),
+                    Some("https://pbs.twimg.com/thumb.jpg")
+                );
             }
             other => panic!("expected video, got {other:?}"),
         }
@@ -517,9 +520,9 @@ mod tests {
         assert_eq!(tweet.media.len(), 2);
         assert!(matches!(
             &tweet.media[0],
-            Media::Video { url, thumbnail_url, fallback_url }
-                if url == "https://video.twimg.com/high.mp4"
-                    && thumbnail_url == "https://pbs.twimg.com/thumb.jpg"
+            Media::Video { source, thumbnail_url, fallback_url }
+                if source.remote_url() == Some("https://video.twimg.com/high.mp4")
+                    && thumbnail_url.as_deref() == Some("https://pbs.twimg.com/thumb.jpg")
                     && fallback_url.as_deref() == Some("https://video.twimg.com/mid.mp4")
         ));
         assert_eq!(
@@ -538,8 +541,8 @@ mod tests {
         assert_eq!(single_tweet.media[0].smaller_url(), None);
         assert!(matches!(
             &tweet.media[1],
-            Media::Illustration { url, fallback_url, .. }
-                if url == "https://pbs.twimg.com/only_thumb.jpg?name=orig"
+            Media::Illustration { source, fallback_url, .. }
+                if source.remote_url() == Some("https://pbs.twimg.com/only_thumb.jpg?name=orig")
                     && fallback_url.as_deref() == Some("https://pbs.twimg.com/only_thumb.jpg")
         ));
     }

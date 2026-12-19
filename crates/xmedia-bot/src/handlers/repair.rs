@@ -21,7 +21,7 @@ struct Refetched {
     caption: String,
     items: Vec<MediaItemPayload>,
     cache_data: Option<CachedPost>,
-    keep_alive: Option<std::sync::Arc<tempfile::TempDir>>,
+    keep_alive: Vec<std::sync::Arc<tempfile::TempDir>>,
 }
 
 /// Whether a queued task should have its post re-fetched, because it still
@@ -98,7 +98,7 @@ async fn refetch(ctx: &AppContext<'_>, chat_id: i64, url: &str) -> Option<Refetc
         caption,
         items,
         cache_data,
-        keep_alive: fetched.keep_alive(),
+        keep_alive: fetched.keep_alive_dirs(),
     })
 }
 
@@ -140,9 +140,9 @@ where
     results
 }
 
-fn drop_keep_alive_bg(keep_alive: Option<std::sync::Arc<tempfile::TempDir>>) {
-    if let Some(dir) = keep_alive {
-        tokio::task::spawn_blocking(move || drop(dir));
+fn drop_keep_alive_bg(keep_alive: Vec<std::sync::Arc<tempfile::TempDir>>) {
+    if !keep_alive.is_empty() {
+        tokio::task::spawn_blocking(move || drop(keep_alive));
     }
 }
 
@@ -171,8 +171,8 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
             let updated = serde_json::to_value(&updated).expect("task serializes");
             match ctx.task_queue.replace_payload(&id, &updated).await {
                 Ok(true) => {
-                    if let Some(dir) = fresh.keep_alive {
-                        send::KEEP_ALIVE.lock().push(dir);
+                    if !fresh.keep_alive.is_empty() {
+                        send::KEEP_ALIVE.lock().extend(fresh.keep_alive);
                     }
                     log::info!(
                         "startup repair: re-fetched [key={}] for chat={chat_id}",
@@ -345,7 +345,7 @@ mod tests {
             caption: "fresh caption".into(),
             items: vec![photo_item("https://cdn/fresh.jpg", true, false)],
             cache_data: None,
-            keep_alive: None,
+            keep_alive: Vec::new(),
         };
         match apply_refresh(&task, &fresh).expect("a repairable task") {
             Task::SendMediaSequence {

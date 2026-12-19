@@ -303,13 +303,13 @@ mod tests {
     fn debug_report_renders_fields_and_media() {
         let media = vec![
             Media::Illustration {
-                url: "https://cdn.example/1.jpg".into(),
+                source: x_media::media::MediaSource::remote("https://cdn.example/1.jpg"),
                 thumbnail_url: None,
                 fallback_url: None,
             },
             Media::Video {
-                url: "https://cdn.example/2.mp4".into(),
-                thumbnail_url: "https://cdn.example/2.jpg".into(),
+                source: x_media::media::MediaSource::remote("https://cdn.example/2.mp4"),
+                thumbnail_url: Some("https://cdn.example/2.jpg".into()),
                 fallback_url: None,
             },
         ];
@@ -425,7 +425,7 @@ mod tests {
     fn debug_report_is_capped() {
         let media: Vec<Media> = (0..200)
             .map(|i| Media::Illustration {
-                url: format!("https://cdn.example/{i}.jpg"),
+                source: x_media::media::MediaSource::remote(format!("https://cdn.example/{i}.jpg")),
                 thumbnail_url: None,
                 fallback_url: None,
             })

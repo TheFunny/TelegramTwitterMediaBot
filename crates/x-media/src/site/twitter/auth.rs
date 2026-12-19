@@ -443,14 +443,17 @@ mod tests {
         assert!(fetched.sensitive);
         assert_eq!(fetched.media.len(), 2);
         match &fetched.media[0] {
-            crate::media::Media::Illustration { url, .. } => {
-                assert_eq!(url, "https://pbs.twimg.com/media/nsfw.jpg?name=orig");
+            media @ crate::media::Media::Illustration { .. } => {
+                assert_eq!(
+                    media.url(),
+                    "https://pbs.twimg.com/media/nsfw.jpg?name=orig"
+                );
             }
             other => panic!("expected illustration, got {other:?}"),
         }
         match &fetched.media[1] {
-            crate::media::Media::Video { url, .. } => {
-                assert_eq!(url, "https://video.twimg.com/nsfw.mp4");
+            media @ crate::media::Media::Video { .. } => {
+                assert_eq!(media.url(), "https://video.twimg.com/nsfw.mp4");
             }
             other => panic!("expected video, got {other:?}"),
         }

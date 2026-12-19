@@ -2,7 +2,7 @@
 //! normalization into [`Fetched`] (see [`crate::site::Site`]).
 
 use super::model;
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture};
 use html_escape::encode_text;
 use regex::Regex;
@@ -167,12 +167,13 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     }
 
     let key = cache_key(url).unwrap_or_else(|| "?".into());
-    let out_dir = tempfile::Builder::new()
-        .prefix(crate::TEMP_FILE_PREFIX)
-        .tempdir()
-        .map_err(|e| FetchError::MediaPrep(format!("misskey webm tempdir: {e}")))?;
+    let out_dir = std::sync::Arc::new(
+        tempfile::Builder::new()
+            .prefix(crate::TEMP_FILE_PREFIX)
+            .tempdir()
+            .map_err(|e| FetchError::MediaPrep(format!("misskey webm tempdir: {e}")))?,
+    );
     let mut media = Vec::with_capacity(fetched.media.len());
-    let mut any_transcoded = false;
     let mut failure: Option<String> = None;
 
     for (idx, (item, is_webm)) in fetched.media.into_iter().zip(flags).enumerate() {
@@ -182,13 +183,12 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         }
         let thumbnail_url = match &item {
             Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
-            _ => String::new(),
+            _ => None,
         };
         match transcode_webm_to_mp4(item.url(), out_dir.path(), idx).await {
             Ok(mp4_path) => {
-                any_transcoded = true;
                 media.push(Media::Video {
-                    url: mp4_path.to_string_lossy().into_owned(),
+                    source: MediaSource::local(mp4_path, std::sync::Arc::clone(&out_dir)),
                     thumbnail_url,
                     fallback_url: None,
                 });
@@ -205,9 +205,6 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         return Err(FetchError::MediaPrep(format!(
             "misskey webm transcode failed: {reason}"
         )));
-    }
-    if any_transcoded {
-        fetched._keep_alive = Some(std::sync::Arc::new(out_dir));
     }
     fetched.media = media;
     Ok(fetched)
@@ -317,7 +314,6 @@ impl From<model::Note> for Fetched {
                 content: encode_text(&text).into_owned(),
                 tags: String::new(),
             }),
-            _keep_alive: None,
             alias_cache_keys: Vec::new(),
         }
     }
@@ -327,19 +323,20 @@ impl From<model::Note> for Fetched {
 /// are skipped (twitter's `_ => {}` precedent). GIF must be matched before
 /// the generic image arm.
 fn media_from_file(file: &model::DriveFile) -> Option<Media> {
+    let thumbnail_url = file.thumbnail_url.clone().filter(|s| !s.is_empty());
     match file.mime_type.as_str() {
         "image/gif" => Some(Media::Animated {
-            url: file.url.clone(),
-            thumbnail_url: file.thumbnail_url.clone().unwrap_or_default(),
+            source: MediaSource::remote(file.url.clone()),
+            thumbnail_url,
         }),
         mime if mime.starts_with("image/") => Some(Media::Illustration {
-            url: file.url.clone(),
-            thumbnail_url: file.thumbnail_url.clone(),
+            source: MediaSource::remote(file.url.clone()),
+            thumbnail_url,
             fallback_url: None,
         }),
         mime if mime.starts_with("video/") => Some(Media::Video {
-            url: file.url.clone(),
-            thumbnail_url: file.thumbnail_url.clone().unwrap_or_default(),
+            source: MediaSource::remote(file.url.clone()),
+            thumbnail_url,
             fallback_url: None,
         }),
         _ => None,
@@ -411,12 +408,12 @@ mod tests {
         assert!(fetched.sensitive);
         assert_eq!(fetched.media.len(), 1);
         match &fetched.media[0] {
-            Media::Illustration {
-                url,
+            media @ Media::Illustration {
                 thumbnail_url,
                 fallback_url,
+                ..
             } => {
-                assert_eq!(url, "https://media.misskeyusercontent.jp/io/a.webp");
+                assert_eq!(media.url(), "https://media.misskeyusercontent.jp/io/a.webp");
                 assert_eq!(
                     thumbnail_url.as_deref(),
                     Some("https://media.misskeyusercontent.jp/io/t.webp")
@@ -437,15 +434,12 @@ mod tests {
         ]);
         let fetched: Fetched = note_json(note).into();
         assert_eq!(fetched.media.len(), 2);
-        assert!(
-            matches!(&fetched.media[0], Media::Animated { url, .. } if url == "https://m/a.gif")
-        );
-        assert!(matches!(&fetched.media[1], Media::Video { url, .. } if url == "https://m/a.webm"));
-        // No thumbnailUrl → empty string, not a broken URL.
-        match &fetched.media[1] {
-            Media::Video { thumbnail_url, .. } => assert_eq!(thumbnail_url, ""),
-            other => panic!("expected video, got {other:?}"),
-        }
+        assert!(matches!(&fetched.media[0], Media::Animated { .. }));
+        assert_eq!(fetched.media[0].url(), "https://m/a.gif");
+        assert!(matches!(&fetched.media[1], Media::Video { .. }));
+        assert_eq!(fetched.media[1].url(), "https://m/a.webm");
+        // No thumbnailUrl → None, not an empty-string sentinel.
+        assert_eq!(fetched.media[1].thumbnail_url(), None);
         assert!(!fetched.sensitive);
     }
 

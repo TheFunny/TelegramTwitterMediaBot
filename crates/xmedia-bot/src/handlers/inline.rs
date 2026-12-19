@@ -388,16 +388,19 @@ fn fetched_inline_results(
 ) -> Vec<InlineQueryResult> {
     let mut results = Vec::new();
     for (i, media) in media_list.iter().enumerate() {
+        // Locally produced media (ugoira MP4, bsky remux, misskey transcode)
+        // has no remote URL Telegram can fetch.
+        let Some(raw_url) = media.remote_url() else {
+            continue;
+        };
         // Telegram fetches an inline result's URL itself and cannot
         // send site-specific headers, so hotlink-protected media
         // (pixiv's pximg.net) would render as a broken file there.
-        // Locally produced media (ugoira MP4, bsky remux) is a local
-        // path and does not parse as a URL at all — same skip.
-        if x_media::site::needs_media_headers(media.url()) {
+        if x_media::site::needs_media_headers(raw_url) {
             log::debug!("inline: skipping hotlink-protected media {i}");
             continue;
         }
-        let Some(url) = url::Url::parse(media.url()).ok() else {
+        let Some(url) = url::Url::parse(raw_url).ok() else {
             continue;
         };
         let valid_thumb = media
@@ -875,22 +878,24 @@ mod tests {
         let built = super::fetched_inline_results(
             &[
                 Media::Video {
-                    url: "https://video.twimg.com/no-thumb.mp4".into(),
-                    thumbnail_url: String::new(),
+                    source: x_media::media::MediaSource::remote(
+                        "https://video.twimg.com/no-thumb.mp4",
+                    ),
+                    thumbnail_url: None,
                     fallback_url: None,
                 },
                 Media::Video {
-                    url: "https://video.twimg.com/ok.mp4".into(),
-                    thumbnail_url: "https://pbs.twimg.com/thumb.jpg".into(),
+                    source: x_media::media::MediaSource::remote("https://video.twimg.com/ok.mp4"),
+                    thumbnail_url: Some("https://pbs.twimg.com/thumb.jpg".into()),
                     fallback_url: None,
                 },
                 Media::Animated {
-                    url: "https://i0.hdslb.com/bfs/a.gif".into(),
-                    thumbnail_url: "https://i0.hdslb.com/bfs/a.gif".into(),
+                    source: x_media::media::MediaSource::remote("https://i0.hdslb.com/bfs/a.gif"),
+                    thumbnail_url: Some("https://i0.hdslb.com/bfs/a.gif".into()),
                 },
                 Media::Animated {
-                    url: "https://video.twimg.com/a.mp4".into(),
-                    thumbnail_url: "https://pbs.twimg.com/a.jpg".into(),
+                    source: x_media::media::MediaSource::remote("https://video.twimg.com/a.mp4"),
+                    thumbnail_url: Some("https://pbs.twimg.com/a.jpg".into()),
                 },
             ],
             &super::inline_video_title("", "Hello world", "https://x.com/u/status/1"),

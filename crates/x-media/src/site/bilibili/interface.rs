@@ -32,7 +32,7 @@
 //! blocked until `BILIBILI_COOKIE` supplies a logged-in session.
 
 use super::{model, ticket};
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture, compose_text};
 use html_escape::encode_text;
 use regex::Regex;
@@ -372,7 +372,6 @@ impl From<model::Item> for Fetched {
                 content: encode_text(&content).into_owned(),
                 tags: encode_text(&tags).into_owned(),
             }),
-            _keep_alive: None,
             alias_cache_keys: Vec::new(),
         }
     }
@@ -616,24 +615,22 @@ fn live_photo(live_url: &str, static_url: Option<&str>) -> Option<Media> {
     }
     if parsed.path().to_ascii_lowercase().ends_with(".gif") {
         return Some(Media::Animated {
-            url,
-            thumbnail_url: String::new(),
+            source: MediaSource::remote(url),
+            thumbnail_url: None,
         });
     }
-    let thumbnail_url = static_url
-        .and_then(|src| {
-            let static_https = to_https(src.trim());
-            let static_parsed = url::Url::parse(&static_https).ok()?;
-            if static_parsed.scheme() != "https"
-                || static_parsed.path().to_ascii_lowercase().ends_with(".gif")
-            {
-                return None;
-            }
-            Some(thumb_url_for(&static_parsed, &static_https))
-        })
-        .unwrap_or_default();
+    let thumbnail_url = static_url.and_then(|src| {
+        let static_https = to_https(src.trim());
+        let static_parsed = url::Url::parse(&static_https).ok()?;
+        if static_parsed.scheme() != "https"
+            || static_parsed.path().to_ascii_lowercase().ends_with(".gif")
+        {
+            return None;
+        }
+        Some(thumb_url_for(&static_parsed, &static_https))
+    });
     Some(Media::Video {
-        url,
+        source: MediaSource::remote(url),
         thumbnail_url,
         fallback_url: None,
     })
@@ -663,15 +660,15 @@ fn image(url: &str) -> Option<Media> {
     let path = parsed.path();
     Some(if path.to_ascii_lowercase().ends_with(".gif") {
         Media::Animated {
-            url,
+            source: MediaSource::remote(url),
             // Left empty on purpose: the `@518w.jpg` variant is unverified for
             // animated sources, and Telegram generates a frame preview itself.
-            thumbnail_url: String::new(),
+            thumbnail_url: None,
         }
     } else {
         Media::Illustration {
             thumbnail_url: Some(thumb_url_for(&parsed, &url)),
-            url,
+            source: MediaSource::remote(url),
             fallback_url: None,
         }
     })
@@ -791,13 +788,12 @@ mod tests {
         assert!(!fetched.sensitive);
         assert_eq!(fetched.media.len(), 1);
         match &fetched.media[0] {
-            Media::Illustration {
-                url,
+            media @ Media::Illustration {
                 thumbnail_url,
                 fallback_url,
                 ..
             } => {
-                assert_eq!(url, "https://i0.hdslb.com/bfs/new_dyn/a.jpg");
+                assert_eq!(media.url(), "https://i0.hdslb.com/bfs/new_dyn/a.jpg");
                 assert_eq!(
                     thumbnail_url.as_deref(),
                     Some("https://i0.hdslb.com/bfs/new_dyn/a.jpg@518w.jpg")
@@ -838,11 +834,9 @@ mod tests {
             "",
         ));
         match &fetched.media[0] {
-            Media::Animated {
-                url, thumbnail_url, ..
-            } => {
-                assert_eq!(url, "https://i0.hdslb.com/bfs/new_dyn/a.gif");
-                assert_eq!(thumbnail_url, "");
+            media @ Media::Animated { thumbnail_url, .. } => {
+                assert_eq!(media.url(), "https://i0.hdslb.com/bfs/new_dyn/a.gif");
+                assert_eq!(*thumbnail_url, None);
             }
             other => panic!("{other:?}"),
         }
@@ -904,10 +898,8 @@ mod tests {
         );
         assert_eq!(fetched.media.len(), 2);
         match &fetched.media[0] {
-            Media::Illustration {
-                url, thumbnail_url, ..
-            } => {
-                assert_eq!(url, "https://i0.hdslb.com/bfs/new_dyn/a.jpg");
+            media @ Media::Illustration { thumbnail_url, .. } => {
+                assert_eq!(media.url(), "https://i0.hdslb.com/bfs/new_dyn/a.jpg");
                 assert_eq!(
                     thumbnail_url.as_deref(),
                     Some("https://i0.hdslb.com/bfs/new_dyn/a.jpg@518w.jpg")
@@ -1228,7 +1220,7 @@ mod tests {
     fn image_handles_uppercase_gif_queries_and_existing_resize_suffix() {
         assert!(matches!(
             image("http://i0.hdslb.com/bfs/new_dyn/a.GIF?w=100"),
-            Some(Media::Animated { url, .. }) if url == "https://i0.hdslb.com/bfs/new_dyn/a.GIF?w=100"
+            Some(Media::Animated { source, .. }) if source.remote_url() == Some("https://i0.hdslb.com/bfs/new_dyn/a.GIF?w=100")
         ));
         assert!(matches!(
             image("https://i0.hdslb.com/bfs/new_dyn/b.jpg?x=1"),
@@ -1293,26 +1285,27 @@ mod tests {
         assert!(matches!(
             &fetched.media[0],
             Media::Video {
-                url,
+                source,
                 thumbnail_url,
                 fallback_url: None,
-            } if url == "https://upos-sz-mirrorcos.bilivideo.com/live1.mp4?e=1"
-                && thumbnail_url == "https://i0.hdslb.com/bfs/new_dyn/still1.jpg@518w.jpg"
+            } if source.remote_url() == Some("https://upos-sz-mirrorcos.bilivideo.com/live1.mp4?e=1")
+                && thumbnail_url.as_deref() == Some("https://i0.hdslb.com/bfs/new_dyn/still1.jpg@518w.jpg")
         ));
         assert!(matches!(
             &fetched.media[1],
-            Media::Illustration { url, .. }
-                if url == "https://i0.hdslb.com/bfs/new_dyn/still2.jpg"
+            Media::Illustration { source, .. }
+                if source.remote_url() == Some("https://i0.hdslb.com/bfs/new_dyn/still2.jpg")
         ));
         assert!(matches!(
             &fetched.media[2],
-            Media::Animated { url, thumbnail_url }
-                if url == "https://i0.hdslb.com/bfs/new_dyn/anim3.gif" && thumbnail_url.is_empty()
+            Media::Animated { source, thumbnail_url }
+                if source.remote_url() == Some("https://i0.hdslb.com/bfs/new_dyn/anim3.gif")
+                    && thumbnail_url.is_none()
         ));
         assert!(matches!(
             &fetched.media[3],
-            Media::Illustration { url, .. }
-                if url == "https://i0.hdslb.com/bfs/new_dyn/still4.jpg"
+            Media::Illustration { source, .. }
+                if source.remote_url() == Some("https://i0.hdslb.com/bfs/new_dyn/still4.jpg")
         ));
 
         // Legacy `major.draw.items` also supports `live_url`.
@@ -1329,11 +1322,11 @@ mod tests {
         assert!(matches!(
             draw_fetched.media.as_slice(),
             [Media::Video {
-                url,
+                source,
                 thumbnail_url,
                 fallback_url: None,
-            }] if url == "https://upos-sz-mirrorali.bilivideo.cn/draw_live.mp4"
-                && thumbnail_url == "https://i0.hdslb.com/bfs/new_dyn/draw_still.png@518w.jpg"
+            }] if source.remote_url() == Some("https://upos-sz-mirrorali.bilivideo.cn/draw_live.mp4")
+                && thumbnail_url.as_deref() == Some("https://i0.hdslb.com/bfs/new_dyn/draw_still.png@518w.jpg")
         ));
     }
 

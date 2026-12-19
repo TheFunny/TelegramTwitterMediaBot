@@ -496,7 +496,7 @@ mod tests {
         let illustration = pixiv::fetch(126839080).await.unwrap();
         let fetched: Fetched = illustration.into();
         let url = match fetched.media.first() {
-            Some(crate::media::Media::Illustration { url, .. }) => url.clone(),
+            Some(media @ crate::media::Media::Illustration { .. }) => media.url().to_string(),
             other => panic!("expected illustration media, got {other:?}"),
         };
         assert!(url.contains("i.pximg.net"));

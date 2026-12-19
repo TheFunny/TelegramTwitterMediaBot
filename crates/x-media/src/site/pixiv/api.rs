@@ -5,7 +5,7 @@
 
 use super::interface::Illustration;
 use super::model::{IllustrationModel, UgoiraFrameModel, UgoiraMetadataModel};
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::FetchError;
 use std::collections::HashMap;
 use std::env;
@@ -280,13 +280,14 @@ impl PixivAPI {
             // swallowing it would present a transient zip-download error as
             // "this post has no media", with the retries skipped.
             match self.ugoira_video(illust_id).await {
-                Ok(Some((mp4_path, _keep_alive))) => {
+                Ok(Some((mp4_path, keep_alive))) => {
+                    let thumbnail_url = (!model.image_urls.medium.is_empty())
+                        .then(|| model.image_urls.medium.clone());
                     illustration.media.push(Media::Video {
-                        url: mp4_path,
-                        thumbnail_url: model.image_urls.medium.clone(),
+                        source: MediaSource::local(mp4_path, std::sync::Arc::new(keep_alive)),
+                        thumbnail_url,
                         fallback_url: None,
                     });
-                    illustration._keep_alive = Some(std::sync::Arc::new(_keep_alive));
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -328,7 +329,7 @@ impl PixivAPI {
     async fn ugoira_video(
         &self,
         illust_id: u64,
-    ) -> Result<Option<(String, tempfile::TempDir)>, FetchError> {
+    ) -> Result<Option<(PathBuf, tempfile::TempDir)>, FetchError> {
         if crate::site::ffmpeg_missing() {
             return Ok(None);
         }
@@ -454,7 +455,7 @@ impl PixivAPI {
                 )));
             }
         };
-        let encode_result: Result<String, String> = async {
+        let encode_result: Result<PathBuf, String> = async {
             let output = out_dir.path().join("ugoira.mp4");
             let list_str = list_path.to_string_lossy().into_owned();
             let output_str = output.to_string_lossy().into_owned();
@@ -522,14 +523,14 @@ impl PixivAPI {
                     }
                 }
             }
-            Ok(output_str)
+            Ok(output)
         }
         .await;
         // `frames_dir` may hold hundreds of extracted frame files; clean it up
         // off the async executor thread.
         let _ = tokio::task::spawn_blocking(move || drop(frames_dir)).await;
         match encode_result {
-            Ok(output_str) => Ok(Some((output_str, out_dir))),
+            Ok(output_path) => Ok(Some((output_path, out_dir))),
             Err(message) => Err(FetchError::MediaPrep(format!(
                 "ugoira encode failed: {message}"
             ))),

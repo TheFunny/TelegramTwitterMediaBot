@@ -1,5 +1,5 @@
 use super::model;
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, Site, SiteFuture};
 use html_escape::encode_text;
 use regex::Regex;
@@ -53,7 +53,13 @@ async fn fetch_post_raw(url: &str) -> Result<Fetched, FetchError> {
 }
 
 fn is_hls_media(item: &Media) -> bool {
-    matches!(item, Media::Video { url, .. } if url.contains("playlist") || url.ends_with(".m3u8"))
+    matches!(
+        item,
+        Media::Video { source, .. }
+            if source
+                .remote_url()
+                .is_some_and(|url| url.contains("playlist") || url.ends_with(".m3u8"))
+    )
 }
 
 /// Inline cache-miss fetch: keep photos, drop HLS playlists without remuxing
@@ -73,13 +79,14 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     if !fetched.media.iter().any(is_hls_media) {
         return Ok(fetched);
     }
-    let out_dir = tempfile::Builder::new()
-        .prefix(crate::TEMP_FILE_PREFIX)
-        .tempdir()
-        .map_err(|e| FetchError::MediaPrep(format!("bsky video tempdir: {e}")))?;
+    let out_dir = std::sync::Arc::new(
+        tempfile::Builder::new()
+            .prefix(crate::TEMP_FILE_PREFIX)
+            .tempdir()
+            .map_err(|e| FetchError::MediaPrep(format!("bsky video tempdir: {e}")))?,
+    );
     let mut media = Vec::with_capacity(fetched.media.len());
     let key = cache_key(url).unwrap_or_else(|| "?".into());
-    let mut any_remuxed = false;
     let mut remux_failure: Option<String> = None;
     for (idx, item) in fetched.media.into_iter().enumerate() {
         if !is_hls_media(&item) {
@@ -89,13 +96,12 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         let url = item.url().to_string();
         match resolve_bsky_video(&url, out_dir.path(), idx).await {
             Ok(Some(mp4_path)) => {
-                any_remuxed = true;
                 let thumbnail_url = match &item {
                     Media::Video { thumbnail_url, .. } => thumbnail_url.clone(),
-                    _ => String::new(),
+                    _ => None,
                 };
                 media.push(Media::Video {
-                    url: mp4_path.to_string_lossy().into_owned(),
+                    source: MediaSource::local(mp4_path, std::sync::Arc::clone(&out_dir)),
                     thumbnail_url,
                     fallback_url: None,
                 });
@@ -116,9 +122,6 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
         return Err(FetchError::MediaPrep(format!(
             "bsky video remux failed: {reason}"
         )));
-    }
-    if any_remuxed {
-        fetched._keep_alive = Some(std::sync::Arc::new(out_dir));
     }
     fetched.media = media;
     Ok(fetched)
@@ -484,7 +487,7 @@ impl Post {
                     match embed {
                         model::Media::Images { images } => {
                             media.extend(images.into_iter().map(|image| Media::Illustration {
-                                url: image.fullsize,
+                                source: MediaSource::remote(image.fullsize),
                                 thumbnail_url: Some(image.thumb),
                                 fallback_url: None,
                             }));
@@ -494,8 +497,8 @@ impl Post {
                             thumbnail,
                         } => {
                             media.push(Media::Video {
-                                url: playlist,
-                                thumbnail_url: thumbnail.unwrap_or_default(),
+                                source: MediaSource::remote(playlist),
+                                thumbnail_url: thumbnail.filter(|s| !s.is_empty()),
                                 fallback_url: None,
                             });
                         }
@@ -553,7 +556,6 @@ impl From<Post> for Fetched {
             sensitive: post.sensitive,
             site_id: "bsky",
             render_data,
-            _keep_alive: None,
             alias_cache_keys,
         }
     }
@@ -779,7 +781,7 @@ mod tests {
         }));
         let post = Post::from_json(&video_no_thumb.to_string(), "3v".into()).unwrap();
         assert_eq!(post.media.len(), 1);
-        assert_eq!(post.media[0].thumbnail_url(), Some(""));
+        assert_eq!(post.media[0].thumbnail_url(), None);
 
         // 4. Unknown future embed $type -> Ok, no media.
         let unknown_embed = thread_json(serde_json::json!({

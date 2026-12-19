@@ -67,12 +67,6 @@ pub struct Fetched {
     pub site_id: &'static str,
     /// Raw values (pre-escaped) for user-customizable caption formats.
     pub(crate) render_data: Option<RenderData>,
-    /// Keeps temp files (e.g. an encoded ugoira MP4) alive until the caller
-    /// finishes uploading; not part of the public contract. Shared rather than
-    /// owned because one fetched post can serve several sends — the bot shares
-    /// one in-flight fetch between concurrent duplicates of the same link — and
-    /// the files have to outlive every one of them.
-    pub(crate) _keep_alive: Option<std::sync::Arc<tempfile::TempDir>>,
     /// Additional normalized cache keys (for example, a Bluesky post's
     /// `bsky:<did>/<rkey>` alongside its canonical `bsky:<handle>/<rkey>`).
     pub(crate) alias_cache_keys: Vec<String>,
@@ -126,14 +120,23 @@ impl Fetched {
         })
     }
 
-    /// A reference to the temp dir keeping locally produced media (ugoira MP4,
-    /// bsky remux MP4) alive. The bot keeps it while its task may still be
-    /// retried by the queue, which runs after this [`Fetched`] is dropped and
-    /// its temp files would otherwise be gone. `None` when no such dir exists;
-    /// each clone keeps the directory alive for as long as it lives, so two
-    /// sends of one post can each hold the same files.
-    pub fn keep_alive(&self) -> Option<std::sync::Arc<tempfile::TempDir>> {
-        self._keep_alive.clone()
+    /// Distinct temp dirs keeping this post's locally produced media (ugoira
+    /// MP4, bsky remux MP4, misskey WebM transcode) alive. Deduplicated by
+    /// `Arc::ptr_eq` because multiple local media items in one post share one
+    /// output directory. The bot retains these handles while queued retries may
+    /// still read the local files after `Fetched` is dropped.
+    pub fn keep_alive_dirs(&self) -> Vec<std::sync::Arc<tempfile::TempDir>> {
+        let mut dirs: Vec<std::sync::Arc<tempfile::TempDir>> = Vec::new();
+        for item in &self.media {
+            if let Some(dir) = item.source().keep_alive()
+                && !dirs
+                    .iter()
+                    .any(|existing| std::sync::Arc::ptr_eq(existing, &dir))
+            {
+                dirs.push(dir);
+            }
+        }
+        dirs
     }
 
     /// Additional normalized cache keys pointing to the same post (e.g.
@@ -522,7 +525,7 @@ mod tests {
     /// the files must outlive all of them — but no longer than the last one.
     #[test]
     fn a_keep_alive_clone_outlives_the_fetched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
         let file = dir.path().join("media.mp4");
         std::fs::write(&file, b"mp4").unwrap();
         let fetched = Fetched {
@@ -530,15 +533,34 @@ mod tests {
             caption: String::new(),
             title: String::new(),
             content: String::new(),
-            media: Vec::new(),
+            media: vec![
+                crate::media::Media::Video {
+                    source: crate::media::MediaSource::local(
+                        file.clone(),
+                        std::sync::Arc::clone(&dir),
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                crate::media::Media::Video {
+                    source: crate::media::MediaSource::local(
+                        file.clone(),
+                        std::sync::Arc::clone(&dir),
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+            ],
             sensitive: false,
             site_id: "twitter",
             render_data: None,
-            _keep_alive: Some(std::sync::Arc::new(dir)),
             alias_cache_keys: Vec::new(),
         };
+        drop(dir);
 
-        let shared = fetched.keep_alive().expect("a temp dir to share");
+        let dirs = fetched.keep_alive_dirs();
+        assert_eq!(dirs.len(), 1, "shared temp dir must be deduplicated");
+        let shared = dirs.into_iter().next().unwrap();
         drop(fetched);
         assert!(file.exists(), "the file must survive the fetched post");
 

@@ -211,19 +211,29 @@ pub(super) fn media_to_payload_with_key(
     sensitive: bool,
     key: Option<&str>,
 ) -> Option<MediaItemPayload> {
-    let url = media.url();
-    // Only adapter-produced temp files may be non-HTTP. A bare path from an
-    // upstream JSON field must never reach InputFile::file(). Check the cheap
-    // HTTP prefix first so normal remote URLs skip `is_own_temp_file`'s
-    // blocking filesystem `canonicalize()` call.
-    if !crate::send::is_http_url(url) && !x_media::is_own_temp_file(std::path::Path::new(url)) {
-        match key {
-            Some(key) => log::warn!("dropping media with a non-URL upstream path for [key={key}]"),
-            None => log::warn!("dropping media with a non-URL upstream path"),
+    let media_ref = match media.source() {
+        x_media::media::MediaSource::Remote(url) => {
+            // Untrusted upstream strings must be HTTP(S) URLs so a bare path
+            // from upstream JSON can never reach InputFile::file().
+            if !crate::send::is_http_url(url) {
+                match key {
+                    Some(key) => {
+                        log::warn!("dropping media with a non-URL upstream path for [key={key}]")
+                    }
+                    None => log::warn!("dropping media with a non-URL upstream path"),
+                }
+                return None;
+            }
+            MediaRef::Source(url.clone())
         }
-        return None;
-    }
-    let media_ref = MediaRef::Source(url.to_string());
+        x_media::media::MediaSource::Local { path, .. } => {
+            let Some(path_str) = path.to_str() else {
+                log::warn!("dropping local media with non-UTF-8 path");
+                return None;
+            };
+            MediaRef::Source(path_str.to_string())
+        }
+    };
     let fallback_url = media
         .smaller_url()
         .filter(|url| crate::send::is_http_url(url))
@@ -786,11 +796,13 @@ async fn send_fetched_post(
         cache_data,
         locale,
     );
-    // Hand the keep-alive temp dir (ugoira / bsky remux MP4) to the retry
-    // registry so queued retries can still read the local file after `fetched`
-    // drops. Shared (`Arc`), so concurrent duplicates hold their own ref.
-    if let Some(dir) = fetched.keep_alive() {
-        send::KEEP_ALIVE.lock().push(dir);
+    // Hand the keep-alive temp dirs (ugoira / bsky remux / misskey transcode)
+    // to the retry registry so queued retries can still read the local files
+    // after `fetched` drops. Shared (`Arc`), so concurrent duplicates hold
+    // their own ref.
+    let keep_alive = fetched.keep_alive_dirs();
+    if !keep_alive.is_empty() {
+        send::KEEP_ALIVE.lock().extend(keep_alive);
     }
     dispatch_send(ctx, target.chat_id, reply_to, &task, &key, locale, started).await;
 }
@@ -1052,15 +1064,16 @@ mod tests {
     #[test]
     fn media_to_payload_rejects_an_upstream_local_path() {
         let media = Media::Illustration {
-            url: "/etc/passwd".into(),
+            source: x_media::media::MediaSource::remote("/etc/passwd"),
             thumbnail_url: Some("/etc/passwd".into()),
             fallback_url: Some("https://safe.example/fallback.jpg".into()),
         };
         assert!(media_to_payload(&media, false).is_none());
     }
 
-    /// Adapter output (bsky remux, pixiv ugoira) lives at `tgxmb-XXXX/video.mp4`
-    /// under the OS temp dir: the prefix is on the directory, so it must pass.
+    /// Adapter output (bsky remux, pixiv ugoira, misskey transcode) arrives as
+    /// `MediaSource::Local` carrying its `Arc<TempDir>` handle, so it passes
+    /// directly without filesystem guessing.
     #[test]
     fn media_to_payload_accepts_an_adapter_temp_video() {
         let dir = tempfile::Builder::new()
@@ -1070,8 +1083,8 @@ mod tests {
         let path = dir.path().join("video.mp4");
         std::fs::write(&path, b"mp4").unwrap();
         let media = Media::Video {
-            url: path.to_string_lossy().into_owned(),
-            thumbnail_url: String::new(),
+            source: x_media::media::MediaSource::local(path, std::sync::Arc::new(dir)),
+            thumbnail_url: None,
             fallback_url: None,
         };
         assert!(matches!(
@@ -1083,19 +1096,13 @@ mod tests {
         ));
     }
 
-    /// A `tgxmb-` directory outside the OS temp dir is an upstream-chosen path,
-    /// not one of ours, and must still be dropped.
+    /// An upstream string naming a `tgxmb-` path still arrives as
+    /// `MediaSource::Remote` and is rejected because it is not an HTTP(S) URL.
     #[test]
     fn media_to_payload_rejects_a_tgxmb_dir_outside_the_temp_root() {
-        let dir = tempfile::Builder::new()
-            .prefix(x_media::TEMP_FILE_PREFIX)
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
-        let path = dir.path().join("video.mp4");
-        std::fs::write(&path, b"mp4").unwrap();
         let media = Media::Video {
-            url: path.to_string_lossy().into_owned(),
-            thumbnail_url: String::new(),
+            source: x_media::media::MediaSource::remote("/tmp/tgxmb-fake/video.mp4"),
+            thumbnail_url: None,
             fallback_url: None,
         };
         assert!(media_to_payload(&media, false).is_none());
@@ -1668,8 +1675,8 @@ mod tests {
     #[test]
     fn single_animated_media_routes_to_send_animation() {
         let media = Media::Animated {
-            url: "https://video.twimg.com/g.mp4".into(),
-            thumbnail_url: "https://pbs.twimg.com/g.jpg".into(),
+            source: x_media::media::MediaSource::remote("https://video.twimg.com/g.mp4"),
+            thumbnail_url: Some("https://pbs.twimg.com/g.jpg".into()),
         };
         let payload = media_to_payload(&media, true).expect("animated media payload");
         assert!(

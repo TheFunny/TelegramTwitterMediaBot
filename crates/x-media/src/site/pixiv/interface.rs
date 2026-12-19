@@ -1,5 +1,5 @@
 use super::model::{IllustrationModel, ImageUrlsModel};
-use crate::media::Media;
+use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, Site, SiteFuture};
 use html_escape::{encode_double_quoted_attribute, encode_text};
 use regex::Regex;
@@ -180,8 +180,6 @@ pub struct Illustration {
     tags: Vec<String>,
     pub(crate) media: Vec<Media>,
     nsfw: bool,
-    /// Keeps a temp dir (ugoira MP4) alive until the send completes.
-    pub(crate) _keep_alive: Option<std::sync::Arc<tempfile::TempDir>>,
 }
 
 impl Illustration {
@@ -258,7 +256,6 @@ impl Illustration {
             tags,
             media,
             nsfw,
-            _keep_alive: None,
         }
     }
 }
@@ -272,7 +269,7 @@ fn page_illustration(original: Option<String>, urls: &ImageUrlsModel) -> Option<
         return None;
     }
     Some(Media::Illustration {
-        url,
+        source: MediaSource::remote(url),
         thumbnail_url: Some(urls.medium.clone()),
         fallback_url: Some(urls.large.clone()),
     })
@@ -304,7 +301,6 @@ impl From<Illustration> for Fetched {
             sensitive: illustration.nsfw,
             site_id: "pixiv",
             render_data,
-            _keep_alive: illustration._keep_alive,
             alias_cache_keys: Vec::new(),
         }
     }
@@ -534,8 +530,8 @@ mod tests {
         let fetched: Fetched = parse(v).into();
         assert_eq!(fetched.media.len(), 1);
         match &fetched.media[0] {
-            Media::Illustration { url, .. } => {
-                assert_eq!(url, "https://i.pximg.net/single.jpg")
+            media @ Media::Illustration { .. } => {
+                assert_eq!(media.url(), "https://i.pximg.net/single.jpg")
             }
             other => panic!("expected Illustration, got {other:?}"),
         }
@@ -554,8 +550,8 @@ mod tests {
         let fetched: Fetched = parse(v).into();
         assert_eq!(fetched.media.len(), 1);
         match &fetched.media[0] {
-            Media::Illustration { url, .. } => {
-                assert_eq!(url, "https://i.pximg.net/fallback.jpg")
+            media @ Media::Illustration { .. } => {
+                assert_eq!(media.url(), "https://i.pximg.net/fallback.jpg")
             }
             other => panic!("expected Illustration, got {other:?}"),
         }
@@ -568,7 +564,7 @@ mod tests {
         // Neither `meta_single_page.original_image_url` nor `image_urls.
         // original` is set: the work is still deliverable as `large`.
         match fetched.media.as_slice() {
-            [Media::Illustration { url, .. }] => assert_eq!(url, "large.jpg"),
+            [media @ Media::Illustration { .. }] => assert_eq!(media.url(), "large.jpg"),
             other => panic!("expected the large variant, got {other:?}"),
         }
     }
@@ -593,7 +589,7 @@ mod tests {
             .media
             .iter()
             .map(|media| match media {
-                Media::Illustration { url, .. } => url.as_str(),
+                Media::Illustration { .. } => media.url(),
                 other => panic!("expected Illustration, got {other:?}"),
             })
             .collect();
