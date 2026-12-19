@@ -36,8 +36,8 @@ use crate::media::Media;
 use crate::site::{FetchError, Fetched, RenderData, Site, SiteFuture, compose_text};
 use html_escape::encode_text;
 use regex::Regex;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 const API_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail";
 
@@ -87,10 +87,11 @@ pub(crate) fn cookie_configured() -> bool {
     COOKIE.is_some()
 }
 
-/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Only a successful
-/// fetch is cached so a transient startup/network hiccup can recover on a later
-/// request while avoiding extra round trips once cookies are obtained.
-static BUVID: LazyLock<tokio::sync::Mutex<Option<String>>> = LazyLock::new(Default::default);
+/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Populated once on
+/// the first successful fetch (lock-free atomic load thereafter) so a transient
+/// startup/network hiccup can recover on a later request while avoiding extra
+/// round trips and per-request clones once cookies are obtained.
+static BUVID: OnceLock<String> = OnceLock::new();
 
 /// Registry entry for the bilibili adapter (see [`crate::site::Site`]).
 pub struct BilibiliSite;
@@ -173,21 +174,12 @@ async fn cookie() -> Option<String> {
         cached_buvid(),
         ticket::cached_web_ticket(USER_AGENT, REFERER, ORIGIN)
     );
-    assemble_cookie(buvid.as_deref(), web_ticket.as_deref())
+    assemble_cookie(buvid, web_ticket.as_deref())
 }
 
-async fn cached_buvid() -> Option<String> {
-    // ponytail: cached for the process lifetime, a failed attempt included.
-    // Refetching after a `-352` would mint a new device id for the same
-    // flagged IP — the escalation path is BILIBILI_COOKIE.
-    {
-        // The guard is released before the request below: held across it, the
-        // first fingerprint call serialized every concurrent bilibili fetch
-        // behind one round trip.
-        let cached = BUVID.lock().await;
-        if let Some(cookie) = cached.as_ref() {
-            return Some(cookie.clone());
-        }
+async fn cached_buvid() -> Option<&'static str> {
+    if let Some(cookie) = BUVID.get() {
+        return Some(cookie.as_str());
     }
     let fetched = match fetch_buvid().await {
         Ok(Some(cookie)) => cookie,
@@ -197,9 +189,9 @@ async fn cached_buvid() -> Option<String> {
             return None;
         }
     };
-    // A caller that got there first wins (`get_or_insert`): two requests racing
+    // A caller that got there first wins (`get_or_init`): two requests racing
     // the first time cost a duplicate fingerprint call, never a wrong cookie.
-    Some(BUVID.lock().await.get_or_insert(fetched).clone())
+    Some(BUVID.get_or_init(|| fetched).as_str())
 }
 
 fn assemble_cookie(buvid: Option<&str>, web_ticket: Option<&str>) -> Option<String> {
