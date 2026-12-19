@@ -510,7 +510,8 @@ pub(crate) async fn handle_task(
     ctx: &AppContext<'_>,
     payload: serde_json::Value,
 ) -> Result<(), QueueError> {
-    let task: Task = match serde_json::from_value(payload.clone()) {
+    use serde::Deserialize;
+    let task: Task = match Task::deserialize(&payload) {
         Ok(task) => task,
         Err(e) => {
             return Err(QueueError::Permanent {
@@ -629,7 +630,8 @@ pub(crate) async fn dead_letter_notify(
     // A dead-lettered task never runs again, and the queue dead-letters retry
     // exhaustion itself (the handler is not called again), so this is the only
     // place that sees the final payload.
-    let task = serde_json::from_value::<Task>(payload.clone()).ok();
+    use serde::Deserialize;
+    let task = Task::deserialize(&payload).ok();
     if let Some(task) = &task {
         settle_task(ctx, task, Settled::Failed).await;
     } else {
@@ -650,7 +652,7 @@ pub(crate) async fn dead_letter_notify(
     let captured_locale = task.as_ref().and_then(Task::locale).or_else(|| {
         payload
             .get("locale")
-            .and_then(|v| serde_json::from_value::<Locale>(v.clone()).ok())
+            .and_then(|v| Locale::deserialize(v).ok())
     });
     let locale = resolve_background_locale(ctx, notify_chat_id, captured_locale).await;
     notify_failure(

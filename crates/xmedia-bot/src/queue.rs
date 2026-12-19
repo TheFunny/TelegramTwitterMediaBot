@@ -144,13 +144,18 @@ pub struct PersistentTaskQueue {
 
 struct LeasedRow {
     id: String,
-    payload: String,
+    payload: Arc<str>,
     attempts: i32,
     /// Random token for *this* lease. Every write-back the worker makes is
     /// guarded by it, so a lease that expired (heartbeat starved, host
     /// suspended) and was re-leased by another worker cannot be written by
     /// its former holder.
     lease_token: String,
+}
+
+enum LeaseAttempt {
+    Leased(LeasedRow),
+    NextDue(Option<f64>),
 }
 
 /// The row is no longer ours: its lease expired and another worker took it.
@@ -512,20 +517,23 @@ impl QueueWorker {
 
     async fn run_loop(self) {
         while !self.stop.load(Ordering::Relaxed) {
-            match self.lease_next().await {
-                Ok(Some(row)) => {
+            match self.lease_or_next_due().await {
+                Ok(LeaseAttempt::Leased(row)) => {
                     let id = row.id.clone();
                     let token = row.lease_token.clone();
-                    let payload: Value = serde_json::from_str(&row.payload).unwrap_or(Value::Null);
+                    let raw_payload = Arc::clone(&row.payload);
                     let attempts = row.attempts;
                     let worker = self.clone();
                     if let Err(e) = tokio::spawn(async move { worker.process(row).await }).await {
+                        // Parse the raw payload only when the task actually
+                        // panicked instead of eagerly parsing on every run.
+                        let payload: Value =
+                            serde_json::from_str(&raw_payload).unwrap_or(Value::Null);
                         self.recover_panicked_row(&id, &token, payload, attempts, e)
                             .await;
                     }
                 }
-                Ok(None) => {
-                    let wait_until = self.earliest_run_after().await;
+                Ok(LeaseAttempt::NextDue(wait_until)) => {
                     let notified = self.notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
@@ -581,66 +589,73 @@ impl QueueWorker {
         }
     }
 
-    /// Leases the oldest due row (sets it `in_progress` with a lock TTL).
-    /// Errors are surfaced so the caller can back off instead of spinning.
-    async fn lease_next(&self) -> Result<Option<LeasedRow>, rusqlite::Error> {
-        self.pool.with_conn(|conn| {
-            // BEGIN IMMEDIATE: with several workers, a deferred transaction
-            // that read before another worker's lease commit would fail with
-            // SQLITE_BUSY_SNAPSHOT. Taking the write lock up front serializes
-            // leases and re-reads the freshest committed state.
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let now = now_f64();
-            let row = tx.query_row(
-                "SELECT id, payload, attempts FROM tasks WHERE status='pending' AND run_after <= ?1 AND locked_until <= ?1 \
-                 ORDER BY run_after LIMIT 1",
-                params![now],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i32>(2)?,
-                    ))
-                },
-            );
-            let (id, payload, attempts) = match row {
-                Ok(row) => row,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    tx.commit()?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            };
-            let lease_token = format!("{:016x}", rand::random::<u64>());
-            tx.execute(
-                "UPDATE tasks SET status='in_progress', locked_until=?1, lease_token=?2 WHERE id=?3",
-                params![now + LOCK_TTL_SECONDS, lease_token, id],
-            )?;
-            tx.commit()?;
-            Ok(Some(LeasedRow {
-                id,
-                payload,
-                attempts,
-                lease_token,
-            }))
-        })
-        .await
-    }
-
-    async fn earliest_run_after(&self) -> Option<f64> {
+    /// Probes for a due pending row and leases it in one `with_conn` call.
+    ///
+    /// Runs a lightweight read-only `MIN(run_after)` probe first so idle
+    /// workers (empty queue or only future-scheduled tasks) never acquire
+    /// SQLite's global `BEGIN IMMEDIATE` write lock and never need a second
+    /// `spawn_blocking` round trip to compute their sleep deadline.
+    async fn lease_or_next_due(&self) -> Result<LeaseAttempt, rusqlite::Error> {
         self.pool
-            .with_conn_or(
-                log::Level::Error,
-                "queue timing query failed",
-                None,
-                |conn| {
-                    conn.query_row(
-                        "SELECT MIN(run_after) FROM tasks WHERE status='pending'",
-                        [],
-                        |row| row.get::<_, Option<f64>>(0),
-                    )
-                },
-            )
+            .with_conn(|conn| {
+                let now = now_f64();
+                let next_due: Option<f64> = conn
+                    .prepare_cached("SELECT MIN(run_after) FROM tasks WHERE status='pending'")?
+                    .query_row([], |row| row.get(0))?;
+                match next_due {
+                    None => return Ok(LeaseAttempt::NextDue(None)),
+                    Some(earliest) if earliest > now => {
+                        return Ok(LeaseAttempt::NextDue(Some(earliest)));
+                    }
+                    Some(_) => {}
+                }
+
+                // BEGIN IMMEDIATE: with several workers, a deferred transaction
+                // that read before another worker's lease commit would fail with
+                // SQLITE_BUSY_SNAPSHOT. Taking the write lock up front serializes
+                // leases and re-reads the freshest committed state.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now = now_f64();
+                let row = tx
+                    .prepare_cached(
+                        "SELECT id, payload, attempts FROM tasks \
+                         WHERE status='pending' AND run_after <= ?1 AND locked_until <= ?1 \
+                         ORDER BY run_after LIMIT 1",
+                    )?
+                    .query_row(params![now], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i32>(2)?,
+                        ))
+                    });
+                let (id, payload, attempts) = match row {
+                    Ok(row) => row,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        let next_due: Option<f64> = tx
+                            .prepare_cached(
+                                "SELECT MIN(run_after) FROM tasks WHERE status='pending'",
+                            )?
+                            .query_row([], |row| row.get(0))?;
+                        tx.commit()?;
+                        return Ok(LeaseAttempt::NextDue(next_due));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let lease_token = format!("{:016x}", rand::random::<u64>());
+                tx.prepare_cached(
+                    "UPDATE tasks SET status='in_progress', locked_until=?1, lease_token=?2 \
+                     WHERE id=?3",
+                )?
+                .execute(params![now + LOCK_TTL_SECONDS, lease_token, id])?;
+                tx.commit()?;
+                Ok(LeaseAttempt::Leased(LeasedRow {
+                    id,
+                    payload: Arc::from(payload),
+                    attempts,
+                    lease_token,
+                }))
+            })
             .await
     }
 
@@ -953,6 +968,54 @@ mod tests {
         // 1800s flood-control wait used to become 300s and earn another 429.
         assert_eq!(scaled_retry_delay(1800.0, 0), 1800.0);
         assert_eq!(scaled_retry_delay(1800.0, 1), 1800.0);
+    }
+
+    #[tokio::test]
+    async fn idle_lease_probe_skips_write_lock_for_empty_and_future_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("q.db");
+        let pool = crate::db::open_store(db_path.to_str().unwrap()).unwrap();
+        let queue = PersistentTaskQueue::new(Arc::clone(&pool));
+        let worker = QueueWorker {
+            pool: Arc::clone(&pool),
+            notify: Arc::new(Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            handler: Arc::new(|_| Box::pin(async { Ok(()) })),
+            dead_letter: Arc::new(|_, _| Box::pin(async {})),
+        };
+
+        // Hold SQLite's global write lock on a separate connection: if
+        // `lease_or_next_due` attempted `BEGIN IMMEDIATE` on an empty or
+        // future-only queue, it would block for the 5s busy_timeout.
+        let mut writer = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let empty = tokio::time::timeout(Duration::from_millis(500), worker.lease_or_next_due())
+            .await
+            .expect("empty queue probe must not wait on SQLite write lock")
+            .unwrap();
+        assert!(matches!(empty, LeaseAttempt::NextDue(None)));
+        drop(tx);
+
+        let future_ts = now_f64() + 3600.0;
+        queue
+            .enqueue(serde_json::json!({"ok": true}), future_ts)
+            .await
+            .unwrap();
+
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let future = tokio::time::timeout(Duration::from_millis(500), worker.lease_or_next_due())
+            .await
+            .expect("future-only queue probe must not wait on SQLite write lock")
+            .unwrap();
+        match future {
+            LeaseAttempt::NextDue(Some(ts)) => assert!((ts - future_ts).abs() < 1e-3),
+            _ => panic!("expected NextDue(Some(future_ts))"),
+        }
+        drop(tx);
     }
 
     /// Puts a row into the state a worker holds while running it.
