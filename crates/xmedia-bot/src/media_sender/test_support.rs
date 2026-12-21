@@ -237,7 +237,10 @@ pub(crate) struct MockSender {
     messages: Mutex<Vec<String>>,
     /// The reply target of every `send_message`, in order.
     message_replies: Mutex<Vec<Option<i64>>>,
+    /// Captions passed to `send_media_group`/`send_document`/`edit_message_caption`, in order.
     captions: Mutex<Vec<String>>,
+    /// Number of items passed to each `send_media_group` call, in order.
+    group_sizes: Mutex<Vec<usize>>,
     answers: Mutex<Vec<Option<String>>>,
     /// `(chat, message, text)` of every text rewrite, in order.
     edited_texts: Mutex<Vec<(i64, i64, String)>>,
@@ -301,6 +304,7 @@ impl MockSender {
             messages: Mutex::new(Vec::new()),
             message_replies: Mutex::new(Vec::new()),
             captions: Mutex::new(Vec::new()),
+            group_sizes: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             edited_texts: Mutex::new(Vec::new()),
             animation_files: Mutex::new(Vec::new()),
@@ -345,6 +349,11 @@ impl MockSender {
     /// Captions passed to `edit_message_caption`, in order.
     pub(crate) fn captions(&self) -> Vec<String> {
         self.captions.lock().clone()
+    }
+
+    /// Item counts passed to each `send_media_group` call, in order.
+    pub(crate) fn group_sizes(&self) -> Vec<usize> {
+        self.group_sizes.lock().clone()
     }
 
     /// Toast texts of the answered callback queries, in order.
@@ -397,6 +406,7 @@ impl MediaSender for MockSender {
         items: Vec<InputMedia>,
     ) -> BoxFuture<'_, Result<Vec<Message>, RequestError>> {
         Box::pin(async move {
+            self.group_sizes.lock().push(items.len());
             // Record the captions exactly as Telegram receives them (only
             // the first item of a group carries one), so tests can assert
             // what a recipient sees.

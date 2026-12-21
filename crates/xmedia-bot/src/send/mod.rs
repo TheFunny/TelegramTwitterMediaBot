@@ -753,7 +753,7 @@ async fn send_animation_via_upload(
             let PreparedItem {
                 media, keep_alive, ..
             } = prepared;
-            let PreparedMedia::GroupItem(boxed) = media else {
+            let PreparedMedia::GroupItem { media: boxed, .. } = media else {
                 unreachable!("an Animation payload prepares to InputMedia::Animation")
             };
             let InputMedia::Animation(animation) = *boxed else {
@@ -954,6 +954,12 @@ mod tests {
     fn upload_caps_match_telegrams_limits() {
         const { assert!(crate::photo::MAX_UPLOAD_BYTES == 10 * 1024 * 1024) };
         const { assert!(super::upload::MAX_MEDIA_UPLOAD_BYTES == 50 * 1024 * 1024) };
+        const { assert!(super::upload::MAX_MEDIA_GROUP_UPLOAD_BYTES == 45 * 1024 * 1024) };
+        const {
+            assert!(
+                super::upload::MAX_MEDIA_GROUP_UPLOAD_BYTES < super::upload::MAX_MEDIA_UPLOAD_BYTES
+            )
+        };
         const { assert!(crate::photo::MAX_PHOTO_DOWNLOAD_BYTES <= crate::photo::MAX_DECODE_BYTES) };
     }
 

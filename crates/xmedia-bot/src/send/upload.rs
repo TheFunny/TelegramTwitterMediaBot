@@ -35,6 +35,15 @@ static PREP_SLOTS: LazyLock<tokio::sync::Semaphore> =
 /// post was lost.
 pub(super) const MAX_MEDIA_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Cumulative file-byte budget for one `sendMediaGroup` multipart upload.
+/// Telegram caps the *entire* HTTP POST body at 50 MB (`RequestEntityTooLarge`),
+/// not each attachment individually — a 7–10 photo album of 8–10 MiB originals
+/// passes every per-photo 10 MiB check yet totals 60–100 MiB and fails with
+/// 413. Splitting groups at 45 MiB keeps each request well below both 50 MB
+/// decimal and 50 MiB binary limits after multipart framing, JSON metadata,
+/// and caption overhead.
+pub(super) const MAX_MEDIA_GROUP_UPLOAD_BYTES: u64 = 45 * 1024 * 1024;
+
 /// Whole-transfer budget for one fallback download. The prep slot (and the
 /// non-photo memory reservation) is held while this runs, and the idle window
 /// alone lets a server drip one byte every 29 s forever — so this path caps
@@ -90,6 +99,7 @@ enum DownloadedMedia {
     Streamed {
         file: NamedTempFile,
         ext: &'static str,
+        bytes_written: u64,
     },
 }
 
@@ -153,7 +163,11 @@ async fn download_media_for_upload(
     .map_err(classify)?;
     drop(out);
     let ext = sniff_ext(streamed.head_bytes());
-    Ok(DownloadedMedia::Streamed { file, ext })
+    Ok(DownloadedMedia::Streamed {
+        file,
+        ext,
+        bytes_written: streamed.bytes_written,
+    })
 }
 
 /// Which failure class a media download belongs to. Transport errors and
@@ -239,11 +253,28 @@ fn media_from_url(
     media_from(item, input_file_for(url)?, caption)
 }
 
-/// Either an item ready for `sendMediaGroup` / `sendAnimation`, or a file
-/// that must go out via `sendDocument` (e.g. a >20:1 aspect-ratio photo).
+/// Either an item ready for `sendMediaGroup` / `sendAnimation` (with the
+/// multipart file bytes it contributes toward Telegram's 50 MB request limit;
+/// `0` for remote URLs), or a file that must go out via `sendDocument` (e.g. a
+/// >20:1 aspect-ratio photo).
 pub(super) enum PreparedMedia {
-    GroupItem(Box<InputMedia>),
+    GroupItem {
+        media: Box<InputMedia>,
+        upload_bytes: u64,
+    },
     Document(std::path::PathBuf),
+}
+
+/// Byte size of a locally attached video thumbnail, if any (`0` when absent or
+/// a remote URL, which `input_media::media_from` omits).
+async fn local_thumbnail_bytes(item: &MediaItemPayload) -> u64 {
+    match item.thumbnail_url() {
+        Some(thumb) if !super::is_http_url(thumb) => tokio::fs::metadata(thumb)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// One item prepared for the upload fallback: the ready-to-send media plus
@@ -274,9 +305,16 @@ async fn prepare_photo_bytes(
     // Keep the permit inside the blocking closure. If the async future is
     // cancelled while `spawn_blocking` is still decoding, dropping the permit
     // here would undercount the process memory bound until that closure finishes.
-    let prep = tokio::task::spawn_blocking(move || {
+    let (prep, upload_bytes) = tokio::task::spawn_blocking(move || {
         let _budget = budget;
-        photo::prepare_inspected_photo(&bytes, inspected)
+        let prep = photo::prepare_inspected_photo(&bytes, inspected)?;
+        let upload_bytes = match &prep {
+            PhotoPrep::Upload(file) | PhotoPrep::SendAsDocument(file) => {
+                file.as_file().metadata().map(|m| m.len()).unwrap_or(0)
+            }
+            PhotoPrep::UseFallback => 0,
+        };
+        Ok::<_, String>((prep, upload_bytes))
     })
     .await
     .map_err(|e| FallbackError::Permanent {
@@ -290,7 +328,10 @@ async fn prepare_photo_bytes(
                 .map_err(|message| FallbackError::Permanent { message })?;
             Ok(Some(PreparedItem {
                 index,
-                media: PreparedMedia::GroupItem(Box::new(media)),
+                media: PreparedMedia::GroupItem {
+                    media: Box::new(media),
+                    upload_bytes,
+                },
                 keep_alive: Some(upload),
             }))
         }
@@ -326,7 +367,10 @@ where
             .map_err(|message| FallbackError::Permanent { message })?;
         return Ok(PreparedItem {
             index,
-            media: PreparedMedia::GroupItem(Box::new(media)),
+            media: PreparedMedia::GroupItem {
+                media: Box::new(media),
+                upload_bytes: 0,
+            },
             keep_alive: None,
         });
     }
@@ -348,13 +392,21 @@ where
                 }),
             }
         }
-        DownloadedMedia::Streamed { file, ext } => {
+        DownloadedMedia::Streamed {
+            file,
+            ext,
+            bytes_written,
+        } => {
             let path = file.path().to_path_buf();
+            let upload_bytes = bytes_written.saturating_add(local_thumbnail_bytes(&item).await);
             let media = media_from_streamed_file(&item, path, ext, caption)
                 .map_err(|message| FallbackError::Permanent { message })?;
             Ok(PreparedItem {
                 index,
-                media: PreparedMedia::GroupItem(Box::new(media)),
+                media: PreparedMedia::GroupItem {
+                    media: Box::new(media),
+                    upload_bytes,
+                },
                 keep_alive: Some(file),
             })
         }
@@ -415,11 +467,15 @@ pub(super) async fn prepare_upload_item(
                 message: "local media exceeds Telegram upload limit".into(),
             });
         }
+        let upload_bytes = size.saturating_add(local_thumbnail_bytes(&item).await);
         let media = media_from_file(&item, path.to_path_buf(), caption)
             .map_err(|message| FallbackError::Permanent { message })?;
         return Ok(PreparedItem {
             index,
-            media: PreparedMedia::GroupItem(Box::new(media)),
+            media: PreparedMedia::GroupItem {
+                media: Box::new(media),
+                upload_bytes,
+            },
             keep_alive: None,
         });
     }
@@ -453,13 +509,21 @@ pub(super) async fn prepare_upload_item(
                 }
             }
         }
-        Ok(DownloadedMedia::Streamed { file, ext }) => {
+        Ok(DownloadedMedia::Streamed {
+            file,
+            ext,
+            bytes_written,
+        }) => {
             let path = file.path().to_path_buf();
+            let upload_bytes = bytes_written.saturating_add(local_thumbnail_bytes(&item).await);
             let media = media_from_streamed_file(&item, path, ext, caption)
                 .map_err(|message| FallbackError::Permanent { message })?;
             Ok(PreparedItem {
                 index,
-                media: PreparedMedia::GroupItem(Box::new(media)),
+                media: PreparedMedia::GroupItem {
+                    media: Box::new(media),
+                    upload_bytes,
+                },
                 keep_alive: Some(file),
             })
         }
@@ -595,9 +659,42 @@ fn advance_partial_batch(task: &mut Task, sent: &[Message], sent_indices: &[usiz
     }
 }
 
+/// Splits consecutive `sendMediaGroup` items into sub-groups whose cumulative
+/// uploaded file bytes stay within `max_bytes`. Each sub-group always takes at
+/// least one item (so a single video between `max_bytes` and
+/// [`MAX_MEDIA_UPLOAD_BYTES`] still goes out on its own), preserving order and
+/// keeping any caption on the first item of the first sub-group.
+fn partition_group_by_bytes(
+    items: Vec<(usize, InputMedia, u64)>,
+    max_bytes: u64,
+) -> Vec<(Vec<InputMedia>, Vec<usize>)> {
+    let mut chunks = Vec::new();
+    let mut cur_items = Vec::new();
+    let mut cur_indices = Vec::new();
+    let mut cur_bytes: u64 = 0;
+
+    for (index, media, upload_bytes) in items {
+        if !cur_items.is_empty() && cur_bytes.saturating_add(upload_bytes) > max_bytes {
+            chunks.push((
+                std::mem::take(&mut cur_items),
+                std::mem::take(&mut cur_indices),
+            ));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(upload_bytes);
+        cur_items.push(media);
+        cur_indices.push(index);
+    }
+    if !cur_items.is_empty() {
+        chunks.push((cur_items, cur_indices));
+    }
+    chunks
+}
+
 /// Sends a prepared upload batch, splitting any >20:1 document items out of
-/// `sendMediaGroup` while keeping the caption on `sent[0]` so
-/// `edit_before_forward` targets the captioned message.
+/// `sendMediaGroup` and partitioning multipart media groups so no single
+/// request exceeds [`MAX_MEDIA_GROUP_UPLOAD_BYTES`], while keeping the caption
+/// on `sent[0]` so `edit_before_forward` targets the captioned message.
 async fn deliver_prepared_batch(
     sender: &dyn MediaSender,
     chat_id: i64,
@@ -607,13 +704,14 @@ async fn deliver_prepared_batch(
 ) -> Result<Vec<Message>, PartialDeliveryError> {
     let first_is_doc = matches!(ordered.first(), Some((_, PreparedMedia::Document(_))));
     let mut group_items = Vec::new();
-    let mut group_indices = Vec::new();
     let mut doc_paths = Vec::new();
     for (index, item) in ordered {
         match item {
-            PreparedMedia::GroupItem(media) => {
-                group_items.push(*media);
-                group_indices.push(index);
+            PreparedMedia::GroupItem {
+                media,
+                upload_bytes,
+            } => {
+                group_items.push((index, *media, upload_bytes));
             }
             PreparedMedia::Document(path) => doc_paths.push((index, path)),
         }
@@ -643,11 +741,19 @@ async fn deliver_prepared_batch(
             }
         }
     }
-    if !group_items.is_empty() {
-        match sender.send_media_group(chat, reply, group_items).await {
+    let group_chunks = partition_group_by_bytes(group_items, MAX_MEDIA_GROUP_UPLOAD_BYTES);
+    if group_chunks.len() > 1 {
+        log::debug!(
+            "splitting multipart media group chat={chat_id} into {} sub-groups to stay within {}B limit",
+            group_chunks.len(),
+            MAX_MEDIA_GROUP_UPLOAD_BYTES
+        );
+    }
+    for (chunk_items, chunk_indices) in group_chunks {
+        match sender.send_media_group(chat, reply, chunk_items).await {
             Ok(messages) => {
                 sent.extend(messages);
-                sent_indices.extend(group_indices);
+                sent_indices.extend(chunk_indices);
             }
             Err(error) => {
                 return Err(PartialDeliveryError {
@@ -793,9 +899,14 @@ mod download_class_tests {
             prepared.keep_alive.is_some(),
             "pximg.net fallback must upload a local temp file, not hand URL to Telegram"
         );
-        let PreparedMedia::GroupItem(ref media) = prepared.media else {
+        let PreparedMedia::GroupItem {
+            ref media,
+            upload_bytes,
+        } = prepared.media
+        else {
             panic!("expected GroupItem for normal pximg photo");
         };
+        assert!(upload_bytes > 0, "local photo upload must record file size");
         let json = serde_json::to_value(media.as_ref()).unwrap();
         assert!(
             !json["media"].as_str().unwrap_or("").starts_with("http"),
@@ -820,8 +931,10 @@ mod download_class_tests {
         assert!(tw_prepared.keep_alive.is_none());
         assert!(matches!(
             tw_prepared.media,
-            PreparedMedia::GroupItem(ref m)
-                if serde_json::to_value(m.as_ref()).unwrap()["media"] == "https://pbs.twimg.com/media/1.jpg"
+            PreparedMedia::GroupItem {
+                media: ref m,
+                upload_bytes: 0,
+            } if serde_json::to_value(m.as_ref()).unwrap()["media"] == "https://pbs.twimg.com/media/1.jpg"
         ));
 
         // 3. Fallback download returning MediaTooLarge must map to Permanent,
@@ -888,7 +1001,13 @@ mod download_class_tests {
             2,
             vec![
                 (0, PreparedMedia::Document(p1.clone())),
-                (1, PreparedMedia::GroupItem(Box::new(group_photo))),
+                (
+                    1,
+                    PreparedMedia::GroupItem {
+                        media: Box::new(group_photo),
+                        upload_bytes: 3,
+                    },
+                ),
             ],
             Some("first cap"),
         )
@@ -936,7 +1055,13 @@ mod download_class_tests {
             2,
             vec![
                 (0, PreparedMedia::Document(p1)),
-                (1, PreparedMedia::GroupItem(Box::new(group_photo))),
+                (
+                    1,
+                    PreparedMedia::GroupItem {
+                        media: Box::new(group_photo),
+                        upload_bytes: 3,
+                    },
+                ),
             ],
             Some("first cap"),
         )
@@ -1014,6 +1139,7 @@ mod download_class_tests {
                 Ok(DownloadedMedia::Streamed {
                     file,
                     ext: sniff_ext(bytes),
+                    bytes_written: bytes.len() as u64,
                 })
             },
         )
@@ -1023,5 +1149,146 @@ mod download_class_tests {
             prepared.keep_alive.is_some(),
             "video fallback must keep local temp file instead of delegating remote URL"
         );
+        assert!(matches!(
+            prepared.media,
+            PreparedMedia::GroupItem {
+                upload_bytes: 12,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn deliver_prepared_batch_splits_large_multipart_groups_by_byte_budget() {
+        use crate::media_sender::test_support::{MockSender, Outcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_photo = |i: usize, size: u64, cap: Option<&str>| {
+            let path = dir.path().join(format!("p{i}.jpg"));
+            std::fs::write(&path, b"jpg").unwrap();
+            let media = media_from(
+                &MediaItemPayload::Photo {
+                    media: MediaRef::Source(format!("https://i.pximg.net/p{i}.jpg")),
+                    has_spoiler: false,
+                    fallback_url: None,
+                },
+                InputFile::file(path),
+                cap,
+            )
+            .unwrap();
+            (
+                i,
+                PreparedMedia::GroupItem {
+                    media: Box::new(media),
+                    upload_bytes: size,
+                },
+            )
+        };
+
+        // Simulates a 7-page Pixiv artwork where every page is 8.5 MiB (~59.5 MiB
+        // total): every photo passes the 10 MiB per-photo limit, yet all 7 in one
+        // multipart request would exceed Telegram's 50 MB total limit.
+        // At 45 MiB per group: 5 photos (42.5 MiB) + 2 photos (17 MiB).
+        const PHOTO_BYTES: u64 = 8_500_000;
+        let ordered: Vec<_> = (0..7)
+            .map(|i| make_photo(i, PHOTO_BYTES, (i == 0).then_some("pixiv cap")))
+            .collect();
+
+        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupOk], || {
+            teloxide::RequestError::Io(std::io::Error::other("unused").into())
+        });
+        deliver_prepared_batch(&sender, 1, 2, ordered, Some("pixiv cap"))
+            .await
+            .unwrap();
+        assert_eq!(sender.calls(), vec!["send_media_group", "send_media_group"]);
+        assert_eq!(sender.group_sizes(), vec![5, 2]);
+        assert_eq!(
+            sender.captions(),
+            vec!["pixiv cap"],
+            "caption stays on the first item of the first sub-group only"
+        );
+
+        // Partial failure on the second sub-group records indices 0..5 as sent
+        // so `advance_partial_batch` resumes with only items 5 and 6.
+        let ordered: Vec<_> = (0..7)
+            .map(|i| make_photo(i, PHOTO_BYTES, (i == 0).then_some("pixiv cap")))
+            .collect();
+        let partial_sender =
+            MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupErr], || {
+                teloxide::RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(5))
+            });
+        let partial = deliver_prepared_batch(&partial_sender, 1, 2, ordered, Some("pixiv cap"))
+            .await
+            .expect_err("second sub-group fails");
+        assert_eq!(partial.sent_indices, vec![0, 1, 2, 3, 4]);
+        let mut task = Task::SendMediaSequence {
+            meta: super::super::SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "pixiv cap".into(),
+                source_url: "https://www.pixiv.net/artworks/153106624".into(),
+                edit_before_forward: false,
+                forward_channel_id: None,
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+                locale: None,
+            },
+            media_batches: vec![
+                (0..7)
+                    .map(|i| MediaItemPayload::Photo {
+                        media: MediaRef::Source(format!("https://i.pximg.net/p{i}.jpg")),
+                        has_spoiler: false,
+                        fallback_url: None,
+                    })
+                    .collect(),
+            ],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        };
+        advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
+        match task {
+            Task::SendMediaSequence {
+                media_batches,
+                batch_index,
+                ..
+            } => {
+                assert_eq!(batch_index, 0);
+                let remaining: Vec<&str> = media_batches[0].iter().map(item_url).collect();
+                assert_eq!(
+                    remaining,
+                    vec!["https://i.pximg.net/p5.jpg", "https://i.pximg.net/p6.jpg"]
+                );
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
+
+        // Single oversized item (> 45 MiB, <= 50 MiB, e.g. a 48 MiB video) still
+        // goes out alone without stalling or merging with neighbors.
+        let ordered = vec![
+            make_photo(0, 48 * 1024 * 1024, Some("big")),
+            make_photo(1, 2 * 1024 * 1024, None),
+        ];
+        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupOk], || {
+            teloxide::RequestError::Io(std::io::Error::other("unused").into())
+        });
+        deliver_prepared_batch(&sender, 1, 2, ordered, Some("big"))
+            .await
+            .unwrap();
+        assert_eq!(sender.group_sizes(), vec![1, 1]);
+
+        // Items within budget stay in a single media group.
+        let ordered = vec![
+            make_photo(0, 10_000_000, Some("small")),
+            make_photo(1, 10_000_000, None),
+            make_photo(2, 10_000_000, None),
+        ];
+        let sender = MockSender::scripted(vec![Outcome::GroupOk], || {
+            teloxide::RequestError::Io(std::io::Error::other("unused").into())
+        });
+        deliver_prepared_batch(&sender, 1, 2, ordered, Some("small"))
+            .await
+            .unwrap();
+        assert_eq!(sender.group_sizes(), vec![3]);
     }
 }
