@@ -33,11 +33,11 @@ env:
 permissions:
   contents: read
 
-# Serialize runs per ref. Never cancel in progress: a killed run would drop a
-# half-finished image push.
+# Serialize pushes per ref without cancelling (a killed run could leave a
+# publish half-finished), while cancelling superseded PR builds.
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # A tag push and a branch push to the same commit fire two workflow runs;
@@ -155,7 +155,6 @@ jobs:
           images: ${{ env.DOCKERHUB_REPO }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}.{{patch}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha
@@ -261,7 +260,6 @@ jobs:
           images: ${{ env.DOCKERHUB_REPO }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}.{{patch}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha
