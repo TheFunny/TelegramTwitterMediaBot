@@ -1,7 +1,10 @@
 # ---------- build stage ----------
-# rust:1-bookworm (full, not slim) ships the C toolchain needed by
-# rusqlite's bundled SQLite, plus wget/unzip for the ffmpeg download.
-FROM rust:1-bookworm AS builder
+# Pinned rust:<version>-bookworm (full, not slim) ships the C toolchain needed
+# by rusqlite's bundled SQLite, plus wget/unzip for the ffmpeg download.
+# Pinning the exact version prevents an upstream Rust upgrade from keeping the
+# Dockerfile hash unchanged (which would otherwise exact-hit a stale CI Cargo
+# cache and wipe /build/target on every run); Dependabot keeps the pin current.
+FROM rust:1.100.1-bookworm AS builder
 
 ARG APP_NAME=telegram-twitter-media-bot
 ARG TARGETARCH
@@ -61,8 +64,8 @@ RUN set -eu; \
 #    image layers, bumping crate versions or updating a single crate in
 #    Cargo.lock reuses the rest of the compiled dependencies instead of
 #    recompiling from scratch.
-#    - The rustc version marker wipes /build/target when rust:1-bookworm
-#      upgrades the compiler so stale artifacts never accumulate unboundedly.
+#    - The rustc version marker wipes /build/target when the Rust builder
+#      image upgrades the compiler so stale artifacts never accumulate unboundedly.
 #    - `touch` ensures our own workspace .rs and compile-time embedded locale
 #      .yml files are always newer than cached dep-info/artifacts in
 #      /build/target (Cargo's mtime check).
@@ -93,7 +96,7 @@ FROM debian:bookworm-slim
 # ARG scope is per-stage: re-declare for the label below.
 ARG APP_NAME=telegram-twitter-media-bot
 
-LABEL maintainer="admin@yoursfunny.top"
+LABEL org.opencontainers.image.authors="admin@yoursfunny.top"
 LABEL org.opencontainers.image.title="${APP_NAME}"
 
 # Everything is copied in — no apt in the runtime stage. Privilege dropping is
