@@ -1,27 +1,24 @@
 name: CI
 
-# Test/lint gate (offline, no secrets). Standalone on pull requests, schedule
-# and manual dispatch; a master/tag push does not trigger it directly — that
-# push is tested once, by docker.yml's `ci` gate, which calls this workflow
-# with `gate: true` and blocks the image on the result.
+# Test/lint gate (offline, no secrets). Standalone on pull requests and manual
+# dispatch; a master/tag push does not trigger it directly — that push is
+# tested once, by docker.yml's `ci` gate, which calls this workflow with
+# `gate: true` and blocks the image on the result. Live-network and heavy
+# tests live in `.github/workflows/live.yml` so they run independently and
+# never delay image builds.
 #
 # Layering:
-#   changes — decides whether anything but documentation changed; a docs-only
-#           diff skips `test` (which then reports as skipped, not missing).
-#   test  — fmt + clippy + the full offline unit suite + a release-profile
-#           build. Runs on PRs, and for a master/tag push under the docker
-#           gate; no secrets needed.
-#   deny  — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
-#           crate bans, registry sources) running in parallel with `test`.
-#   infra — static lint for workflows (actionlint), Dockerfile (hadolint),
-#           entrypoint script (shellcheck), compose syntax, and .env.example
-#           parity.
-#   live  — the #[ignore]d live-network tests plus the pixiv tests that are
-#           gated on PIXIV_REFRESH_TOKEN. Runs on schedule / manual dispatch,
-#           and on a release tag (through the docker gate), because pull
-#           requests from forks cannot read repository secrets.
-#           continue-on-error keeps a flaky external site from blocking,
-#           while the run still records the outcome.
+#   changes — decides whether anything but documentation changed on PRs; a
+#             docs-only diff skips downstream jobs (reported as skipped, not
+#             missing).
+#   test    — fmt + clippy + the full offline unit suite + a release-profile
+#             build. Runs on PRs, and for a master/tag push under the docker
+#             gate; no secrets needed.
+#   deny    — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
+#             crate bans, registry sources) running in parallel with `test`.
+#   infra   — static lint for workflows (actionlint), Dockerfile (hadolint),
+#             entrypoint script (shellcheck), compose syntax, and .env.example
+#             parity.
 #
 # Every action is pinned to a commit SHA (Dependabot keeps the pins current);
 # `dtolnay/rust-toolchain` deliberately stays on its channel ref, because the
@@ -29,15 +26,13 @@ name: CI
 #
 # Test gating convention (keep in sync with AGENTS.md "Testing & QA"):
 #   - pure unit tests: plain #[test] / #[tokio::test], always run.
-#   - live-network tests: #[ignore = "live network: ..."], only run here.
+#   - live-network tests: #[ignore = "live network: ..."], run by live.yml.
+#   - heavy offline tests: #[ignore = "heavy: ..."], run by live.yml.
 #   - token-gated tests (pixiv): #[tokio::test] with an early return when
 #     PIXIV_REFRESH_TOKEN is absent or empty (empty = unset CI secret).
 
 on:
   pull_request:
-  schedule:
-    # Weekly probe of the live endpoints, so external API changes surface.
-    - cron: '0 3 * * 1'
   workflow_dispatch:
   # Called by docker.yml as the publish gate. `gate` marks that call: its
   # concurrency group is separate from the standalone run on the same ref, and
@@ -48,14 +43,6 @@ on:
       gate:
         type: boolean
         default: false
-      # Passed by docker.yml for a release tag: the caller computes it from its
-      # own `github.ref`, so the called workflow needs no ref check of its own.
-      # A string (not boolean) on purpose: a boolean input fed by an expression
-      # arrives as the string "true"/"false", and "false" is truthy in `if`.
-      live:
-        description: Run the live-network suite too (docker passes "true" on a release tag).
-        type: string
-        default: 'false'
 
 permissions:
   contents: read
@@ -202,46 +189,3 @@ jobs:
               sys.exit(1)
           print(f"Verified {len(compose_vars)} compose env vars in .env.example")
           '
-
-  live:
-    needs: test
-    if: ${{ inputs.live == 'true' || (!inputs.gate && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    env:
-      PIXIV_REFRESH_TOKEN: ${{ secrets.PIXIV_REFRESH_TOKEN }}
-      TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
-      BILIBILI_COOKIE: ${{ secrets.BILIBILI_COOKIE }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # All #[ignore]d live tests, by the "live" name filter, in both crates:
-      # the bot crate has two of its own (repair refetch, text-only link)
-      # whose fetches are network-bound but whose sends go through MockSender.
-      # --show-output keeps each test's stdout — the SKIP lines printed by a
-      # skipped test are what the summary step below greps, so a skip stays
-      # distinguishable from a pass.
-      - name: Run live-network tests (x-media)
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p x-media --locked -- --ignored live --show-output 2>&1 | tee live-x-media.log
-      - name: Run live-network tests (xmedia-bot)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p xmedia-bot --locked -- --ignored live --show-output 2>&1 | tee live-bot.log
-      # A green live run must not be able to mean "nothing actually ran"
-      # (pixiv without its secret, bilibili risk-controlling the runner IP):
-      # collect every SKIP line into the run summary.
-      - name: Surface skipped live tests
-        if: always()
-        run: |
-          skips=$(grep -h '^SKIP ' live-*.log 2>/dev/null || true)
-          if [ -n "$skips" ]; then
-            echo "::warning::live job skipped tests, see the job summary"
-            { echo "### Live tests skipped"; echo "$skips" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
-          fi

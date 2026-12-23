@@ -124,9 +124,10 @@ jobs:
           echo "build=true" >> "$GITHUB_OUTPUT"
 
   # The publish gate: the offline suite CI runs (fmt, clippy, tests, release
-  # build, audit), reused rather than copied, so no image is pushed for a
-  # commit whose tests are red. Pull requests skip it: their own CI run covers
-  # the code, and the docker job there only proves the image still builds.
+  # build, cargo-deny, infra lint), reused rather than copied, so no image is
+  # pushed for a commit whose checks are red. Pull requests skip it: their own
+  # CI run covers the code, and the docker job there only proves the image
+  # builds and passes smoke checks.
   ci:
     needs: should-build
     # The suite's only master/tag run (`ci.yml` has no push trigger). Gated on
@@ -135,12 +136,20 @@ jobs:
     # tagged), so only the tag run gates.
     if: needs.should-build.outputs.build == 'true' && github.event_name != 'pull_request'
     uses: ./.github/workflows/ci.yml
-    secrets: inherit
     with:
       gate: true
-      # A release tag also runs the live-network suite: a tag push is trusted,
-      # so the fork-PR reason to skip it (no secrets) does not apply.
-      live: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+
+  # Release-tag live-network probe: runs in parallel with the Docker image
+  # builds (not blocking `docker` or `merge`) and soft-fails inside live.yml so
+  # a flaky external site cannot fail the release.
+  live:
+    needs: [should-build, ci]
+    if: needs.should-build.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/live.yml
+    secrets: inherit
 
   # Multi-arch releases build each architecture natively in parallel (`ubuntu-latest`
   # for amd64, `ubuntu-24.04-arm` for arm64 — no QEMU emulation) and push each

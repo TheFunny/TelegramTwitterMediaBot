@@ -1142,7 +1142,7 @@ mod tests {
 
     #[test]
     #[ignore = "heavy: generates a >10 MiB PNG (run explicitly)"]
-    fn pipeline_transcodes_oversized_png_to_jpeg() {
+    fn heavy_pipeline_transcodes_oversized_png_to_jpeg() {
         // 6000x4000 (sum 10000 — under the dimension cap) smooth gradient with
         // small per-pixel noise: PNG-incompressible (delta filters defeated)
         // but JPEG-friendly (DCT smooths the small noise). Verified with

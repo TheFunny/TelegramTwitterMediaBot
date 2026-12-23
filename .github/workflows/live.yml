@@ -1,0 +1,149 @@
+name: Live & Heavy Tests
+
+# Network-dependent live-site probes and heavy offline tests, decoupled from
+# the fast offline CI gate so release Docker builds never wait on live sites.
+#
+# Triggers:
+#   schedule          — weekly probe of live endpoints + heavy photo tests;
+#                       opens or updates a `live-regression` issue on failure.
+#   workflow_dispatch — manual probe with real failure status.
+#   workflow_call     — invoked by docker.yml in parallel with image builds on
+#                       release tags (soft-fail so an external site outage
+#                       cannot fail the release workflow).
+
+on:
+  schedule:
+    # Weekly probe of live endpoints and heavy tests so external API changes
+    # or heavy-pipeline regressions surface promptly.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Soft-fail only when called from a tag push (docker.yml); scheduled and
+    # manual runs fail loudly so regressions are visible and trigger alerting.
+    continue-on-error: ${{ github.event_name == 'push' }}
+    env:
+      PIXIV_REFRESH_TOKEN: ${{ secrets.PIXIV_REFRESH_TOKEN }}
+      TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
+      BILIBILI_COOKIE: ${{ secrets.BILIBILI_COOKIE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # All #[ignore]d live tests, by the "live" name filter, in both crates:
+      # the bot crate has two of its own (repair refetch, text-only link)
+      # whose fetches are network-bound but whose sends go through MockSender.
+      # --show-output keeps each test's stdout — the SKIP lines printed by a
+      # skipped test are what the summary step below greps, so a skip stays
+      # distinguishable from a pass.
+      - name: Run live-network tests (x-media)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p x-media --locked -- --ignored live --show-output 2>&1 | tee live-x-media.log
+      - name: Run live-network tests (xmedia-bot)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p xmedia-bot --locked -- --ignored live --show-output 2>&1 | tee live-bot.log
+      # A green live run must not be able to mean "nothing actually ran"
+      # (pixiv without its secret, bilibili risk-controlling the runner IP):
+      # collect every SKIP line into the run summary.
+      - name: Surface skipped live tests
+        if: always()
+        shell: bash
+        run: |
+          skips=$(grep -h '^SKIP ' live-*.log 2>/dev/null || true)
+          if [ -n "$skips" ]; then
+            echo "::warning::live job skipped tests, see the job summary"
+            { echo "### Live tests skipped"; echo "$skips" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Heavy offline tests (e.g. >10 MiB PNG generation in photo/mod.rs) that are
+  # skipped during normal PR runs to keep feedback fast.
+  heavy:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run heavy offline tests
+        run: cargo test --workspace --locked -- --ignored heavy
+
+  # Notify maintainers when a weekly scheduled probe fails by creating or
+  # updating a single open issue labeled `live-regression`.
+  alert:
+    needs: [live, heavy]
+    if: always() && github.event_name == 'schedule' && (needs.live.result == 'failure' || needs.heavy.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update regression issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LIVE_RESULT: ${{ needs.live.result }}
+          HEAVY_RESULT: ${{ needs.heavy.result }}
+        with:
+          script: |
+            const label = 'live-regression';
+            const title = 'Scheduled live/heavy test probe failed';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `The weekly scheduled probe failed on \`${context.sha.slice(0, 7)}\`.`,
+              '',
+              `- **live**: \`${process.env.LIVE_RESULT}\``,
+              `- **heavy**: \`${process.env.HEAVY_RESULT}\``,
+              `- **workflow run**: ${runUrl}`,
+            ].join('\n');
+
+            try {
+              await github.rest.issues.createLabel({
+                ...context.repo,
+                name: label,
+                color: 'd93f0b',
+                description: 'Scheduled live-network or heavy test regression',
+              });
+            } catch (err) {
+              if (err.status !== 422) throw err;
+            }
+
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              ...context.repo,
+              state: 'open',
+              labels: label,
+              per_page: 1,
+            });
+
+            if (openIssues.length > 0) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: openIssues[0].number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo,
+                title,
+                body,
+                labels: [label],
+              });
+            }
