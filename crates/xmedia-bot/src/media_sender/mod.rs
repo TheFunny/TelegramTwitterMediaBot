@@ -458,15 +458,33 @@ impl MediaSender for Bot {
                 <Bot as Requester>::get_me(self).await.map(|me| me.user.id)
             })
             .await?;
-            let bot_ok = admins
-                .iter()
-                .any(|admin| admin.user.id == bot_id && admin.can_post_messages());
-            if !bot_ok {
-                return Ok(ChannelValidation::BotCannotPost);
-            }
-            Ok(ChannelValidation::Valid { channel_id })
+            Ok(evaluate_forward_channel(
+                true, channel_id, &admins, sender_id, bot_id,
+            ))
         })
     }
+}
+
+fn evaluate_forward_channel(
+    is_channel: bool,
+    channel_id: i64,
+    admins: &[teloxide::types::ChatMember],
+    sender_id: UserId,
+    bot_id: UserId,
+) -> ChannelValidation {
+    if !is_channel {
+        return ChannelValidation::NotChannel;
+    }
+    if !admins.iter().any(|admin| admin.user.id == sender_id) {
+        return ChannelValidation::SenderNotAdmin;
+    }
+    let bot_ok = admins
+        .iter()
+        .any(|admin| admin.user.id == bot_id && admin.can_post_messages());
+    if !bot_ok {
+        return ChannelValidation::BotCannotPost;
+    }
+    ChannelValidation::Valid { channel_id }
 }
 
 #[cfg(test)]
@@ -570,5 +588,58 @@ mod tests {
             let member: teloxide::types::ChatMember = serde_json::from_value(val).unwrap();
             assert_eq!(is_chat_admin_member(&member), expected, "{member:?}");
         }
+    }
+
+    #[test]
+    fn evaluate_forward_channel_covers_every_validation_outcome() {
+        let admin_member = |uid: u64, can_post: bool| -> teloxide::types::ChatMember {
+            serde_json::from_value(serde_json::json!({
+                "status": "administrator",
+                "user": { "id": uid, "is_bot": false, "first_name": "u" },
+                "is_anonymous": false,
+                "can_be_edited": false,
+                "can_manage_chat": true,
+                "can_change_info": false,
+                "can_delete_messages": false,
+                "can_manage_video_chats": false,
+                "can_invite_users": false,
+                "can_restrict_members": false,
+                "can_promote_members": false,
+                "can_post_messages": can_post
+            }))
+            .unwrap()
+        };
+
+        let sender = UserId(10);
+        let bot = UserId(20);
+
+        assert_eq!(
+            evaluate_forward_channel(false, -1001, &[], sender, bot),
+            ChannelValidation::NotChannel
+        );
+        assert_eq!(
+            evaluate_forward_channel(true, -1001, &[admin_member(20, true)], sender, bot),
+            ChannelValidation::SenderNotAdmin
+        );
+        assert_eq!(
+            evaluate_forward_channel(
+                true,
+                -1001,
+                &[admin_member(10, true), admin_member(20, false)],
+                sender,
+                bot
+            ),
+            ChannelValidation::BotCannotPost
+        );
+        assert_eq!(
+            evaluate_forward_channel(
+                true,
+                -1001,
+                &[admin_member(10, true), admin_member(20, true)],
+                sender,
+                bot
+            ),
+            ChannelValidation::Valid { channel_id: -1001 }
+        );
     }
 }

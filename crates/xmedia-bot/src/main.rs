@@ -735,6 +735,64 @@ mod tests {
         sweep.await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn periodic_sweep_also_prunes_cache_limiters_debounce_and_done_tombstones() {
+        use crate::ctx::test_support::{TestStores, cached_photo};
+        use crate::media_sender::test_support::MockSender;
+
+        let mut stores = TestStores::new();
+        stores.config_mut().link_cache_ttl = Duration::from_secs(60);
+        let sender = MockSender::empty();
+        let ctx = stores.ctx(&sender);
+
+        // Seed an expired link_cache row, a done task tombstone, an idle chat
+        // rate-limit bucket, and an inline debounce state.
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO link_cache (url, payload, created_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        "twitter:old",
+                        serde_json::to_string(&cached_photo()).unwrap(),
+                        crate::db::now_f64() - 3600.0
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, created_at) \
+                     VALUES ('done_1', '{}', 0, 0, 'done', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let _ = ctx.rate_limiters.limiter_for(777);
+        assert_eq!(ctx.rate_limiters.bucket_counts().0, 1);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sweep = periodic_sweep(stores.ctx(&sender), stop_rx);
+        tokio::pin!(sweep);
+        tokio::select! {
+            _ = &mut sweep => unreachable!(),
+            _ = tokio::time::sleep(SWEEP_INTERVAL + Duration::from_secs(1)) => {}
+        }
+        stop_tx.send(true).unwrap();
+        sweep.await;
+
+        assert_eq!(ctx.db.status_snapshot().await.cache_entries, 0);
+        assert_eq!(ctx.rate_limiters.bucket_counts(), (0, 0));
+        let done_left: i64 = ctx
+            .db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM tasks WHERE status='done'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(done_left, 0);
+    }
+
     #[test]
     fn health_response_reflects_subsystem_states() {
         let (ok_status, ok_body) = build_health_response(true, true, "ready");

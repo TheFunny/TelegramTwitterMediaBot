@@ -892,4 +892,154 @@ mod tests {
             Some(-100777)
         );
     }
+
+    #[tokio::test]
+    async fn edit_before_forward_templates_format_and_language_cover_remaining_branches() {
+        let sender = MockSender::ok(vec![
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::ChannelCheck(ChannelValidation::Valid {
+                channel_id: -100555,
+            }),
+            Outcome::MessageOk,
+        ]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let msg = message_from(5, "/cmd");
+
+        // 1. /remove_forward_channel when unset & /edit_before_forward without channel.
+        execute_command(&ctx, &msg, Command::RemoveForwardChannel)
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::EditBeforeForward)
+            .await
+            .unwrap();
+        assert!(sender.messages()[0].contains("No forward channel"));
+        assert!(sender.messages()[1].contains("/set_forward_channel"));
+
+        // 2. Numeric channel ID (-100555) parses as Recipient::Id, then toggle edit_before_forward on/off.
+        execute_command(&ctx, &msg, Command::SetForwardChannel("-100555".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stores.chat_store().get(1).await.forward_channel_id,
+            Some(-100555)
+        );
+        execute_command(&ctx, &msg, Command::EditBeforeForward)
+            .await
+            .unwrap();
+        assert!(stores.chat_store().get(1).await.edit_before_forward);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        execute_command(&ctx, &msg, Command::EditBeforeForward)
+            .await
+            .unwrap();
+        let (data, edits) = stores.chat_store().debug_snapshot(1).await;
+        assert!(!data.edit_before_forward);
+        assert!(edits.is_empty(), "disabling edit mode clears live prompts");
+
+        // 3. /set_template missing reply, missing [], empty name, and overwrite at MAX_TEMPLATES.
+        execute_command(&ctx, &msg, Command::SetTemplate("a".into()))
+            .await
+            .unwrap();
+        assert!(
+            sender
+                .messages()
+                .last()
+                .unwrap()
+                .contains("Reply to a message")
+        );
+        let no_placeholder = MessageBuilder::private(1, "/set_template a")
+            .user(5)
+            .reply_to(1, "no brackets")
+            .build();
+        execute_command(&ctx, &no_placeholder, Command::SetTemplate("a".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("[]"));
+        let with_placeholder = MessageBuilder::private(1, "/set_template")
+            .user(5)
+            .reply_to(1, "pre [] post")
+            .build();
+        execute_command(&ctx, &with_placeholder, Command::SetTemplate(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("name"));
+
+        stores
+            .chat_store()
+            .update(1, |d| {
+                d.template.clear();
+                for i in 0..MAX_TEMPLATES {
+                    d.template.insert(format!("t{i}"), "old []".into());
+                }
+            })
+            .await
+            .unwrap();
+        execute_command(&ctx, &with_placeholder, Command::SetTemplate("t0".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stores.chat_store().get(1).await.template["t0"],
+            "pre [] post"
+        );
+
+        // 4. /remove_template usage, not-found (saved vs none), and successful removal.
+        execute_command(&ctx, &msg, Command::RemoveTemplate(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("Usage:"));
+        execute_command(&ctx, &msg, Command::RemoveTemplate("missing".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("t0"));
+        stores
+            .chat_store()
+            .update(1, |d| {
+                d.template.clear();
+                d.template.insert("only".into(), "[]".into());
+            })
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::RemoveTemplate("only".into()))
+            .await
+            .unwrap();
+        assert!(stores.chat_store().get(1).await.template.is_empty());
+        execute_command(&ctx, &msg, Command::RemoveTemplate("only".into()))
+            .await
+            .unwrap();
+        assert!(
+            sender
+                .messages()
+                .last()
+                .unwrap()
+                .contains("None are saved yet")
+        );
+
+        // 5. /set_format error replies: usage, unknown site, unknown placeholder.
+        execute_command(&ctx, &msg, Command::SetFormat("twitter".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("Usage:"));
+        execute_command(&ctx, &msg, Command::SetFormat("nope {url}".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("Unknown site"));
+        execute_command(&ctx, &msg, Command::SetFormat("twitter {bogus}".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("bogus"));
+
+        // 6. /language current-set display and `-` reset alias.
+        execute_command(&ctx, &msg, Command::Language("zh-CN".into()))
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::Language(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("zh-CN"));
+        execute_command(&ctx, &msg, Command::Language("-".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.language, None);
+    }
 }

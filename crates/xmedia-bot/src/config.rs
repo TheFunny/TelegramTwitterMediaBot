@@ -350,4 +350,39 @@ mod tests {
             default.webhook_secret_token
         );
     }
+
+    #[test]
+    fn webhook_and_ttl_and_quote_threshold_parse_valid_and_fallback_on_invalid() {
+        let valid = config_from(&[
+            ("WEBHOOK_URL", "https://bot.example/hook"),
+            ("WEBHOOK_LISTEN", "127.0.0.1"),
+            ("WEBHOOK_PORT", "9443"),
+            ("LINK_CACHE_TTL_SECONDS", "1800"),
+            ("CAPTION_QUOTE_TEXT_CHARS", "0"),
+        ]);
+        assert_eq!(
+            valid.webhook_url.as_ref().map(url::Url::as_str),
+            Some("https://bot.example/hook")
+        );
+        assert_eq!(
+            valid.webhook_listen,
+            Some("127.0.0.1".parse::<std::net::IpAddr>().unwrap())
+        );
+        assert_eq!(valid.webhook_port, Some(9443));
+        assert_eq!(valid.link_cache_ttl, Duration::from_secs(1800));
+        assert_eq!(valid.caption_quote_text_chars, 0);
+
+        let invalid = config_from(&[
+            ("WEBHOOK_PORT", "not-a-port"),
+            ("LINK_CACHE_TTL_SECONDS", "-5"),
+            ("CAPTION_QUOTE_TEXT_CHARS", "oops"),
+        ]);
+        let def = Config::default();
+        assert_eq!(invalid.webhook_port, def.webhook_port);
+        assert_eq!(invalid.link_cache_ttl, def.link_cache_ttl);
+        assert_eq!(
+            invalid.caption_quote_text_chars,
+            def.caption_quote_text_chars
+        );
+    }
 }

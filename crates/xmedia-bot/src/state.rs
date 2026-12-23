@@ -994,4 +994,39 @@ mod tests {
         assert!(!reloaded_edits.contains_key(&20));
         assert_eq!(reloaded_edits[&30].template, "tpl");
     }
+
+    #[tokio::test]
+    async fn remove_edit_message_try_get_error_and_corrupt_edit_row_tolerance() {
+        let (store, path, _dir) = new_store();
+        let now = unix_now();
+        assert!(
+            store
+                .insert_edit_message(1, 10, edit_entry(1, now))
+                .await
+                .unwrap()
+        );
+        assert!(store.remove_edit_message(1, 10).await.unwrap());
+        assert!(store.get_edit_message(1, 10).await.is_none());
+        // Removing a non-existent prompt is a clean Ok(true) no-op.
+        assert!(store.remove_edit_message(1, 999).await.unwrap());
+
+        // Corrupt edit_messages row is skipped during load without breaking valid siblings.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO edit_messages (chat_id, prompt_message_id, payload, created_at) \
+             VALUES (2, 1, '{bad-json', ?1)",
+            params![now],
+        )
+        .unwrap();
+        let (store2, _, _) = (
+            ChatStore::new(crate::db::open_store(path.to_str().unwrap()).unwrap()),
+            (),
+            (),
+        );
+        assert!(store2.get_edit_message(2, 1).await.is_none());
+
+        // Dropped chat_state table makes try_get return Err(()).
+        raw.execute_batch("DROP TABLE chat_state").unwrap();
+        assert!(store2.try_get(99).await.is_err());
+    }
 }

@@ -271,5 +271,85 @@ mod tests {
         assert!(report.contains("Queue ("), "{report}");
         assert!(report.contains("Sites:"), "{report}");
         assert!(report.contains("Errors:"), "{report}");
+
+        // Recent errors show up in /status when telemetry has recorded failures.
+        admin_ctx.telemetry.record_fetch_error("twitter", "timeout");
+        admin_ctx.telemetry.record_send_error("chat not found");
+        execute_command(&admin_ctx, &admin, Command::Status)
+            .await
+            .unwrap();
+        let msgs = admin_sender.messages();
+        let with_errors = msgs.last().unwrap();
+        assert!(
+            with_errors.contains("Errors: fetch=1, send=1"),
+            "{with_errors}"
+        );
+        assert!(with_errors.contains("Recent errors:"), "{with_errors}");
+        assert!(
+            with_errors.contains("fetch:twitter: timeout"),
+            "{with_errors}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_cache_covers_all_singular_plural_unrecognized_and_alias_paths() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![5];
+        let ctx = stores.ctx(&sender);
+        let admin = message_from(5, "/clear_cache");
+
+        // 1. Unrecognized URL is reported cleanly.
+        execute_command(
+            &ctx,
+            &admin,
+            Command::ClearCache("https://example.com/nope".into()),
+        )
+        .await
+        .unwrap();
+        assert!(sender.messages().last().unwrap().contains("Unrecognized"));
+
+        // 2. Clearing an absent key reports 0 entries cleared.
+        execute_command(
+            &ctx,
+            &admin,
+            Command::ClearCache("https://x.com/u/status/99".into()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sender.messages().last().unwrap().contains("0 entries"),
+            "{:?}",
+            sender.messages().last()
+        );
+
+        // 3. Clearing all with 1 entry vs multiple entries (including aliases).
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        execute_command(&ctx, &admin, Command::ClearCache(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("1 "));
+
+        let mut bsky = cached_photo();
+        bsky.url = "https://bsky.app/profile/alice.bsky.social/post/3abc".into();
+        bsky.alias_keys = vec!["bsky:did:plc:abc/3abc".into()];
+        stores
+            .link_cache()
+            .put_post("bsky:alice.bsky.social/3abc", &bsky)
+            .await;
+        execute_command(
+            &ctx,
+            &admin,
+            Command::ClearCache("https://bsky.app/profile/did:plc:abc/post/3abc".into()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stores
+                .link_cache()
+                .get("bsky:alice.bsky.social/3abc", Duration::from_secs(60))
+                .await
+                .is_none()
+        );
     }
 }

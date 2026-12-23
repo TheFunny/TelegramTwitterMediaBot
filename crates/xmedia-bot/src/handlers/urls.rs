@@ -1100,6 +1100,28 @@ mod tests {
         assert!(sensitive.contains("TWITTER_AUTH_TOKEN"), "{sensitive}");
         let blocked = fetch_error_message(Locale::En, &FetchError::Blocked);
         assert!(blocked.contains("refused"), "{blocked}");
+        for transient in [
+            FetchError::RateLimited {
+                site: "x",
+                retry_after_secs: 5,
+            },
+            FetchError::RiskControl {
+                site: "bilibili",
+                code: "-352".into(),
+            },
+            FetchError::Transient("503".into()),
+        ] {
+            assert!(
+                fetch_error_message(Locale::En, &transient).contains("unavailable right now"),
+                "{transient:?}"
+            );
+        }
+        assert!(
+            fetch_error_message(Locale::En, &FetchError::MediaPrep("encode".into()))
+                .contains("media")
+        );
+        assert!(fetch_error_message(Locale::En, &FetchError::TooLarge).contains("Failed to fetch"));
+        assert!(fetch_error_message(Locale::ZhCn, &FetchError::NotFound).contains("未找到该帖子"));
     }
 
     #[test]
@@ -1186,5 +1208,142 @@ mod tests {
             fetch_error_log_level(&FetchError::MediaPrep("ffmpeg".into())),
             log::Level::Error
         );
+    }
+
+    #[tokio::test]
+    async fn cache_hit_covers_retry_enqueue_auto_forward_custom_format_and_degraded_eviction() {
+        use teloxide::types::Seconds;
+
+        // 1. Retryable send enqueues retry and notifies chat.
+        let stores = TestStores::new();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        let retry_sender =
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+                teloxide::RequestError::RetryAfter(Seconds::from_seconds(7))
+            });
+        let ctx = stores.ctx(&retry_sender);
+        url_media(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert_eq!(stores.queued_tasks().await, 1);
+        assert!(
+            retry_sender.messages()[0].contains("retrying in"),
+            "{:?}",
+            retry_sender.messages()
+        );
+
+        // 2. When enqueue fails on DB error, chat gets the non-queued notice instead.
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_url_task_insert BEFORE INSERT ON tasks \
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let no_queue_sender =
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+                teloxide::RequestError::RetryAfter(Seconds::from_seconds(7))
+            });
+        let no_queue_ctx = stores.ctx(&no_queue_sender);
+        url_media(
+            &no_queue_ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert!(
+            no_queue_sender.messages()[0].contains("could not be queued"),
+            "{:?}",
+            no_queue_sender.messages()
+        );
+
+        // 3. Auto-forward (channel set, edit_before_forward off) + custom per-site format on cache hit.
+        //    Use a cached animation so MockSender returns a non-empty message id for copy_messages.
+        let fwd_stores = TestStores::new();
+        fwd_stores
+            .chat_store()
+            .update(1, |d| {
+                d.forward_channel_id = Some(99);
+                d.edit_before_forward = false;
+                d.message_format
+                    .insert("twitter".into(), "{author} | {content}".into());
+            })
+            .await
+            .unwrap();
+        let mut entry = cached_photo();
+        entry.author = "Alice".into();
+        entry.content = "Body".into();
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Animation,
+            "CgAC-auto-fwd",
+            "https://video.twimg.com/a.mp4",
+        )];
+        fwd_stores.link_cache().put("twitter:1", &entry).await;
+        let fwd_sender = MockSender::ok(vec![Outcome::AnimationOk, Outcome::CopyOk]);
+        let fwd_ctx = fwd_stores.ctx(&fwd_sender);
+        url_media(
+            &fwd_ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert_eq!(fwd_sender.calls(), vec!["send_animation", "copy_messages"]);
+        assert_eq!(fwd_sender.captions(), vec!["Alice | Body"]);
+
+        // 4. Degraded entry failing permanently is evicted completely from link_cache.
+        let mut degraded = cached_photo();
+        degraded.media[0].file_id.clear();
+        fwd_stores.link_cache().put("twitter:1", &degraded).await;
+        let evict_sender =
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], permanent_error);
+        let evict_ctx = fwd_stores.ctx(&evict_sender);
+        url_media(
+            &evict_ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert!(
+            fwd_stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+
+        // 5. cached_media_payload covers Animation with and without file_id.
+        let anim_id = CachedMedia::new(CachedMediaKind::Animation, "CgAC", "https://v/a.mp4");
+        assert!(matches!(
+            cached_media_payload(&anim_id, true),
+            MediaItemPayload::Animation {
+                media: MediaRef::FileId(ref id),
+                has_spoiler: true
+            } if id == "CgAC"
+        ));
+        let anim_url = CachedMedia::new(CachedMediaKind::Animation, "", "https://v/a.mp4");
+        assert!(matches!(
+            cached_media_payload(&anim_url, false),
+            MediaItemPayload::Animation {
+                media: MediaRef::Source(ref url),
+                has_spoiler: false
+            } if url == "https://v/a.mp4"
+        ));
     }
 }

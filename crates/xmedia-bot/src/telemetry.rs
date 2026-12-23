@@ -333,5 +333,56 @@ mod tests {
                 .note_failure("bsky", &FetchError::NotFound, 203, false, false)
                 .is_none()
         );
+
+        // Bilibili Blocked triggers alert too, cookie-configured hint differs,
+        // and twitter/bilibili streaks stay isolated.
+        let mut isolated = AlertTracker::default();
+        assert!(
+            isolated
+                .note_failure("bilibili", &FetchError::Blocked, 300, false, true)
+                .is_none()
+        );
+        isolated.note_success("twitter");
+        assert!(
+            isolated
+                .note_failure("bilibili", &FetchError::Blocked, 301, false, true)
+                .is_none()
+        );
+        let msg = isolated
+            .note_failure("bilibili", &FetchError::Blocked, 302, false, true)
+            .expect("twitter success must not reset bilibili streak");
+        assert!(msg.contains("needs refreshing"), "{msg}");
+    }
+
+    #[test]
+    fn telemetry_public_api_counts_records_and_alerts() {
+        let tel = Telemetry::new();
+        tel.record_fetch_error("pixiv", "err\t1\nline2");
+        tel.record_send_error("send boom");
+        let snap = tel.snapshot();
+        assert_eq!(snap.fetch_errors, 1);
+        assert_eq!(snap.send_errors, 1);
+        assert_eq!(snap.recent.len(), 2);
+        assert_eq!(snap.recent[0].component, "fetch:pixiv");
+        assert_eq!(snap.recent[1].component, "send");
+        assert!(!snap.recent[0].detail.contains('\n'));
+
+        assert!(
+            tel.note_fetch_failure("twitter", &FetchError::Blocked)
+                .is_none()
+        );
+        tel.note_fetch_success("twitter");
+        assert!(
+            tel.note_fetch_failure("twitter", &FetchError::Blocked)
+                .is_none()
+        );
+        assert!(
+            tel.note_fetch_failure("twitter", &FetchError::Blocked)
+                .is_none()
+        );
+        assert!(
+            tel.note_fetch_failure("twitter", &FetchError::Blocked)
+                .is_some()
+        );
     }
 }

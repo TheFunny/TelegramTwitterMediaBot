@@ -580,4 +580,30 @@ mod tests {
         );
         assert_eq!(cache.clear(None).await, 0);
     }
+
+    #[test]
+    fn is_degradable_and_raw_caption_escaping() {
+        let mut post = cached_photo();
+        assert!(post.is_degradable(), "has file_id and non-empty url");
+
+        post.media[0].url.clear();
+        assert!(!post.is_degradable(), "missing source url cannot degrade");
+
+        post.media[0].url = "https://pbs.twimg.com/media/photo.jpg".into();
+        post.media[0].file_id.clear();
+        assert!(
+            !post.is_degradable(),
+            "already degraded entry is not degradable"
+        );
+
+        post.media.clear();
+        assert!(!post.is_degradable(), "empty media is not degradable");
+
+        let mut raw_post = cached_photo();
+        raw_post.pre_escaped = false;
+        raw_post.author = "A & B <C>".into();
+        raw_post.title = "T <1>".into();
+        let rendered = raw_post.render_caption("{author}: {title}");
+        assert_eq!(rendered, "A &amp; B &lt;C&gt;: T &lt;1&gt;");
+    }
 }

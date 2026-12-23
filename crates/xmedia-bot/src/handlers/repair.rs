@@ -153,12 +153,22 @@ fn drop_keep_alive_bg(keep_alive: Vec<std::sync::Arc<tempfile::TempDir>>) {
     }
 }
 
-async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool, rusqlite::Error> {
+async fn repair_one_with<F, Fut>(
+    ctx: &AppContext<'_>,
+    id: String,
+    task: Task,
+    refetch_fn: F,
+) -> Result<bool, rusqlite::Error>
+where
+    F: FnOnce(i64, String) -> Fut,
+    Fut: std::future::Future<Output = Option<Refetched>>,
+{
     let (Some(url), Some(chat_id)) = (task.source_url().map(str::to_string), task.chat_id()) else {
         return Ok(false);
     };
     let refetched =
-        match tokio::time::timeout(PER_TASK_REPAIR_TIMEOUT, refetch(ctx, chat_id, &url)).await {
+        match tokio::time::timeout(PER_TASK_REPAIR_TIMEOUT, refetch_fn(chat_id, url.clone())).await
+        {
             Ok(res) => res,
             Err(_) => {
                 log::warn!(
@@ -221,6 +231,13 @@ async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool
             Ok(false)
         }
     }
+}
+
+async fn repair_one(ctx: &AppContext<'_>, id: String, task: Task) -> Result<bool, rusqlite::Error> {
+    repair_one_with(ctx, id, task, |chat_id, url| async move {
+        refetch(ctx, chat_id, &url).await
+    })
+    .await
 }
 
 /// Re-fetches every queued task whose local media did not survive the restart,
@@ -559,5 +576,108 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 3);
         // 6 items of 50ms at concurrency 3 finish in ~100ms, not 300ms serial.
         assert_eq!(started.elapsed(), std::time::Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repair_covers_send_animation_malformed_rows_rewrite_missing_and_timeout() {
+        // 1. SendAnimation needs_refetch & apply_refresh.
+        let anim_task = Task::SendAnimation {
+            meta: SendMeta {
+                chat_id: 1,
+                reply_to_message_id: 2,
+                caption: "old".into(),
+                source_url: "https://x.com/u/status/1".into(),
+                edit_before_forward: false,
+                forward_channel_id: Some(9),
+                notify_chat_id: Some(1),
+                notify_message_id: Some(2),
+                cache_data: None,
+                locale: None,
+            },
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::Source("/missing-anim.mp4".into()),
+                has_spoiler: false,
+            },
+        };
+        assert!(needs_refetch(&anim_task));
+        let fresh_anim = Refetched {
+            caption: "new anim".into(),
+            items: vec![MediaItemPayload::Animation {
+                media: MediaRef::Source("https://cdn/fresh.mp4".into()),
+                has_spoiler: true,
+            }],
+            cache_data: None,
+            keep_alive: vec![],
+        };
+        assert!(matches!(
+            apply_refresh(&anim_task, &fresh_anim),
+            Some(Task::SendAnimation {
+                meta,
+                animation: MediaItemPayload::Animation {
+                    media: MediaRef::Source(url),
+                    has_spoiler: true,
+                },
+            }) if meta.caption == "new anim" && url == "https://cdn/fresh.mp4"
+        ));
+
+        // 2. Malformed JSON row in queue is skipped cleanly.
+        let stores = TestStores::new();
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let ctx = stores.ctx(&sender);
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, created_at) \
+                     VALUES ('bad_json', '{not-valid', 0, 0, 'pending', 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+
+        // 3. repair_one_with: successful rewrite stores payload and registers keep_alive.
+        enqueue_lost_task(&stores, "/missing.mp4", "https://x.com/u/status/1", None).await;
+        let rows = stores.task_queue().runnable_rows().await.unwrap();
+        let (row_id, row_payload) = rows.into_iter().find(|(id, _)| id != "bad_json").unwrap();
+        let task: Task = serde_json::from_str(&row_payload).unwrap();
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let dir_path = dir.path().to_path_buf();
+        let repaired = repair_one_with(&ctx, row_id.clone(), task.clone(), |_, _| async move {
+            Some(Refetched {
+                caption: "repaired".into(),
+                items: vec![photo_item("https://cdn/ok.jpg", false, false)],
+                cache_data: None,
+                keep_alive: vec![dir],
+            })
+        })
+        .await
+        .unwrap();
+        assert!(repaired);
+        assert_eq!(ctx.keep_alive.count_path(&dir_path), 1);
+
+        // 4. Missing row on rewrite returns Ok(false).
+        let vanished = repair_one_with(&ctx, "no_such_row".into(), task.clone(), |_, _| async {
+            Some(Refetched {
+                caption: "repaired".into(),
+                items: vec![photo_item("https://cdn/ok.jpg", false, false)],
+                cache_data: None,
+                keep_alive: vec![],
+            })
+        })
+        .await
+        .unwrap();
+        assert!(!vanished);
+
+        // 5. Timeout deletes the row and notifies the chat.
+        let timed_out = repair_one_with(&ctx, row_id, task, |_, _| async {
+            tokio::time::sleep(PER_TASK_REPAIR_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            None
+        })
+        .await
+        .unwrap();
+        assert!(!timed_out);
+        assert_eq!(sender.messages().len(), 1);
     }
 }

@@ -488,7 +488,12 @@ mod tests {
         assert_eq!(cap_text("中文测试内容超长".into(), 6), "中文测试内…");
         // Non-BMP emoji uses 2 UTF-16 code units: "aaaa" (4) + "😀" (2) + "…" (1) = 7 > 6.
         assert_eq!(cap_text("aaaa😀bb".into(), 6), "aaaa…");
+        assert_eq!(cap_text("😀".into(), 1), "…");
+        assert_eq!(cap_text("abc".into(), 1), "…");
         assert_eq!(cap_text("abc".into(), 0), "");
+
+        assert!(super::supported_sites_list(Locale::En).contains("twitter"));
+        assert!(super::supported_sites_list(Locale::ZhCn).contains("bilibili"));
     }
 
     #[test]

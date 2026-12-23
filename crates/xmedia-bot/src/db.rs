@@ -646,5 +646,18 @@ mod tests {
         // Subsequent queries open a fresh clean connection and succeed.
         assert!(pool.health_check().await);
         assert_eq!(pool.inner.idle.lock().len(), 1);
+
+        // status_snapshot reflects table counts and with_conn_or falls back on SQL error.
+        let snap = pool.status_snapshot().await;
+        assert!(snap.ok);
+        assert_eq!(snap.pending, 0);
+        assert_eq!(snap.in_progress, 0);
+        assert_eq!(snap.cache_entries, 0);
+        let fallback = pool
+            .with_conn_or(log::Level::Debug, "test fallback", 42i64, |conn| {
+                conn.query_row("SELECT * FROM no_such_table", [], |r| r.get(0))
+            })
+            .await;
+        assert_eq!(fallback, 42);
     }
 }

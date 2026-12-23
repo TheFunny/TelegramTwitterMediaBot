@@ -316,4 +316,13 @@ mod tests {
         assert_eq!(limiters.prune_idle(), 1);
         assert!(!limiters.user_fetch.lock().contains_key(&99_001));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_chat_and_global_tracks_bucket_counts() {
+        let limiters = RateLimiters::new();
+        assert_eq!(limiters.bucket_counts(), (0, 0));
+        limiters.acquire_chat_and_global(42, 1.0).await;
+        assert!(limiters.try_acquire_user_fetch(7).is_none());
+        assert_eq!(limiters.bucket_counts(), (1, 1));
+    }
 }

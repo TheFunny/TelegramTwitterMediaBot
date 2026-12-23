@@ -463,4 +463,72 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn test_and_debug_cover_usage_unrecognized_cache_bypass_and_rate_limit() {
+        use crate::ctx::test_support::cached_photo;
+
+        let sender = MockSender::ok(vec![
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::GroupOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+        ]);
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |d| {
+                d.forward_channel_id = Some(2);
+                d.edit_before_forward = true;
+            })
+            .await
+            .unwrap();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        let ctx = stores.ctx(&sender);
+        let msg = message_from(5, "/cmd");
+
+        // 1. /debug empty usage.
+        execute_command(&ctx, &msg, Command::Debug(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages()[0].contains("Usage: /debug"));
+
+        // 2. /test unrecognized URL.
+        execute_command(&ctx, &msg, Command::Test("https://example.com/x".into()))
+            .await
+            .unwrap();
+        assert!(sender.messages()[1].contains("No enabled site"));
+
+        // 3. Exhaust user 5's fetch rate limit: cached /test still succeeds and
+        //    suppresses post-send actions (no copy_messages, no edit prompt).
+        for _ in 0..10 {
+            assert!(ctx.rate_limiters.try_acquire_user_fetch(5).is_none());
+        }
+        execute_command(&ctx, &msg, Command::Test("https://x.com/u/status/1".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender
+                .calls()
+                .iter()
+                .filter(|c| **c == "send_media_group")
+                .count(),
+            1
+        );
+
+        // 4. Uncached /test and /debug for the throttled user reply rate-limited.
+        execute_command(&ctx, &msg, Command::Test("https://x.com/u/status/2".into()))
+            .await
+            .unwrap();
+        execute_command(
+            &ctx,
+            &msg,
+            Command::Debug("https://x.com/u/status/2".into()),
+        )
+        .await
+        .unwrap();
+        assert!(sender.messages()[2].contains("Too many requests"));
+        assert!(sender.messages()[3].contains("Too many requests"));
+    }
 }
