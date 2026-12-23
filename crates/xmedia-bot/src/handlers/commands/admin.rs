@@ -253,6 +253,39 @@ mod tests {
             !sent.contains("&quot;") && !sent.contains("&amp;"),
             "plain-text reply must not HTML-escape debug output: {sent}"
         );
+
+        // When edit_messages exist and dump exceeds MAX_DEBUG_DUMP_CHARS, it
+        // includes edit_messages and truncates cleanly within UTF-16 budget.
+        stores
+            .chat_store()
+            .update_with_edits(1, |data, edits| {
+                data.message_format
+                    .insert("twitter".into(), "界".repeat(4000));
+                edits.insert(
+                    99,
+                    crate::state::EditMessage {
+                        url: "https://x.com/u/status/1".into(),
+                        chat_id: 1,
+                        forward_message_ids: vec![10],
+                        template: String::new(),
+                        created_at: crate::db::unix_now(),
+                        locale: None,
+                    },
+                );
+            })
+            .await
+            .unwrap();
+        execute_command(&ctx, &admin, Command::BotDict)
+            .await
+            .unwrap();
+        let msgs = sender.messages();
+        let truncated = msgs.last().unwrap();
+        assert!(
+            truncated.encode_utf16().count() <= super::MAX_DEBUG_DUMP_CHARS,
+            "utf16={}",
+            truncated.encode_utf16().count()
+        );
+        assert!(truncated.ends_with('…'), "{truncated}");
     }
 
     #[tokio::test]
@@ -288,6 +321,20 @@ mod tests {
         assert!(
             with_errors.contains("fetch:twitter: timeout"),
             "{with_errors}"
+        );
+
+        // When the DB is unreachable, /status reports `DB: error` cleanly.
+        let broken_db = crate::db::DbPool::new("/nonexistent/path/cannot_open.db");
+        let mut broken_ctx = stores.ctx(&admin_sender);
+        broken_ctx.db = &broken_db;
+        execute_command(&broken_ctx, &admin, Command::Status)
+            .await
+            .unwrap();
+        let msgs = admin_sender.messages();
+        assert!(
+            msgs.last().unwrap().contains("DB: error"),
+            "{}",
+            msgs.last().unwrap()
         );
     }
 

@@ -671,7 +671,7 @@ mod tests {
         assert!(!vanished);
 
         // 5. Timeout deletes the row and notifies the chat.
-        let timed_out = repair_one_with(&ctx, row_id, task, |_, _| async {
+        let timed_out = repair_one_with(&ctx, row_id, task.clone(), |_, _| async {
             tokio::time::sleep(PER_TASK_REPAIR_TIMEOUT + std::time::Duration::from_secs(1)).await;
             None
         })
@@ -679,5 +679,39 @@ mod tests {
         .unwrap();
         assert!(!timed_out);
         assert_eq!(sender.messages().len(), 1);
+
+        // 6. DB error during replace_payload propagates Err and releases keep_alive.
+        enqueue_lost_task(&stores, "/missing2.mp4", "https://x.com/u/status/2", None).await;
+        let err_id = stores
+            .task_queue()
+            .runnable_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id != "bad_json")
+            .unwrap()
+            .0;
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_repair_update BEFORE UPDATE ON tasks \
+                     BEGIN SELECT RAISE(ABORT, 'disk error'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let err_dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let err_dir_path = err_dir.path().to_path_buf();
+        let res = repair_one_with(&ctx, err_id, task, |_, _| async move {
+            Some(Refetched {
+                caption: "repaired".into(),
+                items: vec![photo_item("https://cdn/ok.jpg", false, false)],
+                cache_data: None,
+                keep_alive: vec![err_dir],
+            })
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(ctx.keep_alive.count_path(&err_dir_path), 0);
     }
 }

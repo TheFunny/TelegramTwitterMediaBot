@@ -234,5 +234,19 @@ mod tests {
                 .unwrap_err()
                 .contains("local media file missing")
         );
+
+        // Video with a missing local thumbnail path also surfaces an error.
+        let missing_thumb = dir.path().join("nope_thumb.jpg");
+        let video_bad_thumb = MediaItemPayload::Video {
+            media: MediaRef::Source("https://v/1.mp4".into()),
+            has_spoiler: false,
+            thumbnail: Some(missing_thumb.to_string_lossy().into_owned()),
+            fallback_url: None,
+        };
+        assert!(
+            build_media_group(&[video_bad_thumb], None)
+                .unwrap_err()
+                .contains("local media file missing")
+        );
     }
 }

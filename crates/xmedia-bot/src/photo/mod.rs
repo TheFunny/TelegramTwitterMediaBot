@@ -1327,6 +1327,48 @@ mod tests {
             prepare_photo(&tall_webp).unwrap(),
             PhotoPrep::SendAsDocument(_)
         ));
+
+        // 4. Animated WebP (VP8X animation flag + ANIM + ANMF frame) degrades to UseFallback.
+        let frame_webp = encode_solid_rgb_webp(2, 2, 128);
+        let frame_chunk = &frame_webp[12..]; // VP8L/VP8 chunk after RIFF<len>WEBP
+        let mut anmf_payload = Vec::with_capacity(16 + frame_chunk.len());
+        anmf_payload.extend_from_slice(&[
+            0, 0, 0, // frame x
+            0, 0, 0, // frame y
+            1, 0, 0, // width - 1 = 1 (2px)
+            1, 0, 0, // height - 1 = 1 (2px)
+            100, 0, 0, // duration = 100ms
+            0, // flags
+        ]);
+        anmf_payload.extend_from_slice(frame_chunk);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes): bit 1 (0x02) = animation.
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&[0x02, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        // ANIM chunk (6 bytes): bg color + loop count.
+        body.extend_from_slice(b"ANIM");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 6]);
+        // ANMF chunk.
+        body.extend_from_slice(b"ANMF");
+        body.extend_from_slice(&(anmf_payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&anmf_payload);
+        if body.len() % 2 == 1 {
+            body.push(0);
+        }
+        let mut animated_webp = Vec::with_capacity(8 + body.len());
+        animated_webp.extend_from_slice(b"RIFF");
+        animated_webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        animated_webp.extend_from_slice(&body);
+
+        let inspected = inspect_photo(&animated_webp).unwrap();
+        assert_eq!(inspected.kind, InspectedKind::AnimatedWebP);
+        assert!(matches!(
+            prepare_photo(&animated_webp).unwrap(),
+            PhotoPrep::UseFallback
+        ));
     }
 
     #[test]

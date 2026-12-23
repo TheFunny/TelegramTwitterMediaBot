@@ -99,13 +99,19 @@ async fn claim_or_answer(
 }
 
 pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<(), RequestError> {
+    handle_callback_query(&AppContext::from_statics(&bot), query).await;
+    respond(())
+}
+
+/// Body of [`callback_query_handler`] taking `&AppContext` so allowlist checks
+/// and malformed-update guards are testable without a concrete `Bot`.
+async fn handle_callback_query(ctx: &AppContext<'_>, query: CallbackQuery) {
     let Some(message) = &query.message else {
-        return respond(());
+        return;
     };
     let Some(data) = query.data.clone() else {
-        return respond(());
+        return;
     };
-    let ctx = AppContext::from_statics(&bot);
     let user_lang = query.from.language_code.as_deref();
     if !ctx
         .config
@@ -116,15 +122,15 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
             message.chat().id.0,
             query.from.id.0
         );
-        let locale = resolve_locale(&ctx, message.chat().id.0, user_lang).await;
+        let locale = resolve_locale(ctx, message.chat().id.0, user_lang).await;
         let _ = ctx
             .sender
             .answer_callback_query(query.id, Some(crate::tr!(locale, "common.not_authorized")))
             .await;
-        return respond(());
+        return;
     }
     handle_callback(
-        &ctx,
+        ctx,
         query.id.clone(),
         message.chat().id.0,
         message.id().0 as i64,
@@ -132,7 +138,6 @@ pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<()
         user_lang,
     )
     .await;
-    respond(())
 }
 
 /// Handles one button press on the edit-before-forward prompt.
@@ -1070,6 +1075,99 @@ mod tests {
                 .get_edit_message(1, PROMPT_ID)
                 .await
                 .is_none()
+        );
+
+        // 4. Slow partial permanent failure (batch 1 succeeds, batch 2 fails
+        //    after early ack): closes prompt and notifies chat about partial copy.
+        let partial_sender = MockSender::scripted(
+            vec![Outcome::CopyOk, Outcome::CopyErr, Outcome::MessageOk],
+            permanent_error,
+        )
+        .with_copy_delay(std::time::Duration::from_secs(3));
+        let partial_stores = TestStores::new();
+        let partial_ctx = partial_stores.ctx(&partial_sender);
+        seed_prompt(&partial_ctx, "", crate::db::unix_now()).await;
+        partial_ctx
+            .chat_store
+            .update_with_edits(1, |_, edits| {
+                edits.get_mut(&PROMPT_ID).unwrap().forward_message_ids = (1..=150).collect();
+            })
+            .await
+            .unwrap();
+        handle_callback(&partial_ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+        assert_eq!(
+            partial_sender.answers(),
+            vec![Some("Forwarding…".to_string())]
+        );
+        assert!(
+            partial_sender.messages()[0].starts_with("Forward failed partway"),
+            "{:?}",
+            partial_sender.messages()
+        );
+        assert!(
+            partial_ctx
+                .chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_callback_query_enforces_allowlist_and_ignores_incomplete_updates() {
+        let make_query = |user_id: i64, with_msg: bool, data: Option<&str>| -> CallbackQuery {
+            let mut val = serde_json::json!({
+                "id": "cb-auth",
+                "from": { "id": user_id, "is_bot": false, "first_name": "u" },
+                "chat_instance": "inst",
+            });
+            if with_msg {
+                val["message"] = serde_json::json!({
+                    "message_id": PROMPT_ID,
+                    "date": 0,
+                    "chat": { "id": 1, "type": "private" },
+                    "text": "prompt",
+                });
+            }
+            if let Some(d) = data {
+                val["data"] = serde_json::json!(d);
+            }
+            serde_json::from_value(val).unwrap()
+        };
+
+        let sender = MockSender::ok(vec![Outcome::CopyOk]);
+        let mut stores = TestStores::new();
+        stores.config_mut().allowed_users = vec![5];
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        // Missing message or missing data: ignored silently.
+        handle_callback_query(&ctx, make_query(5, false, Some("forward"))).await;
+        handle_callback_query(&ctx, make_query(5, true, None)).await;
+        assert!(sender.calls().is_empty());
+
+        // Unauthorized user gets Not authorized toast and cannot forward.
+        handle_callback_query(&ctx, make_query(999, true, Some("forward"))).await;
+        assert_eq!(sender.calls(), vec!["answer_callback_query"]);
+        assert_eq!(sender.answers(), vec![Some("Not authorized.".to_string())]);
+        assert!(
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_some()
+        );
+
+        // Authorized user proceeds through normal forward flow.
+        handle_callback_query(&ctx, make_query(5, true, Some("forward"))).await;
+        assert!(
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            sender.answers().last().unwrap().as_deref(),
+            Some("✅ Forwarded")
         );
     }
 }

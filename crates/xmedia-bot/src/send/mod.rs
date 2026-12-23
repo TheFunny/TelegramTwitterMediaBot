@@ -1832,4 +1832,106 @@ mod tests {
         );
         assert!(forward_task(vec![1, 2]).local_media_paths().is_empty());
     }
+
+    #[test]
+    fn collect_file_ids_picks_largest_photo_preserves_http_urls_and_skips_mismatches() {
+        let photo_msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 10,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "photo": [
+                { "file_id": "small-id", "file_unique_id": "u1", "width": 90, "height": 90 },
+                { "file_id": "large-id", "file_unique_id": "u2", "width": 1200, "height": 900 }
+            ]
+        }))
+        .unwrap();
+        let video_msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 11,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "video": {
+                "file_id": "video-id",
+                "file_unique_id": "u3",
+                "width": 640,
+                "height": 360,
+                "duration": 5,
+                "mime_type": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let anim_msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 12,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "animation": {
+                "file_id": "anim-id",
+                "file_unique_id": "u4",
+                "width": 320,
+                "height": 240,
+                "duration": 2,
+                "mime_type": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let text_only_msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 13,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "text": "no media"
+        }))
+        .unwrap();
+
+        let batch = vec![
+            MediaItemPayload::Photo {
+                media: MediaRef::Source("https://cdn/orig.jpg".into()),
+                has_spoiler: false,
+                fallback_url: Some("https://cdn/small.jpg".into()),
+            },
+            MediaItemPayload::Video {
+                media: MediaRef::Source("/tmp/local_remux.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some("https://cdn/thumb.jpg".into()),
+                fallback_url: Some("/tmp/local_fallback.mp4".into()),
+            },
+            MediaItemPayload::Animation {
+                media: MediaRef::Source("https://cdn/a.mp4".into()),
+                has_spoiler: false,
+            },
+            photo_item("https://cdn/missing.jpg", false, false),
+        ];
+
+        let mut out = Vec::new();
+        collect_file_ids(
+            &[photo_msg, video_msg, anim_msg, text_only_msg],
+            &batch,
+            &mut out,
+        );
+        assert_eq!(out.len(), 3, "mismatched/text-only message must be skipped");
+        assert_eq!(out[0].kind, CachedMediaKind::Photo);
+        assert_eq!(out[0].file_id, "large-id");
+        assert_eq!(out[0].url, "https://cdn/orig.jpg");
+        assert_eq!(
+            out[0].fallback_url.as_deref(),
+            Some("https://cdn/small.jpg")
+        );
+
+        assert_eq!(out[1].kind, CachedMediaKind::Video);
+        assert_eq!(out[1].file_id, "video-id");
+        assert_eq!(
+            out[1].url, "",
+            "local video path must not persist as source url"
+        );
+        assert_eq!(
+            out[1].fallback_url, None,
+            "local fallback path must be dropped"
+        );
+        assert_eq!(
+            out[1].thumbnail_url.as_deref(),
+            Some("https://cdn/thumb.jpg")
+        );
+
+        assert_eq!(out[2].kind, CachedMediaKind::Animation);
+        assert_eq!(out[2].file_id, "anim-id");
+        assert_eq!(out[2].url, "https://cdn/a.mp4");
+    }
 }
