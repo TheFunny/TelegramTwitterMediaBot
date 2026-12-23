@@ -1,0 +1,62 @@
+# cargo-deny policy: RustSec advisories, rustls-only TLS enforcement,
+# SPDX license allowlist, and crate registry restrictions.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# All security vulnerabilities fail the check; unmaintained/unsound warnings
+# are scoped to direct workspace dependencies (matching prior cargo-audit
+# behaviour for transitive chrono / proc-macro-error2 notices).
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "IJG",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+# Enforce the rustls-only architecture: the runtime Docker image deliberately
+# ships no libssl, libcrypto, or system CA bundle.
+deny = [
+    { crate = "openssl", reason = "project is rustls-only (no libssl in runtime image)", use-instead = "rustls" },
+    { crate = "openssl-sys", reason = "project is rustls-only (no libssl in runtime image)", use-instead = "rustls" },
+    { crate = "native-tls", reason = "project is rustls-only (no native TLS stack in runtime image)", use-instead = "rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

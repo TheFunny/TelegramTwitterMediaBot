@@ -9,8 +9,10 @@ name: CI
 #   changes — decides whether anything but documentation changed; a docs-only
 #           diff skips `test` (which then reports as skipped, not missing).
 #   test  — fmt + clippy + the full offline unit suite + a release-profile
-#           build + cargo-audit dependency gate. Runs on PRs, and for a
-#           master/tag push under the docker gate; no secrets needed.
+#           build. Runs on PRs, and for a master/tag push under the docker
+#           gate; no secrets needed.
+#   deny  — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
+#           crate bans, registry sources) running in parallel with `test`.
 #   live  — the #[ignore]d live-network tests plus the pixiv tests that are
 #           gated on PIXIV_REFRESH_TOKEN. Runs on schedule / manual dispatch,
 #           and on a release tag (through the docker gate), because pull
@@ -142,12 +144,20 @@ jobs:
       # first run.
       - name: Build release profile
         run: cargo build --release --locked -p xmedia-bot
-      # Dependency vulnerability gate: fails the build when a crate in
-      # Cargo.lock has an unfixed security advisory. Unmaintained/unsound
-      # *warnings* (chrono, proc-macro-error2 transitive) do not fail
-      # the build by default; the advisory DB is cached across runs.
-      - name: Audit dependencies
-        uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1
+
+  # Fast parallel dependency policy gate: checks RustSec advisories, SPDX
+  # licenses, registry sources, and bans openssl/native-tls (see deny.toml).
+  deny:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --locked
 
   live:
     needs: test
