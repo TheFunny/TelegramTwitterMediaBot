@@ -337,6 +337,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: write
     outputs:
       digest: ${{ steps.merge.outputs.digest }}
       tags: ${{ steps.meta.outputs.tags }}
@@ -411,6 +412,23 @@ jobs:
           docker buildx imagetools inspect "${ghcr_tag_args[1]}"
           manifest_digest="sha256:$(docker buildx imagetools inspect --raw "${hub_tag_args[1]}" | sha256sum | awk '{print $1}')"
           echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
+      - name: Scan published image (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        continue-on-error: true
+        with:
+          scan-type: image
+          image-ref: docker.io/${{ env.DOCKERHUB_REPO }}@${{ steps.merge.outputs.digest }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+      - name: Upload Trivy SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-docker-image
 
   # Auto-publish a GitHub Release on `v*` tags after the multi-arch manifests
   # are live on both registries. Idempotent on re-runs (updates if it exists).
