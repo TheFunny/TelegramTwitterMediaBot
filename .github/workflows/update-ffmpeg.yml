@@ -1,0 +1,124 @@
+name: Update Static FFmpeg
+
+# Monthly check of ffmpeg.martin-riedl.de for newer amd64/arm64 static release
+# builds and their `.sha256` sidecars. Opens (or updates) a PR against
+# `Dockerfile` so the standard PR CI + Docker smoke test verify the new binary
+# before merge.
+
+on:
+  schedule:
+    - cron: '0 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-ffmpeg
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check upstream ffmpeg releases and update Dockerfile
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          BASE = "https://ffmpeg.martin-riedl.de"
+
+          def resolve_arch(arch: str):
+              redirect_url = f"{BASE}/redirect/latest/linux/{arch}/release/ffmpeg.zip"
+              headers = subprocess.check_output(
+                  ["curl", "-sS", "-D", "-", "-o", "/dev/null", "--retry", "3", "--retry-delay", "2", redirect_url],
+                  text=True,
+                  timeout=30,
+              )
+              loc = ""
+              for line in headers.splitlines():
+                  if line.lower().startswith("location:"):
+                      loc = line.split(":", 1)[1].strip()
+                      break
+              if not loc:
+                  raise RuntimeError(f"no Location redirect header for {arch}")
+              full_url = loc if loc.startswith("http") else f"{BASE}{loc}"
+              m = re.fullmatch(
+                  rf"https://ffmpeg\.martin-riedl\.de/download/linux/{arch}/([^/]+)/ffmpeg\.zip",
+                  full_url,
+              )
+              if not m:
+                  raise RuntimeError(f"unexpected {arch} ffmpeg URL: {full_url}")
+              build_id = m.group(1)
+              version = build_id.split("_", 1)[1] if "_" in build_id else build_id
+
+              sha_line = subprocess.check_output(
+                  ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", f"{full_url}.sha256"],
+                  text=True,
+                  timeout=30,
+              ).strip()
+              sha = sha_line.split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  raise RuntimeError(f"invalid sha256 for {arch}: {sha_line!r}")
+              return full_url, sha, version
+
+          updates = {}
+          for arch in ("amd64", "arm64"):
+              updates[arch] = resolve_arch(arch)
+              print(f"{arch}: version={updates[arch][2]} url={updates[arch][0]} sha256={updates[arch][1]}")
+
+          with open("Dockerfile", "r", encoding="utf-8") as fh:
+              dockerfile = fh.read()
+
+          new_dockerfile = dockerfile
+          for arch, (url, sha, _ver) in updates.items():
+              pattern = re.compile(
+                  rf'({arch}\)\s*\\\n\s*url=")[^"]+("; \\\n\s*sha256=")[0-9a-f]{{64}}(";)',
+              )
+              new_dockerfile, count = pattern.subn(rf'\g<1>{url}\g<2>{sha}\g<3>', new_dockerfile)
+              if count != 1:
+                  raise RuntimeError(f"failed to update {arch} block in Dockerfile (matched {count})")
+
+          changed = new_dockerfile != dockerfile
+          if changed:
+              with open("Dockerfile", "w", encoding="utf-8") as fh:
+                  fh.write(new_dockerfile)
+
+          versions = sorted({updates["amd64"][2], updates["arm64"][2]})
+          version_label = versions[0] if len(versions) == 1 else "/".join(versions)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"changed={'true' if changed else 'false'}\n")
+              out.write(f"version={version_label}\n")
+              out.write(f"amd64_url={updates['amd64'][0]}\n")
+              out.write(f"amd64_sha={updates['amd64'][1]}\n")
+              out.write(f"arm64_url={updates['arm64'][0]}\n")
+              out.write(f"arm64_sha={updates['arm64'][1]}\n")
+          PY
+      - name: Create pull request
+        if: steps.check.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          branch: chore/update-ffmpeg
+          delete-branch: true
+          commit-message: "build(docker): bump static ffmpeg to ${{ steps.check.outputs.version }}"
+          title: "build(docker): bump static ffmpeg to ${{ steps.check.outputs.version }}"
+          body: |
+            Automated update of the pinned static `ffmpeg` builds from `ffmpeg.martin-riedl.de`.
+
+            | Arch | URL | SHA256 |
+            |---|---|---|
+            | `amd64` | `${{ steps.check.outputs.amd64_url }}` | `${{ steps.check.outputs.amd64_sha }}` |
+            | `arm64` | `${{ steps.check.outputs.arm64_url }}` | `${{ steps.check.outputs.arm64_sha }}` |
+          labels: |
+            build
+            docker
