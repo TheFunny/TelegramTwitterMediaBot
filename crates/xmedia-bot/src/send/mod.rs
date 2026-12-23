@@ -1477,9 +1477,10 @@ mod tests {
 
     #[tokio::test]
     async fn long_forward_is_split_into_telegram_batches() {
-        let sender = MockSender::scripted(vec![Outcome::CopyOk, Outcome::CopyOk], || {
-            api_error("unused")
-        });
+        let sender = MockSender::scripted(
+            vec![Outcome::CopyOk, Outcome::CopyOk, Outcome::CopyOk],
+            || api_error("unused"),
+        );
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let task = Task::ForwardMessages {
@@ -1495,6 +1496,14 @@ mod tests {
         assert_eq!(
             sender.calls(),
             vec!["copy_messages", "copy_messages", "copy_messages"]
+        );
+        assert_eq!(
+            sender.copied_batches(),
+            vec![
+                (1..=100).collect::<Vec<_>>(),
+                (101..=200).collect::<Vec<_>>(),
+                vec![201],
+            ]
         );
     }
 
@@ -1516,19 +1525,34 @@ mod tests {
             locale: None,
         };
 
-        match forward_messages(&ctx, &task).await {
+        let retry_task = match forward_messages(&ctx, &task).await {
             Err(SendError::Retryable { task, .. }) => {
                 let Task::ForwardMessages { forward_offset, .. } = *task else {
                     panic!("retry task is not a forward");
                 };
                 assert_eq!(forward_offset, 100);
+                *task
             }
             other => panic!("expected retryable forward, got {other:?}"),
-        }
+        };
         assert_eq!(
-            sender.calls(),
-            vec!["copy_messages", "copy_messages"],
-            "the first completed batch must not be replayed"
+            sender.copied_batches(),
+            vec![
+                (1..=100).collect::<Vec<_>>(),
+                (101..=200).collect::<Vec<_>>(),
+            ],
+            "first batch completed and second batch failed"
+        );
+
+        let resume_sender = MockSender::scripted(vec![Outcome::CopyOk, Outcome::CopyOk], || {
+            api_error("unused")
+        });
+        let resume_ctx = stores.ctx(&resume_sender);
+        forward_messages(&resume_ctx, &retry_task).await.unwrap();
+        assert_eq!(
+            resume_sender.copied_batches(),
+            vec![(101..=200).collect::<Vec<_>>(), vec![201]],
+            "resumed forward must skip the already-copied 1..=100 batch"
         );
     }
 

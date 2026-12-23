@@ -1378,6 +1378,16 @@ mod tests {
                     out.starts_with(&[0xFF, 0xD8]),
                     "static WebP must transcode to JPEG"
                 );
+                let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
+                let rgb = dec.decode().unwrap();
+                // [200, 40, 20, alpha=128] composited over white [255, 255, 255]:
+                // R≈227, G≈147, B≈137 (allow small JPEG quantization drift).
+                let center = ((h / 2) * w + (w / 2)) as usize * 3;
+                let (r, g, b) = (rgb[center], rgb[center + 1], rgb[center + 2]);
+                assert!(
+                    r.abs_diff(227) <= 5 && g.abs_diff(147) <= 5 && b.abs_diff(137) <= 5,
+                    "expected white-composited RGB near (227, 147, 137), got ({r}, {g}, {b})"
+                );
             }
             other => panic!("expected JPEG Upload for static WebP, got {other:?}"),
         }

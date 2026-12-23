@@ -638,7 +638,6 @@ mod tests {
         // boundary while a tick's DB work is in flight.
         assert_eq!(SWEEP_INTERVAL, Duration::from_secs(300));
 
-        let config = crate::config::Config::load();
         let stores = TestStores::new();
         let sender = MockSender::scripted(vec![], || {
             api_error("Bad Request: message to edit not found")
@@ -646,7 +645,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         // Chat 1 holds an English prompt past its ttl; chat 2 a live one;
         // chat 3 a Chinese prompt past its ttl.
-        let stale = crate::db::unix_now() - config.edit_message_ttl.as_secs() as i64 - 1;
+        let stale = crate::db::unix_now() - ctx.config.edit_message_ttl.as_secs() as i64 - 1;
         seed_prompt(&ctx, "", stale).await;
         stores
             .chat_store()

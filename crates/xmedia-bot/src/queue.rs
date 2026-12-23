@@ -1319,7 +1319,8 @@ mod tests {
                     c.fetch_add(1, AtomicOrdering::SeqCst);
                     Box::pin(async { panic!("handler panic") })
                 },
-                move |_payload, message| {
+                move |payload, message| {
+                    assert_eq!(payload, serde_json::json!({"panic": true}));
                     assert!(message.contains("panicked"), "{message}");
                     d.fetch_add(1, AtomicOrdering::SeqCst);
                     done_dead.notify_one();
@@ -1414,6 +1415,21 @@ mod tests {
         );
         let rows = queue.runnable_rows().await.unwrap();
         assert_eq!(rows[0].1, "{\"s\":2}");
+        let attempts: i32 = {
+            let id_owned = id.clone();
+            queue
+                .pool
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT attempts FROM tasks WHERE id=?1",
+                        params![id_owned],
+                        |r| r.get(0),
+                    )
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(attempts, 0, "replace_payload must reset the attempt budget");
         assert_eq!(
             queue.pending_backlog().await.map(|(n, _)| n),
             Some(1),

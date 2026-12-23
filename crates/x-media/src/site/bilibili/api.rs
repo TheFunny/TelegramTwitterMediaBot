@@ -232,7 +232,12 @@ mod tests {
     fn code_error_classifies_api_codes() {
         assert!(code_error(0, "0").is_none());
         for code in [-352, -412] {
-            let err = code_error(code, "-352").unwrap();
+            let expected = code.to_string();
+            let err = code_error(code, &expected).unwrap();
+            assert!(
+                matches!(err, FetchError::RiskControl { site: "bilibili", ref code } if code == &expected),
+                "expected RiskControl({expected}), got {err:?}"
+            );
             assert!(BilibiliSite.is_retryable(&err), "{err}");
         }
         assert!(matches!(code_error(500, ""), Some(FetchError::NotFound)));

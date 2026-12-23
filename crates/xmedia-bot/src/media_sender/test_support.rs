@@ -241,6 +241,8 @@ pub(crate) struct MockSender {
     captions: Mutex<Vec<String>>,
     /// Number of items passed to each `send_media_group` call, in order.
     group_sizes: Mutex<Vec<usize>>,
+    /// Message ID batches passed to each `copy_messages` call, in order.
+    copied_batches: Mutex<Vec<Vec<i64>>>,
     answers: Mutex<Vec<Option<String>>>,
     /// `(chat, message, text)` of every text rewrite, in order.
     edited_texts: Mutex<Vec<(i64, i64, String)>>,
@@ -305,6 +307,7 @@ impl MockSender {
             message_replies: Mutex::new(Vec::new()),
             captions: Mutex::new(Vec::new()),
             group_sizes: Mutex::new(Vec::new()),
+            copied_batches: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             edited_texts: Mutex::new(Vec::new()),
             animation_files: Mutex::new(Vec::new()),
@@ -354,6 +357,11 @@ impl MockSender {
     /// Item counts passed to each `send_media_group` call, in order.
     pub(crate) fn group_sizes(&self) -> Vec<usize> {
         self.group_sizes.lock().clone()
+    }
+
+    /// Message ID batches passed to each `copy_messages` call, in order.
+    pub(crate) fn copied_batches(&self) -> Vec<Vec<i64>> {
+        self.copied_batches.lock().clone()
     }
 
     /// Toast texts of the answered callback queries, in order.
@@ -475,9 +483,12 @@ impl MediaSender for MockSender {
         &self,
         _to: ChatId,
         _from: ChatId,
-        _ids: Vec<MessageId>,
+        ids: Vec<MessageId>,
     ) -> BoxFuture<'_, Result<Vec<MessageId>, RequestError>> {
         Box::pin(async move {
+            self.copied_batches
+                .lock()
+                .push(ids.iter().map(|id| id.0 as i64).collect());
             if let Some(notify) = &self.copy_started {
                 notify.notify_one();
             }
