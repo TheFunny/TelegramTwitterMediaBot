@@ -255,6 +255,12 @@ pub(crate) struct MockSender {
     inline_answers: Mutex<Vec<Vec<String>>>,
     /// `cache_time` passed to every `answer_inline_query`, in order.
     inline_cache_times: Mutex<Vec<u32>>,
+    /// `ChatAction` variants passed to `send_chat_action`, in order.
+    chat_actions: Mutex<Vec<ChatAction>>,
+    /// Artificial delay applied before `send_chat_action` finishes.
+    chat_action_delay: std::time::Duration,
+    /// When true, `send_chat_action` returns `self.error()`.
+    chat_action_fail: bool,
     /// Artificial delay applied before `copy_messages` finishes, for testing
     /// early callback acknowledgement and concurrency.
     copy_delay: std::time::Duration,
@@ -325,6 +331,9 @@ impl MockSender {
             animation_files: Mutex::new(Vec::new()),
             inline_answers: Mutex::new(Vec::new()),
             inline_cache_times: Mutex::new(Vec::new()),
+            chat_actions: Mutex::new(Vec::new()),
+            chat_action_delay: std::time::Duration::ZERO,
+            chat_action_fail: false,
             copy_delay: std::time::Duration::ZERO,
             copy_started: None,
             error: Box::new(error),
@@ -342,6 +351,20 @@ impl MockSender {
     ) -> Self {
         self.copy_started = Some(notify);
         self
+    }
+
+    pub(crate) fn with_chat_action_delay(mut self, delay: std::time::Duration) -> Self {
+        self.chat_action_delay = delay;
+        self
+    }
+
+    pub(crate) fn with_chat_action_fail(mut self) -> Self {
+        self.chat_action_fail = true;
+        self
+    }
+
+    pub(crate) fn chat_actions(&self) -> Vec<ChatAction> {
+        self.chat_actions.lock().clone()
     }
 
     /// Method names in call order (e.g. `["send_media_group",
@@ -640,11 +663,19 @@ impl MediaSender for MockSender {
     fn send_chat_action(
         &self,
         _chat_id: ChatId,
-        _action: ChatAction,
+        action: ChatAction,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
             self.calls.lock().push("send_chat_action");
-            Ok(())
+            self.chat_actions.lock().push(action);
+            if !self.chat_action_delay.is_zero() {
+                tokio::time::sleep(self.chat_action_delay).await;
+            }
+            if self.chat_action_fail {
+                Err(self.error())
+            } else {
+                Ok(())
+            }
         })
     }
 

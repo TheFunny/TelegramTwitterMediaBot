@@ -706,4 +706,89 @@ mod tests {
         assert_eq!(sender.messages().len(), 1);
         assert!(sender.messages()[0].contains("Too many requests"));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn private_links_enqueue_jobs_and_cache_hits_and_admins_bypass_rate_limit() {
+        use crate::ctx::test_support::cached_photo;
+        use std::sync::Arc;
+
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![900];
+        let ctx = stores.ctx(&sender);
+
+        let received = Arc::new(parking_lot::Mutex::new(
+            Vec::<(String, bool, Option<String>)>::new(),
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let received = Arc::clone(&received);
+            let notify = Arc::clone(&notify);
+            ctx.url_workers
+                .start_with(move |job| {
+                    let received = Arc::clone(&received);
+                    let notify = Arc::clone(&notify);
+                    async move {
+                        received
+                            .lock()
+                            .push((job.cache_key, job.cached.is_some(), job.user_lang));
+                        notify.notify_one();
+                    }
+                })
+                .await;
+        }
+
+        // 1. Exhaust user 600's 10-fetch burst with uncached links; 11th uncached is throttled.
+        for i in 1..=10 {
+            let msg = MessageBuilder::private(600, "https://x.com/u/status/1")
+                .id(i)
+                .user_lang(600, "zh-CN")
+                .url_entity(0, 24)
+                .build();
+            handle_message(&ctx, msg).await.unwrap();
+            notify.notified().await;
+        }
+        assert_eq!(received.lock().len(), 10);
+        assert_eq!(
+            received.lock()[0],
+            ("twitter:1".into(), false, Some("zh-CN".into()))
+        );
+
+        // 2. A cached link for the already-throttled user 600 still enqueues with cached=Some.
+        stores.link_cache().put("twitter:2", &cached_photo()).await;
+        let cached_msg = MessageBuilder::private(600, "https://x.com/u/status/2")
+            .id(11)
+            .user(600)
+            .url_entity(0, 24)
+            .build();
+        handle_message(&ctx, cached_msg).await.unwrap();
+        notify.notified().await;
+        assert_eq!(received.lock().last().unwrap().0, "twitter:2");
+        assert!(received.lock().last().unwrap().1);
+        assert!(sender.messages().is_empty());
+
+        // 3. Admin user 900 bypasses per-user rate limit past 10 uncached links.
+        for i in 1..=12 {
+            let msg = MessageBuilder::private(900, "https://x.com/u/status/3")
+                .id(100 + i)
+                .user(900)
+                .url_entity(0, 24)
+                .build();
+            handle_message(&ctx, msg).await.unwrap();
+            notify.notified().await;
+        }
+        assert_eq!(received.lock().len(), 23);
+        assert!(sender.messages().is_empty());
+
+        // 4. Unsupported URL enqueues nothing.
+        let unsupported = MessageBuilder::private(900, "https://example.com/nope")
+            .id(200)
+            .user(900)
+            .url_entity(0, 24)
+            .build();
+        handle_message(&ctx, unsupported).await.unwrap();
+        assert_eq!(received.lock().len(), 23);
+
+        ctx.url_workers.stop().await;
+    }
 }

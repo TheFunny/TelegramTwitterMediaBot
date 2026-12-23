@@ -241,4 +241,82 @@ mod tests {
         .expect("restarted pool must accept and process jobs");
         pool.stop().await;
     }
+
+    #[tokio::test]
+    async fn pool_start_and_stop_are_idempotent_and_drain_inflight_jobs() {
+        let pool = UrlWorkerPool::new();
+        // Stopping before starting is a safe no-op.
+        pool.stop().await;
+        assert_eq!(pool.status(), (false, 0));
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let all_busy = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicUsize::new(0));
+        {
+            let entered = Arc::clone(&entered);
+            let all_busy = Arc::clone(&all_busy);
+            let release = Arc::clone(&release);
+            let finished = Arc::clone(&finished);
+            pool.start_with(move |_job| {
+                let entered = Arc::clone(&entered);
+                let all_busy = Arc::clone(&all_busy);
+                let release = Arc::clone(&release);
+                let finished = Arc::clone(&finished);
+                async move {
+                    if entered.fetch_add(1, Ordering::SeqCst) + 1 == URL_WORKERS {
+                        all_busy.notify_one();
+                    }
+                    release.notified().await;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        }
+
+        // Calling start_with a second time while running is a no-op (keeps original handler).
+        pool.start_with(|_| async { panic!("duplicate start_with must be ignored") })
+            .await;
+
+        // Fill all URL_WORKERS slots concurrently, then enqueue 2 extra jobs to
+        // verify `status().1` reports pending queued items.
+        for i in 0..URL_WORKERS {
+            pool.enqueue(sample_job(&format!("busy-{i}")))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), all_busy.notified())
+            .await
+            .expect("all workers must run concurrently");
+        pool.enqueue(sample_job("queued-1")).await.unwrap();
+        pool.enqueue(sample_job("queued-2")).await.unwrap();
+        assert_eq!(pool.status(), (true, 2));
+
+        // Calling stop() must wait for in-flight jobs to finish before returning.
+        let stop_done = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(pool);
+        let stopper = {
+            let pool = Arc::clone(&pool);
+            let stop_done = Arc::clone(&stop_done);
+            tokio::spawn(async move {
+                pool.stop().await;
+                stop_done.store(true, Ordering::SeqCst);
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !stop_done.load(Ordering::SeqCst),
+            "stop() must wait for in-flight workers"
+        );
+        release.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopper)
+            .await
+            .expect("stop() must complete once workers finish")
+            .unwrap();
+        assert_eq!(finished.load(Ordering::SeqCst), URL_WORKERS);
+
+        // Idempotent second stop.
+        pool.stop().await;
+        assert_eq!(pool.status(), (false, 0));
+    }
 }

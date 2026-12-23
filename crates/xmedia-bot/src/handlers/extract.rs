@@ -116,4 +116,70 @@ mod tests {
         );
         assert!(dedupe_supported_urls(Vec::<String>::new()).is_empty());
     }
+
+    #[test]
+    fn extracts_and_dedupes_from_message_text_caption_and_utf16_offsets() {
+        use crate::ctx::test_support::MessageBuilder;
+
+        // 1. UTF-16 offset handling: CJK (1 unit) + surrogate-pair emoji (2 units) + space (1 unit) = 4 units.
+        let text = "看🩷 https://x.com/u/status/1 和 https://fxtwitter.com/u/status/1/photo/1";
+        let first_url = "https://x.com/u/status/1";
+        let second_url = "https://fxtwitter.com/u/status/1/photo/1";
+        let off1 = "看🩷 ".encode_utf16().count();
+        let off2 = "看🩷 https://x.com/u/status/1 和 ".encode_utf16().count();
+        let msg = MessageBuilder::private(1, text)
+            .url_entity(off1, first_url.encode_utf16().count())
+            .url_entity(off2, second_url.encode_utf16().count())
+            .build();
+        assert!(has_supported_url(&msg));
+        assert_eq!(
+            extract_supported_urls(&msg),
+            vec![(first_url.to_string(), "twitter:1".to_string())]
+        );
+
+        // 2. Caption entities (photo message with URL + TextLink) across multiple sites.
+        let caption_msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 10,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "photo": [{
+                "file_id": "f1",
+                "file_unique_id": "u1",
+                "width": 10,
+                "height": 10
+            }],
+            "caption": "art https://www.pixiv.net/artworks/42 link",
+            "caption_entities": [
+                { "type": "url", "offset": 4, "length": 33 },
+                {
+                    "type": "text_link",
+                    "offset": 38,
+                    "length": 4,
+                    "url": "https://t.bilibili.com/987654321"
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(has_supported_url(&caption_msg));
+        assert_eq!(
+            extract_supported_urls(&caption_msg),
+            vec![
+                (
+                    "https://www.pixiv.net/artworks/42".to_string(),
+                    "pixiv:42".to_string()
+                ),
+                (
+                    "https://t.bilibili.com/987654321".to_string(),
+                    "bilibili:987654321".to_string()
+                ),
+            ]
+        );
+
+        // 3. Unsupported link returns false / empty.
+        let unsupported = MessageBuilder::private(1, "https://example.com/post")
+            .url_entity(0, 24)
+            .build();
+        assert!(!has_supported_url(&unsupported));
+        assert!(extract_supported_urls(&unsupported).is_empty());
+    }
 }

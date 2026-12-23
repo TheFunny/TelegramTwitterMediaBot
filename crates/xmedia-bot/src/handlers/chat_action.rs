@@ -188,4 +188,56 @@ mod tests {
             "a pipeline lasting past ACTION_INITIAL_DELAY must emit the initial indicator"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_action_tracks_hint_transitions_tolerates_errors_and_avoids_overlap() {
+        // 1. Mid-pipeline hint flip Typing -> Photo -> Video updates emitted actions.
+        let sender = MockSender::empty();
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        run_with_chat_action(&sender, 1, &hint, async {
+            tokio::time::sleep(ACTION_INITIAL_DELAY + Duration::from_millis(50)).await;
+            *hint.lock() = ActionHint::Photo;
+            tokio::time::sleep(ACTION_REFRESH).await;
+            *hint.lock() = ActionHint::Video;
+            tokio::time::sleep(ACTION_REFRESH).await;
+        })
+        .await;
+        assert_eq!(
+            sender.chat_actions(),
+            vec![
+                ChatAction::Typing,
+                ChatAction::UploadPhoto,
+                ChatAction::UploadVideo,
+            ]
+        );
+
+        // 2. Failing send_chat_action does not abort the pipeline or stop future ticks.
+        let failing_sender = MockSender::empty().with_chat_action_fail();
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        let mut completed = false;
+        run_with_chat_action(&failing_sender, 1, &hint, async {
+            tokio::time::sleep(ACTION_INITIAL_DELAY + ACTION_REFRESH + Duration::from_millis(50))
+                .await;
+            completed = true;
+        })
+        .await;
+        assert!(completed);
+        assert_eq!(failing_sender.chat_actions().len(), 2);
+
+        // 3. A slow in-flight send_chat_action (longer than ACTION_REFRESH) is not
+        //    overlapped when the refresh timer fires before it returns.
+        let slow_action_sender =
+            MockSender::empty().with_chat_action_delay(ACTION_REFRESH + Duration::from_secs(2));
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        run_with_chat_action(&slow_action_sender, 1, &hint, async {
+            tokio::time::sleep(ACTION_INITIAL_DELAY + ACTION_REFRESH + Duration::from_secs(1))
+                .await;
+        })
+        .await;
+        assert_eq!(
+            slow_action_sender.chat_actions().len(),
+            1,
+            "must not start a second send_chat_action while the first is still in flight"
+        );
+    }
 }

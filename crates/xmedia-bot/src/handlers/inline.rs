@@ -14,14 +14,20 @@ use teloxide::types::{
 };
 use x_media::media::Media;
 
-pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
-    let ctx = AppContext::from_statics(&bot);
+/// Handles the synchronous / immediate inline paths (allowlist, empty or
+/// unsupported query, link-cache hit). Returns `Ok(Some(key))` only when the
+/// query is an authorized, supported cache miss that needs debounced fetching.
+async fn preflight_inline_query(
+    ctx: &AppContext<'_>,
+    query: &InlineQuery,
+) -> Result<Option<String>, RequestError> {
     if !ctx.config.is_allowed(None, Some(query.from.id.0 as i64)) {
         log::debug!(
             "ignoring inline query from unauthorized user={}",
             query.from.id.0
         );
-        return answer(ctx.sender, query.id, Vec::new()).await;
+        answer(ctx.sender, query.id.clone(), Vec::new()).await?;
+        return Ok(None);
     }
     let user_id = query.from.id.0;
     let trimmed = query.query.trim();
@@ -30,26 +36,35 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
         .flatten()
     else {
         ctx.inline_debounce.cancel(user_id);
-        return answer(ctx.sender, query.id, Vec::new()).await;
+        answer(ctx.sender, query.id.clone(), Vec::new()).await?;
+        return Ok(None);
     };
     // Link-cache hits require no remote fetch: answer immediately without
     // debounce suppression and cancel any older typing-prefix sleep task.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
         log::debug!("inline link cache hit for [key={key}] user={user_id}");
         ctx.inline_debounce.cancel(user_id);
-        if let Err(e) = answer_cached(&ctx, query.id, &cached).await {
+        if let Err(e) = answer_cached(ctx, query.id.clone(), &cached).await {
             log::error!(
                 "inline cached answer failed for [key={key}]: {}",
                 super::log_escape(&e.to_string())
             );
             return Err(e);
         }
-        return respond(());
+        return Ok(None);
     }
+    Ok(Some(key))
+}
+
+pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), RequestError> {
+    let ctx = AppContext::from_statics(&bot);
+    let Some(key_label) = preflight_inline_query(&ctx, &query).await? else {
+        return respond(());
+    };
+    let user_id = query.from.id.0;
     // Key debounce by the raw query so whitespace variants (which Telegram
     // treats as distinct uncached queries) are not suppressed prematurely.
     let debounce_key = query.query.clone();
-    let key_label = key;
     let (should_answer, generation) = ctx.inline_debounce.note(user_id, &debounce_key);
     if !should_answer {
         return respond(());
@@ -726,5 +741,135 @@ mod tests {
             vec![Vec::new(), vec!["cached_photo:AgAC-pixiv".to_string()]]
         );
         assert_eq!(sender.inline_cache_times(), vec![0, 300]);
+    }
+
+    #[tokio::test]
+    async fn preflight_handles_allowlist_empty_cancellation_and_cache_hit() {
+        let sender = MockSender::empty();
+        let mut stores = TestStores::new();
+        stores.config_mut().allowed_users = vec![5];
+        let ctx = stores.ctx(&sender);
+
+        // 1. Unauthorized user gets an empty answer and returns Ok(None).
+        let mut unauth = inline_query("https://x.com/u/status/1");
+        unauth.from.id = teloxide::types::UserId(999);
+        assert_eq!(
+            super::preflight_inline_query(&ctx, &unauth).await.unwrap(),
+            None
+        );
+        assert_eq!(sender.inline_answers(), vec![Vec::<String>::new()]);
+
+        // 2. Empty/unsupported query cancels any pending debounce and answers empty.
+        let (should_run, gen1) = ctx.inline_debounce.note(5, "https://x.com/u/status/1");
+        assert!(should_run);
+        assert_eq!(
+            super::preflight_inline_query(&ctx, &inline_query("   "))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !ctx.inline_debounce
+                .claim(5, "https://x.com/u/status/1", gen1),
+            "empty query must cancel pending debounce"
+        );
+
+        // 3. Cache hit answers immediately and cancels pending debounce.
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        let (_, gen2) = ctx.inline_debounce.note(5, "https://x.com/u/status/1");
+        assert_eq!(
+            super::preflight_inline_query(&ctx, &inline_query("https://x.com/u/status/1"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !ctx.inline_debounce
+                .claim(5, "https://x.com/u/status/1", gen2),
+            "cache hit must cancel pending debounce"
+        );
+        assert_eq!(
+            sender.inline_answers().last().unwrap(),
+            &vec!["cached_photo:AgAC-file-id".to_string()]
+        );
+
+        // 4. Supported cache miss returns Some(key) for debounced fetch.
+        assert_eq!(
+            super::preflight_inline_query(&ctx, &inline_query("https://x.com/u/status/2"))
+                .await
+                .unwrap(),
+            Some("twitter:2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_rate_limit_blocks_uncached_non_admin_and_helpers_cover_fallbacks() {
+        use super::Media;
+        use teloxide::types::InlineQueryResult;
+
+        // 1. Throttled non-admin gets empty answer without hitting the network.
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        for _ in 0..10 {
+            assert!(ctx.rate_limiters.try_acquire_user_fetch(5).is_none());
+        }
+        let answered = answer_inline_query(&ctx, inline_query("https://x.com/u/status/999"))
+            .await
+            .unwrap();
+        assert!(!answered);
+        assert_eq!(sender.inline_answers(), vec![Vec::<String>::new()]);
+        assert_eq!(sender.inline_cache_times(), vec![0]);
+
+        // 2. inline_video_title fallback chain and 64-char truncation.
+        assert_eq!(
+            super::inline_video_title("  My Title  ", "body", "https://u"),
+            "My Title"
+        );
+        assert_eq!(
+            super::inline_video_title(" ", "\n  second line  \nthird", "https://u"),
+            "second line"
+        );
+        assert_eq!(
+            super::inline_video_title("", "   \n ", "https://x.com/u/status/1"),
+            "https://x.com/u/status/1"
+        );
+        assert_eq!(super::inline_video_title("", "", "  "), "Video");
+        let long_title = "a".repeat(80);
+        let capped = super::inline_video_title(&long_title, "", "");
+        assert_eq!(capped.chars().count(), 64);
+        assert!(capped.ends_with('…'));
+
+        // 3. fetched_inline_results skips Local and header-gated media, picks
+        //    smaller_url, and rejects non-http(s) thumbnails.
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let built = super::fetched_inline_results(
+            &[
+                Media::Video {
+                    source: x_media::media::MediaSource::local(dir.path().join("v.mp4"), dir),
+                    thumbnail_url: Some("https://cdn/t.jpg".into()),
+                    fallback_url: None,
+                },
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote("https://i.pximg.net/orig.jpg"),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote("https://pbs.twimg.com/orig.jpg"),
+                    thumbnail_url: Some("ftp://bad.example/t.jpg".into()),
+                    fallback_url: Some("https://pbs.twimg.com/small.jpg".into()),
+                },
+            ],
+            "Title",
+            "cap",
+        );
+        assert_eq!(built.len(), 1);
+        assert!(matches!(
+            &built[0],
+            InlineQueryResult::Photo(p)
+                if p.photo_url.as_str() == "https://pbs.twimg.com/small.jpg"
+                    && p.thumbnail_url.as_str() == "https://pbs.twimg.com/orig.jpg"
+        ));
     }
 }

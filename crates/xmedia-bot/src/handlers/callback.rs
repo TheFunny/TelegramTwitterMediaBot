@@ -930,4 +930,146 @@ mod tests {
             vec!["copy_messages", "delete_message", "answer_callback_query"]
         );
     }
+
+    #[tokio::test]
+    async fn callback_edge_cases_unknown_data_skip_no_channel_template_and_zh_locale() {
+        // 1. Unknown callback data is ignored without API calls.
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "noop", None).await;
+        assert!(sender.calls().is_empty());
+
+        // 2. Template button with unknown template name answers with None toast
+        //    without editing the caption; expired prompt answers Expired.
+        handle_callback(
+            &ctx,
+            callback_id(),
+            1,
+            PROMPT_ID,
+            "template|missing",
+            Some("zh-CN"),
+        )
+        .await;
+        assert_eq!(sender.calls(), vec!["answer_callback_query"]);
+        assert_eq!(sender.answers(), vec![None]);
+
+        handle_callback(
+            &ctx,
+            callback_id(),
+            1,
+            PROMPT_ID + 99,
+            "template|tpl",
+            Some("zh-CN"),
+        )
+        .await;
+        assert_eq!(sender.answers().last().unwrap().as_deref(), Some("已过期"));
+
+        // 3. Skip succeeds even when forward_channel_id is None, using zh-CN locale.
+        ctx.chat_store
+            .update(1, |data| data.forward_channel_id = None)
+            .await
+            .unwrap();
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "skip", Some("zh-CN")).await;
+        assert!(
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+        assert!(
+            sender
+                .answers()
+                .last()
+                .unwrap()
+                .as_deref()
+                .unwrap()
+                .contains("已跳过")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_retryable_partial_and_failed_enqueue_forwards_settle_cleanly() {
+        use teloxide::types::Seconds;
+
+        // 1. Slow retryable forward (>4s early ack) queues retry and sends chat notice.
+        let sender = MockSender::scripted(vec![Outcome::CopyErr, Outcome::MessageOk], || {
+            RequestError::RetryAfter(Seconds::from_seconds(7))
+        })
+        .with_copy_delay(std::time::Duration::from_secs(5));
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+        assert_eq!(sender.answers(), vec![Some("Forwarding…".to_string())]);
+        assert_eq!(stores.queued_tasks().await, 1);
+        assert!(sender.messages()[0].contains("queued for retry"));
+        assert!(
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+
+        // 2. Retryable forward whose DB enqueue fails still closes prompt and tells user.
+        let fail_sender = MockSender::scripted(vec![Outcome::CopyErr], || {
+            RequestError::RetryAfter(Seconds::from_seconds(7))
+        });
+        let fail_stores = TestStores::new();
+        let fail_ctx = fail_stores.ctx(&fail_sender);
+        seed_prompt(&fail_ctx, "", crate::db::unix_now()).await;
+        fail_ctx
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_cb_task_insert BEFORE INSERT ON tasks \
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        handle_callback(&fail_ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+        assert!(
+            fail_sender.answers()[0]
+                .as_deref()
+                .unwrap()
+                .contains("could not be queued"),
+            "{:?}",
+            fail_sender.answers()
+        );
+        assert!(
+            fail_ctx
+                .chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+
+        // 3. Clearing forward_channel_id mid-flight prevents rollback from resurrecting prompt.
+        let copy_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let race_sender = MockSender::scripted(vec![Outcome::CopyErr], permanent_error)
+            .with_copy_delay(std::time::Duration::from_secs(1))
+            .with_copy_started_notify(std::sync::Arc::clone(&copy_started));
+        let race_stores = TestStores::new();
+        let race_ctx = race_stores.ctx(&race_sender);
+        seed_prompt(&race_ctx, "", crate::db::unix_now()).await;
+        let forward = handle_callback(&race_ctx, callback_id(), 1, PROMPT_ID, "forward", None);
+        let clear_channel = async {
+            copy_started.notified().await;
+            race_ctx
+                .chat_store
+                .update(1, |data| data.forward_channel_id = None)
+                .await
+                .unwrap();
+        };
+        tokio::join!(forward, clear_channel);
+        assert!(
+            race_ctx
+                .chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none()
+        );
+    }
 }
