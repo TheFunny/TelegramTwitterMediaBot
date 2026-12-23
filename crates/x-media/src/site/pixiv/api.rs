@@ -287,14 +287,21 @@ mod tests {
     /// deployment sends an empty refresh token to OAuth and fails login
     /// validation on every boot.
     #[test]
-    fn empty_refresh_token_reads_as_unset() {
-        assert_eq!(trim_token(None), None);
-        assert_eq!(trim_token(Some(String::new())), None);
-        assert_eq!(trim_token(Some("   \t\n".into())), None);
-        assert_eq!(
-            trim_token(Some("  token-123  ".into())),
-            Some("token-123".into())
-        );
+    fn refresh_token_trimming_treats_blank_or_whitespace_as_unset() {
+        for (input, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("   \t\n"), None),
+            (Some("  \r\n "), None),
+            (Some("  token-123  "), Some("token-123")),
+            (Some("abc\r\n"), Some("abc")),
+        ] {
+            assert_eq!(
+                trim_token(input.map(str::to_string)).as_deref(),
+                expected,
+                "input={input:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -328,12 +335,5 @@ mod tests {
 
         let empty = serde_json::json!({});
         assert_eq!(extract_api_error(&empty, "fallback"), "fallback");
-    }
-
-    #[test]
-    fn whitespace_only_or_crlf_refresh_token_is_trimmed() {
-        assert_eq!(trim_token(Some("abc\r\n".into())).as_deref(), Some("abc"));
-        assert_eq!(trim_token(Some("  \r\n ".into())), None);
-        assert_eq!(trim_token(None), None);
     }
 }

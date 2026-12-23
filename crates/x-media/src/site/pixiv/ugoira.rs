@@ -279,15 +279,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ugoira_budget_rejects_too_many_frames() {
-        assert!(check_ugoira_archive_size(MAX_UGOIRA_FRAMES, 0).is_ok());
-        assert!(check_ugoira_archive_size(MAX_UGOIRA_FRAMES + 1, 0).is_err());
-    }
+    fn ugoira_budget_enforces_frame_and_unpacked_byte_caps() {
+        assert!(check_ugoira_archive_size(MAX_UGOIRA_FRAMES, MAX_UGOIRA_UNPACKED_BYTES).is_ok());
 
-    #[test]
-    fn ugoira_budget_rejects_too_many_unpacked_bytes() {
-        assert!(check_ugoira_archive_size(1, MAX_UGOIRA_UNPACKED_BYTES).is_ok());
-        assert!(check_ugoira_archive_size(1, MAX_UGOIRA_UNPACKED_BYTES + 1).is_err());
+        let too_many_frames = check_ugoira_archive_size(MAX_UGOIRA_FRAMES + 1, 0).unwrap_err();
+        assert!(
+            too_many_frames.contains("too many frames"),
+            "{too_many_frames}"
+        );
+
+        let too_many_bytes =
+            check_ugoira_archive_size(1, MAX_UGOIRA_UNPACKED_BYTES + 1).unwrap_err();
+        assert!(
+            too_many_bytes.contains("unpacked size cap"),
+            "{too_many_bytes}"
+        );
     }
 
     /// The ugoira path reads frame zips with `zip`'s `deflate` feature only

@@ -512,54 +512,27 @@ mod tests {
     }
 
     #[test]
-    fn single_page_with_single_original() {
-        let v = illust_json(
-            "illust",
-            1,
-            Some("https://i.pximg.net/single.jpg"),
-            None,
-            vec![],
-            0,
-        );
-        let fetched: Fetched = parse(v).into();
-        assert_eq!(fetched.media.len(), 1);
-        match &fetched.media[0] {
-            media @ Media::Illustration { .. } => {
-                assert_eq!(media.url(), "https://i.pximg.net/single.jpg")
+    fn single_page_image_url_fallback_order() {
+        for (single_orig, image_orig, expected) in [
+            (
+                Some("https://i.pximg.net/single.jpg"),
+                None,
+                "https://i.pximg.net/single.jpg",
+            ),
+            (
+                None,
+                Some("https://i.pximg.net/fallback.jpg"),
+                "https://i.pximg.net/fallback.jpg",
+            ),
+            // Neither original field present: still deliverable as `large`.
+            (None, None, "large.jpg"),
+        ] {
+            let v = illust_json("illust", 1, single_orig, image_orig, vec![], 0);
+            let fetched: Fetched = parse(v).into();
+            match fetched.media.as_slice() {
+                [media @ Media::Illustration { .. }] => assert_eq!(media.url(), expected),
+                other => panic!("expected single Illustration({expected}), got {other:?}"),
             }
-            other => panic!("expected Illustration, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn single_page_falls_back_to_image_urls_original() {
-        let v = illust_json(
-            "illust",
-            1,
-            None,
-            Some("https://i.pximg.net/fallback.jpg"),
-            vec![],
-            0,
-        );
-        let fetched: Fetched = parse(v).into();
-        assert_eq!(fetched.media.len(), 1);
-        match &fetched.media[0] {
-            media @ Media::Illustration { .. } => {
-                assert_eq!(media.url(), "https://i.pximg.net/fallback.jpg")
-            }
-            other => panic!("expected Illustration, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn single_page_without_any_original_falls_back_to_large() {
-        let v = illust_json("illust", 1, None, None, vec![], 0);
-        let fetched: Fetched = parse(v).into();
-        // Neither `meta_single_page.original_image_url` nor `image_urls.
-        // original` is set: the work is still deliverable as `large`.
-        match fetched.media.as_slice() {
-            [media @ Media::Illustration { .. }] => assert_eq!(media.url(), "large.jpg"),
-            other => panic!("expected the large variant, got {other:?}"),
         }
     }
 
@@ -634,34 +607,9 @@ mod tests {
     }
 
     #[test]
-    fn ai_work_gets_leading_ai_tag() {
-        // illust_ai_type == 2 is the only AI marker.
-        let v = illust_json(
-            "illust",
-            1,
-            Some("https://i.pximg.net/o.jpg"),
-            None,
-            vec![],
-            2,
-        );
-        let fetched: Fetched = parse(v).into();
-        assert!(
-            fetched.caption.contains("#AI #tag1 #tag2"),
-            "caption: {}",
-            fetched.caption
-        );
-        // The {tags} placeholder reflects the tag array too.
-        assert!(
-            fetched.caption_with("{tags}").starts_with("#AI "),
-            "got: {}",
-            fetched.caption_with("{tags}")
-        );
-    }
-
-    #[test]
-    fn non_ai_work_has_no_ai_tag() {
-        // 1 = explicitly not AI, 0 = undefined: neither gets the #AI tag.
-        for ai_type in [0, 1] {
+    fn ai_tag_depends_on_illust_ai_type() {
+        // illust_ai_type == 2 is the only AI marker; 0 (undefined) and 1 (not AI) omit #AI.
+        for (ai_type, expect_ai) in [(0, false), (1, false), (2, true)] {
             let v = illust_json(
                 "illust",
                 1,
@@ -671,11 +619,24 @@ mod tests {
                 ai_type,
             );
             let fetched: Fetched = parse(v).into();
-            assert!(
-                !fetched.caption.contains("#AI"),
-                "ai_type={ai_type} got: {}",
-                fetched.caption
-            );
+            if expect_ai {
+                assert!(
+                    fetched.caption.contains("#AI #tag1 #tag2"),
+                    "caption: {}",
+                    fetched.caption
+                );
+                assert!(
+                    fetched.caption_with("{tags}").starts_with("#AI "),
+                    "got: {}",
+                    fetched.caption_with("{tags}")
+                );
+            } else {
+                assert!(
+                    !fetched.caption.contains("#AI"),
+                    "ai_type={ai_type} got: {}",
+                    fetched.caption
+                );
+            }
         }
     }
 

@@ -302,3 +302,176 @@ pub(super) fn extract_tweet(mut tweet: Value) -> Result<Tweet, FetchError> {
         media,
     }))
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(in super::super) fn sample_tweet_result() -> Value {
+        json!({
+            "__typename": "Tweet",
+            "rest_id": "2083868672721039569",
+            "core": {
+                "user_results": {
+                    "result": {
+                        "legacy": { "name": "Display Name", "screen_name": "nsfw_author" }
+                    }
+                }
+            },
+            "legacy": {
+                "id_str": "2083868672721039569",
+                "full_text": "nsfw content https://t.co/abc123",
+                "possibly_sensitive": true,
+                "entities": { "urls": [] },
+                "extended_entities": {
+                    "media": [
+                        {
+                            "type": "photo",
+                            "media_url_https": "https://pbs.twimg.com/media/nsfw.jpg",
+                            "original_info": { "width": 1200, "height": 800 }
+                        },
+                        {
+                            "type": "video",
+                            "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                            "video_info": {
+                                "variants": [
+                                    { "content_type": "application/x-mpegURL", "url": "https://x.com/pl.m3u8" },
+                                    { "content_type": "video/mp4", "url": "https://video.twimg.com/nsfw.mp4" }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn normalize_unwraps_visibility_wrapper_and_retweet() {
+        let mut wrapped = json!({
+            "__typename": "TweetWithVisibilityResults",
+            "tweet": sample_tweet_result()
+        });
+        let unwrapped = normalize_tweet_result(&mut wrapped, TombstonePolicy::Auth).unwrap();
+        assert_eq!(unwrapped.get("__typename").unwrap(), "Tweet");
+
+        let mut rt = sample_tweet_result();
+        rt["legacy"]["retweeted_status_result"] = json!({
+            "result": {
+                "__typename": "TweetWithVisibilityResults",
+                "tweet": sample_tweet_result()
+            }
+        });
+        let unwrapped_rt = normalize_tweet_result(&mut rt, TombstonePolicy::Auth).unwrap();
+        assert!(
+            unwrapped_rt
+                .pointer("/legacy/retweeted_status_result")
+                .is_none()
+        );
+        assert_eq!(unwrapped_rt.get("__typename").unwrap(), "Tweet");
+        assert!(extract_tweet(unwrapped_rt).is_ok());
+
+        let mut rt_tombstone = sample_tweet_result();
+        rt_tombstone["legacy"]["retweeted_status_result"] = json!({
+            "result": { "__typename": "TweetTombstone", "tombstone": {} }
+        });
+        assert!(matches!(
+            normalize_tweet_result(&mut rt_tombstone, TombstonePolicy::Auth),
+            Err(FetchError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn extract_tweet_supports_user_core_note_tweet_and_text_only() {
+        // 1. User `name` and `screen_name` in `core` instead of `legacy`.
+        for user_result in [
+            json!({
+                "__typename": "User",
+                "core": { "name": "Core Name", "screen_name": "core_author" },
+                "legacy": { "description": "no name/screen_name here" }
+            }),
+            json!({
+                "__typename": "User",
+                "core": { "name": "Core Name", "screen_name": "core_author" }
+            }),
+        ] {
+            let mut raw = sample_tweet_result();
+            raw["core"]["user_results"]["result"] = user_result;
+            let fetched: crate::site::Fetched = extract_tweet(raw).unwrap().into();
+            assert_eq!(
+                fetched.source_url,
+                "https://x.com/core_author/status/2083868672721039569"
+            );
+            assert!(fetched.caption.contains("Core Name"), "{}", fetched.caption);
+        }
+
+        // 2. Longform `note_tweet` replaces truncated `legacy.full_text` and entities.
+        let mut note = sample_tweet_result();
+        note["legacy"]["full_text"] = json!("truncated preview…");
+        note["note_tweet"] = json!({
+            "note_tweet_results": {
+                "result": {
+                    "text": "full longform post with link https://t.co/long123",
+                    "entity_set": {
+                        "urls": [{
+                            "url": "https://t.co/long123",
+                            "expanded_url": "https://example.com/full"
+                        }]
+                    }
+                }
+            }
+        });
+        let fetched: crate::site::Fetched = extract_tweet(note).unwrap().into();
+        assert_eq!(
+            fetched.content,
+            "full longform post with link https://example.com/full"
+        );
+
+        // 3. Text-only tweet without `entities` / `extended_entities`.
+        let mut text_only = sample_tweet_result();
+        text_only["legacy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extended_entities");
+        text_only["legacy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("entities");
+        text_only["legacy"]["full_text"] = json!("plain text tweet");
+        let fetched: crate::site::Fetched = extract_tweet(text_only).unwrap().into();
+        assert_eq!(fetched.content, "plain text tweet");
+        assert!(fetched.media.is_empty());
+    }
+
+    #[test]
+    fn classify_graphql_errors_maps_by_meaning() {
+        assert!(matches!(
+            classify_graphql_errors(&[json!({ "message": "NsfwLoggedOut" })]),
+            FetchError::Blocked
+        ));
+        assert!(matches!(
+            classify_graphql_errors(&[json!({ "code": 88, "message": "Rate limit exceeded" })]),
+            FetchError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_graphql_errors(&[
+                json!({ "code": 32, "message": "Could not authenticate you" })
+            ]),
+            FetchError::Blocked
+        ));
+        assert!(matches!(
+            classify_graphql_errors(&[
+                json!({ "code": 144, "message": "No status found with that ID." })
+            ]),
+            FetchError::NotFound
+        ));
+        assert!(matches!(
+            classify_graphql_errors(&[json!({ "code": 999, "message": "Query: Unspecified" })]),
+            FetchError::Site {
+                site: "twitter",
+                ..
+            }
+        ));
+    }
+}

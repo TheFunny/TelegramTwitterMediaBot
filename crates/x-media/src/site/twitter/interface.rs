@@ -543,76 +543,51 @@ mod tests {
     }
 
     #[test]
-    fn syndication_text_strips_trailing_media_short_link() {
-        // Real syndication shape: the appended media short link sits after the
-        // visible text and there are no URL entities, so the unmapped t.co link
-        // is stripped by content alone. The second row is real tweet
-        // 2084567054481571919 (30 code points but 41 UTF-16 units, and the two
-        // endpoints historically reported `display_text_range` in different
-        // units): a content-based strip cannot leave a partial link behind for
-        // either unit system.
-        for (text, visible) in [
-            ("hello world https://t.co/abc123", "hello world"),
+    fn text_expands_url_entities_and_strips_unmapped_or_internal_links() {
+        for (raw, entities, expected) in [
+            (
+                "hello world https://t.co/abc123",
+                serde_json::json!([]),
+                "hello world",
+            ),
+            // Real tweet 2084567054481571919 (30 code points / 41 UTF-16 units):
+            // content-based strip never leaves a partial link regardless of unit system.
             (
                 "妄想𝑨𝒅𝒅𝒊𝒄𝒕𝒊𝒐𝒏…🩷💚❤️\n#ゼンゼロ　#zzzero https://t.co/XnIi83EkEB",
+                serde_json::json!([]),
                 "妄想𝑨𝒅𝒅𝒊𝒄𝒕𝒊𝒐𝒏…🩷💚❤️\n#ゼンゼロ　#zzzero",
             ),
+            // Mapped entity expands while trailing unmapped media link is stripped.
+            (
+                "Test Tweet with @mentionThis $twtr https://t.co/RzmrQ6wAzD #hashtag https://t.co/9r69akA484",
+                serde_json::json!([{
+                    "url": "https://t.co/RzmrQ6wAzD",
+                    "expanded_url": "http://bit.ly/2pUk4be",
+                    "display_url": "bit.ly/2pUk4be"
+                }]),
+                "Test Tweet with @mentionThis $twtr http://bit.ly/2pUk4be #hashtag",
+            ),
+            // Multiple unmapped short links are stripped in place.
+            (
+                "check https://t.co/abc123 #tag https://t.co/def456",
+                serde_json::json!([]),
+                "check #tag",
+            ),
+            // Internal x.com/i/web/status/... link (reply/quote plumbing) is removed.
+            (
+                "see https://t.co/xyz1234567 for context",
+                serde_json::json!([{
+                    "url": "https://t.co/xyz1234567",
+                    "expanded_url": "https://x.com/i/web/status/9876543210",
+                    "display_url": "x.com/i/web/status/9876543210"
+                }]),
+                "see  for context",
+            ),
         ] {
-            let tweet = text_payload(text, "N", serde_json::json!([]));
-            assert_eq!(tweet.text, visible, "left a partial link in {text:?}");
-            assert!(!tweet.caption().contains("t.co"), "{text:?}");
+            let tweet = text_payload(raw, "N", entities);
+            assert_eq!(tweet.text, expected, "raw={raw:?}");
+            assert!(!tweet.caption().contains("t.co"), "raw={raw:?}");
         }
-    }
-
-    #[test]
-    fn syndication_text_expands_url_entities() {
-        // Real FloodSocial shape: the user's own link is a t.co short link in
-        // the text; the entity mapping expands it, the trailing media short
-        // link is stripped.
-        let tweet = text_payload(
-            "Test Tweet with @mentionThis $twtr https://t.co/RzmrQ6wAzD #hashtag https://t.co/9r69akA484",
-            "N",
-            serde_json::json!([{
-                "url": "https://t.co/RzmrQ6wAzD",
-                "expanded_url": "http://bit.ly/2pUk4be",
-                "display_url": "bit.ly/2pUk4be"
-            }]),
-        );
-        assert_eq!(
-            tweet.text,
-            "Test Tweet with @mentionThis $twtr http://bit.ly/2pUk4be #hashtag"
-        );
-        assert!(!tweet.caption().contains("t.co"));
-    }
-
-    #[test]
-    fn syndication_text_strips_unmapped_short_links() {
-        // FxEmbed parity: short links without an entity mapping (appended
-        // media link, embedded unmapped links) are stripped, not kept.
-        let tweet = text_payload(
-            "check https://t.co/abc123 #tag https://t.co/def456",
-            "N",
-            serde_json::json!([]),
-        );
-        assert_eq!(tweet.text, "check #tag");
-    }
-
-    #[test]
-    fn syndication_text_drops_internal_web_status_links() {
-        // FxEmbed parity: a mapped link expanding to an internal
-        // x.com/i/web/status/... page (reply/quote plumbing) is removed
-        // instead of being shown.
-        let tweet = text_payload(
-            "see https://t.co/xyz1234567 for context",
-            "N",
-            serde_json::json!([{
-                "url": "https://t.co/xyz1234567",
-                "expanded_url": "https://x.com/i/web/status/9876543210",
-                "display_url": "x.com/i/web/status/9876543210"
-            }]),
-        );
-        assert_eq!(tweet.text, "see  for context");
-        assert!(!tweet.caption().contains("t.co"));
     }
 
     #[test]

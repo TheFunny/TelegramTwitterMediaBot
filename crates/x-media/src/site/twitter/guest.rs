@@ -242,36 +242,8 @@ fn parse_guest_tweet_result(mut json: Value) -> Result<Value, FetchError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::graphql::tests::sample_tweet_result;
     use super::*;
-
-    fn tweet_result() -> Value {
-        json!({
-            "__typename": "Tweet",
-            "rest_id": "861627479294746624",
-            "core": {
-                "user_results": {
-                    "result": {
-                        "__typename": "User",
-                        "core": { "name": "API demos", "screen_name": "FloodSocial" }
-                    }
-                }
-            },
-            "legacy": {
-                "id_str": "861627479294746624",
-                "full_text": "hello world https://t.co/abc123",
-                "possibly_sensitive": false,
-                "entities": { "urls": [] },
-                "extended_entities": {
-                    "media": [
-                        {
-                            "type": "photo",
-                            "media_url_https": "https://pbs.twimg.com/media/sample.jpg"
-                        }
-                    ]
-                }
-            }
-        })
-    }
 
     fn envelope(result: Value) -> Value {
         json!({ "data": { "tweetResult": { "result": result } } })
@@ -295,15 +267,15 @@ mod tests {
 
     #[test]
     fn parses_guest_graphql_tweet_into_fetched() {
-        let result = parse_guest_tweet_result(envelope(tweet_result())).unwrap();
+        let result = parse_guest_tweet_result(envelope(sample_tweet_result())).unwrap();
         let tweet = extract_tweet(result).unwrap();
         let fetched: crate::site::Fetched = tweet.into();
         assert_eq!(
             fetched.source_url,
-            "https://x.com/FloodSocial/status/861627479294746624"
+            "https://x.com/nsfw_author/status/2083868672721039569"
         );
-        assert_eq!(fetched.content, "hello world");
-        assert_eq!(fetched.media.len(), 1);
+        assert_eq!(fetched.content, "nsfw content");
+        assert_eq!(fetched.media.len(), 2);
     }
 
     #[test]
@@ -384,20 +356,5 @@ mod tests {
             "code": 144,
             "message": "No status found"
         })]));
-    }
-
-    #[test]
-    fn unwraps_visibility_wrapper_and_retweet() {
-        let wrapped = json!({
-            "__typename": "TweetWithVisibilityResults",
-            "tweet": tweet_result()
-        });
-        let result = parse_guest_tweet_result(envelope(wrapped)).unwrap();
-        assert_eq!(result.get("__typename").unwrap(), "Tweet");
-
-        let mut rt = tweet_result();
-        rt["legacy"]["retweeted_status_result"] = json!({ "result": tweet_result() });
-        let result = parse_guest_tweet_result(envelope(rt)).unwrap();
-        assert!(result.pointer("/legacy/retweeted_status_result").is_none());
     }
 }

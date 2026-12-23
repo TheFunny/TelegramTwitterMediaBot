@@ -158,50 +158,8 @@ fn parse_tweet_result(mut json: Value, id: &str) -> Result<Value, FetchError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::graphql::tests::sample_tweet_result;
     use super::*;
-
-    fn tweet_result() -> Value {
-        json!({
-            "__typename": "Tweet",
-            "core": {
-                "user_results": {
-                    "result": {
-                        "legacy": { "name": "Display Name", "screen_name": "nsfw_author" }
-                    }
-                }
-            },
-            "legacy": {
-                "id_str": "2083868672721039569",
-                "full_text": "nsfw content https://t.co/abc123",
-                "possibly_sensitive": true,
-                "entities": {
-                    // The appended media link lives in extended_entities.media,
-                    // not entities.urls, so it has no expansion mapping and the
-                    // content-based strip removes it.
-                    "urls": []
-                },
-                "extended_entities": {
-                    "media": [
-                        {
-                            "type": "photo",
-                            "media_url_https": "https://pbs.twimg.com/media/nsfw.jpg",
-                            "original_info": { "width": 1200, "height": 800 }
-                        },
-                        {
-                            "type": "video",
-                            "media_url_https": "https://pbs.twimg.com/thumb.jpg",
-                            "video_info": {
-                                "variants": [
-                                    { "content_type": "application/x-mpegURL", "url": "https://x.com/pl.m3u8" },
-                                    { "content_type": "video/mp4", "url": "https://video.twimg.com/nsfw.mp4" }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            }
-        })
-    }
 
     fn conversation(tweet: Value) -> Value {
         json!({
@@ -220,7 +178,8 @@ mod tests {
 
     #[test]
     fn parses_graphql_tweet_into_fetched() {
-        let json = conversation(tweet_result());
+        let mut json = conversation(sample_tweet_result());
+        json["errors"] = json!([]);
         let result = parse_tweet_result(json, "2083868672721039569").unwrap();
         let tweet = extract_tweet(result).unwrap();
         let fetched: crate::site::Fetched = tweet.into();
@@ -252,179 +211,28 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_retweet_to_original() {
-        let original = tweet_result();
-        let mut rt = tweet_result();
-        rt["legacy"]["retweeted_status_result"] = json!({ "result": original });
-        let json = conversation(rt);
-        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
-        assert!(result.pointer("/legacy/retweeted_status_result").is_none());
-        assert_eq!(
-            result.pointer("/legacy/id_str").unwrap(),
-            "2083868672721039569"
-        );
-    }
-
-    #[test]
-    fn missing_entry_maps_to_not_found() {
-        let json = conversation(json!({ "__typename": "Tweet" }));
+    fn missing_entry_and_tombstone_map_to_not_found() {
+        let missing = conversation(json!({ "__typename": "Tweet" }));
         assert!(matches!(
-            parse_tweet_result(json, "999"),
+            parse_tweet_result(missing, "999"),
             Err(FetchError::NotFound)
         ));
-    }
 
-    #[test]
-    fn tombstone_maps_to_not_found() {
         let tombstone = json!({
             "__typename": "TweetTombstone",
             "tombstone": { "text": { "text": "Age-restricted adult content" } }
         });
-        let json = conversation(tombstone);
         assert!(matches!(
-            parse_tweet_result(json, "2083868672721039569"),
+            parse_tweet_result(conversation(tombstone), "2083868672721039569"),
             Err(FetchError::NotFound)
         ));
     }
 
     #[test]
-    fn visibility_wrapper_unwraps() {
-        let inner = tweet_result();
-        let wrapped = json!({ "__typename": "TweetWithVisibilityResults", "tweet": inner });
-        let json = conversation(wrapped);
-        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
-        assert_eq!(result.get("__typename").unwrap(), "Tweet");
-    }
-
-    #[test]
-    fn parses_graphql_tweet_with_user_core_fields() {
-        // Newer TweetDetail responses place `name` and `screen_name` in
-        // `core.user_results.result.core` rather than `legacy`.
-        for user_result in [
-            json!({
-                "__typename": "User",
-                "core": { "name": "Core Name", "screen_name": "core_author" },
-                "legacy": { "description": "no name/screen_name here" }
-            }),
-            json!({
-                "__typename": "User",
-                "core": { "name": "Core Name", "screen_name": "core_author" }
-            }),
-        ] {
-            let mut raw = tweet_result();
-            raw["core"]["user_results"]["result"] = user_result;
-            let tweet = extract_tweet(raw).unwrap();
-            let fetched: crate::site::Fetched = tweet.into();
-            assert_eq!(
-                fetched.source_url,
-                "https://x.com/core_author/status/2083868672721039569"
-            );
-            assert!(fetched.caption.contains("Core Name"), "{}", fetched.caption);
-        }
-    }
-
-    #[test]
-    fn unwraps_retweet_with_visibility_wrapper_and_tombstone() {
-        let wrapped_original = json!({
-            "__typename": "TweetWithVisibilityResults",
-            "tweet": tweet_result()
-        });
-        let mut rt = tweet_result();
-        rt["legacy"]["retweeted_status_result"] = json!({ "result": wrapped_original });
-        let result = parse_tweet_result(conversation(rt), "2083868672721039569").unwrap();
-        assert_eq!(result.get("__typename").unwrap(), "Tweet");
-        assert!(extract_tweet(result).is_ok());
-
-        let mut rt_tombstone = tweet_result();
-        rt_tombstone["legacy"]["retweeted_status_result"] = json!({
-            "result": { "__typename": "TweetTombstone", "tombstone": {} }
-        });
-        assert!(matches!(
-            parse_tweet_result(conversation(rt_tombstone), "2083868672721039569"),
-            Err(FetchError::NotFound)
-        ));
-    }
-
-    #[test]
-    fn graphql_errors_are_classified_by_meaning() {
+    fn top_level_graphql_errors_propagate_from_tweet_detail() {
         assert!(matches!(
             parse_tweet_result(json!({ "errors": [{ "message": "NsfwLoggedOut" }] }), "1"),
             Err(FetchError::Blocked)
         ));
-        assert!(matches!(
-            parse_tweet_result(
-                json!({ "errors": [{ "code": 88, "message": "Rate limit exceeded" }] }),
-                "1"
-            ),
-            Err(FetchError::Transient(_))
-        ));
-        assert!(matches!(
-            parse_tweet_result(
-                json!({ "errors": [{ "code": 32, "message": "Could not authenticate you" }] }),
-                "1"
-            ),
-            Err(FetchError::Blocked)
-        ));
-        assert!(matches!(
-            parse_tweet_result(
-                json!({ "errors": [{ "code": 144, "message": "No status found with that ID." }] }),
-                "1"
-            ),
-            Err(FetchError::NotFound)
-        ));
-        assert!(matches!(
-            parse_tweet_result(
-                json!({ "errors": [{ "code": 999, "message": "Query: Unspecified" }] }),
-                "1"
-            ),
-            Err(FetchError::Site {
-                site: "twitter",
-                ..
-            })
-        ));
-
-        let mut ok_with_empty_errors = conversation(tweet_result());
-        ok_with_empty_errors["errors"] = json!([]);
-        assert!(parse_tweet_result(ok_with_empty_errors, "2083868672721039569").is_ok());
-    }
-
-    #[test]
-    fn uses_note_tweet_full_text_and_entities() {
-        let mut tweet = tweet_result();
-        tweet["legacy"]["full_text"] = json!("truncated preview…");
-        tweet["note_tweet"] = json!({
-            "note_tweet_results": {
-                "result": {
-                    "text": "full longform post with link https://t.co/long123",
-                    "entity_set": {
-                        "urls": [{
-                            "url": "https://t.co/long123",
-                            "expanded_url": "https://example.com/full"
-                        }]
-                    }
-                }
-            }
-        });
-        let parsed = extract_tweet(tweet).unwrap();
-        let fetched: crate::site::Fetched = parsed.into();
-        assert_eq!(
-            fetched.content,
-            "full longform post with link https://example.com/full"
-        );
-    }
-
-    #[test]
-    fn parses_graphql_text_only_tweet_without_extended_entities() {
-        let mut tweet = tweet_result();
-        tweet["legacy"]
-            .as_object_mut()
-            .unwrap()
-            .remove("extended_entities");
-        tweet["legacy"].as_object_mut().unwrap().remove("entities");
-        tweet["legacy"]["full_text"] = json!("plain text tweet");
-        let parsed = extract_tweet(tweet).unwrap();
-        let fetched: crate::site::Fetched = parsed.into();
-        assert_eq!(fetched.content, "plain text tweet");
-        assert!(fetched.media.is_empty());
     }
 }

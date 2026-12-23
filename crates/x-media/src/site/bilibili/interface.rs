@@ -103,15 +103,12 @@ mod tests {
             "https://live.bilibili.com/22632424",
             "https://www.bilibili.com/read/cv123456",
             "https://t.bilibili.com/",
+            "https://b23.tv/abc123",
             "https://x.com/user/status/1234567890",
         ] {
             assert!(!PATTERN.is_match(url), "{url}");
+            assert_eq!(cache_key(url), None, "{url}");
         }
-    }
-
-    #[test]
-    fn pattern_ignores_short_links() {
-        assert_eq!(cache_key("https://b23.tv/abc123"), None);
     }
 
     #[test]

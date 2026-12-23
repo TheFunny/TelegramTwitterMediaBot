@@ -350,13 +350,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_caption_handles_multibyte_boundary() {
-        let long = "界".repeat(MAX_CAPTION_CHARS + 10);
-        let out = truncate_caption(&long);
-        assert!(out.chars().count() <= MAX_CAPTION_CHARS);
-    }
-
-    #[test]
     fn truncate_caption_counts_utf16_and_preserves_html_tags() {
         // 1. CJK: 1030 chars must keep 1023 + '…' (1024 chars), not ~341.
         let cjk = "界".repeat(MAX_CAPTION_CHARS + 10);

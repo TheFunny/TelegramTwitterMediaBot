@@ -343,13 +343,14 @@ fn to_https(url: &str) -> String {
 mod tests {
     use super::*;
 
-    fn item_json(major: serde_json::Value, text: &str) -> serde_json::Value {
+    fn item_json(major: serde_json::Value, text: Option<&str>) -> serde_json::Value {
+        let desc = text.map(|t| serde_json::json!({ "text": t }));
         serde_json::json!({
             "id_str": "1245284537985925159",
             "modules": {
                 "module_author": { "name": "索尼音乐中国", "mid": 486906719 },
                 "module_dynamic": {
-                    "desc": { "text": text },
+                    "desc": desc,
                     "major": major,
                     "topic": { "id": 1347638, "name": "音乐" },
                 },
@@ -372,7 +373,7 @@ mod tests {
     fn from_item_maps_draw_images_and_topic() {
         let fetched = parse(item_json(
             draw_item("http://i0.hdslb.com/bfs/new_dyn/a.jpg"),
-            "新歌上线",
+            Some("新歌上线"),
         ));
 
         assert_eq!(
@@ -426,7 +427,7 @@ mod tests {
     fn from_item_maps_gif_as_animation() {
         let fetched = parse(item_json(
             draw_item("http://i0.hdslb.com/bfs/new_dyn/a.gif"),
-            "",
+            Some(""),
         ));
         match &fetched.media[0] {
             media @ Media::Animated { thumbnail_url, .. } => {
@@ -443,13 +444,16 @@ mod tests {
 
     #[test]
     fn media_urls_are_normalized_to_https() {
-        let fetched = parse(item_json(draw_item("//i0.hdslb.com/bfs/new_dyn/p.jpg"), ""));
+        let fetched = parse(item_json(
+            draw_item("//i0.hdslb.com/bfs/new_dyn/p.jpg"),
+            Some(""),
+        ));
         assert_eq!(
             fetched.media[0].url(),
             "https://i0.hdslb.com/bfs/new_dyn/p.jpg"
         );
 
-        let fetched = parse(item_json(draw_item("not-a-url"), ""));
+        let fetched = parse(item_json(draw_item("not-a-url"), Some("")));
         assert!(fetched.media.is_empty());
     }
 
@@ -468,12 +472,7 @@ mod tests {
                 "jump_url": "//www.bilibili.com/opus/1245284537985925159",
             },
         });
-        let item = {
-            let mut json = item_json(major, "");
-            json["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-            json
-        };
-        let fetched = parse(item);
+        let fetched = parse(item_json(major, None));
 
         assert_eq!(fetched.title, "每个人的青春里，都有一首 A-Lin");
         assert_eq!(
@@ -509,9 +508,7 @@ mod tests {
                 "type": "MAJOR_TYPE_OPUS",
                 "opus": { "title": title, "summary": { "text": body }, "pics": [] },
             });
-            let mut json = item_json(major, "");
-            json["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-            let fetched = parse(json);
+            let fetched = parse(item_json(major, None));
             assert_eq!((fetched.title.as_str(), fetched.content.as_str()), expected);
         }
     }
@@ -528,7 +525,7 @@ mod tests {
                 "duration_text": "03:45",
             },
         });
-        let fetched = parse(item_json(major, "投稿了视频"));
+        let fetched = parse(item_json(major, Some("投稿了视频")));
         assert_eq!(fetched.media.len(), 1);
         assert_eq!(
             fetched.media[0].url(),
@@ -548,11 +545,7 @@ mod tests {
                 "desc": "入手一张2GB显存的七彩虹GTX760",
             },
         });
-        let item = {
-            let mut json = item_json(major, "");
-            json["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-            json
-        };
+        let item = item_json(major, None);
         let fetched = parse(item.clone());
 
         assert_eq!(fetched.title, "GTX760游戏性能测试，二手显卡尚能战否？");
@@ -570,8 +563,7 @@ mod tests {
         assert_eq!(fetched.content, "");
         assert_eq!(fetched.media.len(), 1);
 
-        let mut forward = item_json(serde_json::Value::Null, "");
-        forward["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let mut forward = item_json(serde_json::Value::Null, None);
         forward["orig"] = item;
         let fetched = parse(forward);
         assert_eq!(fetched.title, "");
@@ -587,7 +579,7 @@ mod tests {
 
     #[test]
     fn from_item_forward_uses_orig_media_and_text() {
-        let mut json = item_json(serde_json::Value::Null, "转发理由");
+        let mut json = item_json(serde_json::Value::Null, Some("转发理由"));
         json["orig"] = serde_json::json!({
             "id_str": "1246767523595026450",
             "modules": {
@@ -621,7 +613,7 @@ mod tests {
 
     #[test]
     fn from_item_without_major_has_no_media() {
-        let fetched = parse(item_json(serde_json::Value::Null, "只有文字"));
+        let fetched = parse(item_json(serde_json::Value::Null, Some("只有文字")));
         assert!(fetched.media.is_empty());
         assert_eq!(fetched.title, "");
         assert_eq!(fetched.content, "只有文字");
@@ -631,7 +623,7 @@ mod tests {
     fn caption_escapes_site_text() {
         let fetched = parse(item_json(
             draw_item("http://i0.hdslb.com/bfs/new_dyn/a.jpg"),
-            "<b>\"x\" & y</b>",
+            Some("<b>\"x\" & y</b>"),
         ));
         assert_eq!(fetched.title, "");
         assert_eq!(fetched.content, "<b>\"x\" & y</b>");
@@ -691,9 +683,7 @@ mod tests {
                 ]
             }
         });
-        let mut opus_item = item_json(opus_major, "");
-        opus_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let fetched = parse(opus_item);
+        let fetched = parse(item_json(opus_major, None));
         assert_eq!(fetched.media.len(), 4);
         assert!(matches!(
             &fetched.media[0],
@@ -730,7 +720,7 @@ mod tests {
                 }]
             }
         });
-        let draw_fetched = parse(item_json(draw_major, "legacy live photo"));
+        let draw_fetched = parse(item_json(draw_major, Some("legacy live photo")));
         assert!(matches!(
             draw_fetched.media.as_slice(),
             [Media::Video {
@@ -755,8 +745,7 @@ mod tests {
                 ]
             }
         });
-        let mut article_item = item_json(article_major, "");
-        article_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
+        let article_item = item_json(article_major, None);
         let article = parse(article_item.clone());
         assert_eq!(article.title, "专栏标题");
         assert_eq!(article.content, "专栏摘要正文");
@@ -772,7 +761,7 @@ mod tests {
 
         let shared_article = parse(item_json(
             article_item["modules"]["module_dynamic"]["major"].clone(),
-            "推荐一篇好文章",
+            Some("推荐一篇好文章"),
         ));
         assert_eq!(shared_article.title, "");
         assert_eq!(shared_article.content, "推荐一篇好文章");
@@ -785,9 +774,7 @@ mod tests {
                 "cover": "http://i0.hdslb.com/bfs/bangumi/ep1.jpg"
             }
         });
-        let mut pgc_item = item_json(pgc_major, "");
-        pgc_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let pgc = parse(pgc_item);
+        let pgc = parse(item_json(pgc_major, None));
         assert_eq!(pgc.title, "某科学番剧 第1集");
         assert_eq!(pgc.content, "");
         assert_eq!(pgc.media.len(), 1);
@@ -805,15 +792,13 @@ mod tests {
             }
         })
         .to_string();
-        let mut rcmd_item = item_json(
+        let rcmd = parse(item_json(
             serde_json::json!({
                 "type": "MAJOR_TYPE_LIVE_RCMD",
                 "live_rcmd": { "content": rcmd_inner }
             }),
-            "",
-        );
-        rcmd_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let rcmd = parse(rcmd_item);
+            None,
+        ));
         assert_eq!(rcmd.title, "今晚歌回直播");
         assert_eq!(
             rcmd.media[0].url(),
@@ -825,35 +810,31 @@ mod tests {
             "cover": "//i0.hdslb.com/bfs/live/fallback.jpg"
         })
         .to_string();
-        let mut rcmd_fallback_item = item_json(
+        let rcmd_fallback = parse(item_json(
             serde_json::json!({
                 "type": "MAJOR_TYPE_LIVE_RCMD",
                 "live_rcmd": { "content": rcmd_fallback_inner }
             }),
-            "",
-        );
-        rcmd_fallback_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let rcmd_fallback = parse(rcmd_fallback_item);
+            None,
+        ));
         assert_eq!(rcmd_fallback.title, "备用直播标题");
         assert_eq!(
             rcmd_fallback.media[0].url(),
             "https://i0.hdslb.com/bfs/live/fallback.jpg"
         );
 
-        let mut bad_rcmd = item_json(
+        let bad_parsed = parse(item_json(
             serde_json::json!({
                 "type": "MAJOR_TYPE_LIVE_RCMD",
                 "live_rcmd": { "content": "{not-json" }
             }),
-            "",
-        );
-        bad_rcmd["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let bad_parsed = parse(bad_rcmd);
+            None,
+        ));
         assert!(bad_parsed.media.is_empty());
         assert!(bad_parsed.title.is_empty());
         assert!(bad_parsed.content.is_empty());
 
-        let mut live_item = item_json(
+        let live = parse(item_json(
             serde_json::json!({
                 "type": "MAJOR_TYPE_LIVE",
                 "live": {
@@ -861,10 +842,8 @@ mod tests {
                     "cover": "http://i0.hdslb.com/bfs/live/room.jpg"
                 }
             }),
-            "",
-        );
-        live_item["modules"]["module_dynamic"]["desc"] = serde_json::Value::Null;
-        let live = parse(live_item);
+            None,
+        ));
         assert_eq!(live.title, "日常闲聊直播间");
         assert_eq!(
             live.media[0].url(),
@@ -874,7 +853,7 @@ mod tests {
 
     #[test]
     fn from_item_forward_inherits_article_live_rcmd_and_live_photo_orig() {
-        let mut forward = item_json(serde_json::Value::Null, "转发看看");
+        let mut forward = item_json(serde_json::Value::Null, Some("转发看看"));
         forward["orig"] = serde_json::json!({
             "id_str": "1246767523595026450",
             "modules": {
