@@ -279,7 +279,7 @@ pub(crate) async fn repair_lost_local_media(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::test_support::{TestStores, permanent_error, photo_item};
+    use crate::ctx::test_support::{TestStores, photo_item};
     use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::send::{MediaRef, SendMeta};
 
@@ -395,12 +395,30 @@ mod tests {
     #[tokio::test]
     async fn a_queue_scan_error_is_reported_to_the_startup_caller() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![], permanent_error);
+        let sender = MockSender::empty();
         let ctx = stores.ctx(&sender);
         let raw = rusqlite::Connection::open(stores.db_path()).unwrap();
         raw.execute_batch("DROP TABLE tasks").unwrap();
 
         assert!(repair_lost_local_media(&ctx).await.is_err());
+    }
+
+    async fn enqueue_lost_task(
+        stores: &TestStores,
+        media: &str,
+        source_url: &str,
+        locale: Option<crate::i18n::Locale>,
+    ) {
+        let mut task = queued_task(media, 0, vec![]);
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.source_url = source_url.into();
+            meta.locale = locale;
+        }
+        stores
+            .task_queue()
+            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
+            .await
+            .unwrap();
     }
 
     /// The whole repair against a real post: a queued row whose media is a local
@@ -411,18 +429,15 @@ mod tests {
     async fn live_repair_refetches_a_lost_local_media_row() {
         let stores = TestStores::new();
         // An empty script: the repair must not need to tell the user anything.
-        let sender = MockSender::scripted(vec![], permanent_error);
+        let sender = MockSender::empty();
         let ctx = stores.ctx(&sender);
-        let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            meta.source_url =
-                "https://bsky.app/profile/fu-futa.bsky.social/post/3laoveufjv224".into();
-        }
-        stores
-            .task_queue()
-            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
-            .await
-            .unwrap();
+        enqueue_lost_task(
+            &stores,
+            "/nonexistent-ugoira.mp4",
+            "https://bsky.app/profile/fu-futa.bsky.social/post/3laoveufjv224",
+            None,
+        )
+        .await;
 
         assert_eq!(repair_lost_local_media(&ctx).await, Ok(1));
 
@@ -458,17 +473,15 @@ mod tests {
     #[tokio::test]
     async fn unrepairable_task_is_deleted_and_notified_once() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let ctx = stores.ctx(&sender);
-        let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            meta.source_url = "https://example.invalid/post/1".into();
-        }
-        stores
-            .task_queue()
-            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
-            .await
-            .unwrap();
+        enqueue_lost_task(
+            &stores,
+            "/nonexistent-ugoira.mp4",
+            "https://example.invalid/post/1",
+            None,
+        )
+        .await;
 
         assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
         assert_eq!(sender.messages().len(), 1);
@@ -486,18 +499,15 @@ mod tests {
     #[tokio::test]
     async fn unrepairable_task_notifies_in_captured_locale() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let ctx = stores.ctx(&sender);
-        let mut task = queued_task("/nonexistent-ugoira.mp4", 0, vec![]);
-        if let Task::SendMediaSequence { meta, .. } = &mut task {
-            meta.source_url = "https://example.invalid/post/1".into();
-            meta.locale = Some(crate::i18n::Locale::ZhCn);
-        }
-        stores
-            .task_queue()
-            .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
-            .await
-            .unwrap();
+        enqueue_lost_task(
+            &stores,
+            "/nonexistent-ugoira.mp4",
+            "https://example.invalid/post/1",
+            Some(crate::i18n::Locale::ZhCn),
+        )
+        .await;
 
         assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
         assert_eq!(sender.messages().len(), 1);
@@ -511,18 +521,16 @@ mod tests {
     #[tokio::test]
     async fn bounded_repair_processes_multiple_unrepairable_tasks_concurrently() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let ctx = stores.ctx(&sender);
         for i in 1..=6 {
-            let mut task = queued_task(&format!("/nonexistent-{i}.mp4"), 0, vec![]);
-            if let Task::SendMediaSequence { meta, .. } = &mut task {
-                meta.source_url = format!("https://example.invalid/post/{i}");
-            }
-            stores
-                .task_queue()
-                .enqueue(serde_json::to_value(&task).unwrap(), crate::db::now_f64())
-                .await
-                .unwrap();
+            enqueue_lost_task(
+                &stores,
+                &format!("/nonexistent-{i}.mp4"),
+                &format!("https://example.invalid/post/{i}"),
+                None,
+            )
+            .await;
         }
 
         assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));

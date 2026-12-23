@@ -295,6 +295,18 @@ impl MockSender {
     /// The message id a successful `send_message` reports.
     pub(crate) const SENT_ID: i64 = 1;
 
+    /// A mock whose scripted outcomes never trigger `*Err` variants.
+    pub(crate) fn ok(script: Vec<Outcome>) -> Self {
+        Self::scripted(script, crate::ctx::test_support::permanent_error)
+    }
+
+    /// A mock expecting no scripted outcomes (useful for fire-and-forget
+    /// calls like `answer_inline_query`, `send_chat_action`, or asserting zero
+    /// calls).
+    pub(crate) fn empty() -> Self {
+        Self::ok(Vec::new())
+    }
+
     pub(crate) fn scripted(
         script: Vec<Outcome>,
         error: impl Fn() -> RequestError + Send + Sync + 'static,

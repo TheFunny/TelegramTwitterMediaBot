@@ -671,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn a_degraded_entry_sends_by_url_without_fetching() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![Outcome::GroupOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::GroupOk]);
         let ctx = stores.ctx(&sender);
         let mut cached = cached_photo();
         cached.media[0].file_id.clear();
@@ -860,7 +860,7 @@ mod tests {
             ),
             ("ab", format!("{prefix}ab")),
         ] {
-            let sender = MockSender::scripted(vec![Outcome::GroupOk], permanent_error);
+            let sender = MockSender::ok(vec![Outcome::GroupOk]);
             let ctx = stores.ctx(&sender);
             let mut entry = cached_photo();
             entry.caption = format!("{prefix}{text}");
@@ -921,7 +921,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_url_is_ignored_silently() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![], permanent_error);
+        let sender = MockSender::empty();
         let ctx = stores.ctx(&sender);
 
         // No cache key → the fetch dispatcher returns Ok(None) without any
@@ -957,8 +957,7 @@ mod tests {
     #[tokio::test]
     async fn chat_settings_apply_to_the_normal_link_flow() {
         let stores = TestStores::new();
-        let sender =
-            MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
         let ctx = stores.ctx(&sender);
         stores.link_cache().put("twitter:1", &cached_photo()).await;
         seed_post_send_settings(&ctx).await;
@@ -983,7 +982,7 @@ mod tests {
         let stores = TestStores::new();
         // Only the group send is scripted: any forward (copy_messages) or edit
         // prompt (send_message) would panic with "unexpected outcome".
-        let sender = MockSender::scripted(vec![Outcome::GroupOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::GroupOk]);
         let ctx = stores.ctx(&sender);
         stores.link_cache().put("twitter:1", &cached_photo()).await;
         seed_post_send_settings(&ctx).await;
@@ -1071,7 +1070,7 @@ mod tests {
         // when `UrlJob::cached` already carries the hit from `handle_message`.
         let raw = rusqlite::Connection::open(stores.db_path()).unwrap();
         raw.execute_batch("DROP TABLE link_cache").unwrap();
-        let sender = MockSender::scripted(vec![Outcome::GroupOk], permanent_error);
+        let sender = MockSender::ok(vec![Outcome::GroupOk]);
         let ctx = stores.ctx(&sender);
 
         url_media_job(

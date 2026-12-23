@@ -429,7 +429,9 @@ pub(crate) async fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::test_support::{FORWARDED_ID, PROMPT_ID, TestStores, api_error, seed_prompt};
+    use crate::ctx::test_support::{
+        FORWARDED_ID, MessageBuilder, PROMPT_ID, TestStores, api_error, seed_prompt,
+    };
     use crate::media_sender::test_support::{MockSender, Outcome};
     use teloxide::RequestError;
 
@@ -455,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_to_an_expired_prompt_is_not_edited() {
         // 90 000 s ago: past the TTL under any config a test can hold.
-        let sender = MockSender::scripted(vec![], || api_error(API_ERROR));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now() - 90_000).await;
@@ -479,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn reply_to_a_prompt_swaps_the_caption_through_its_template() {
-        let sender = MockSender::scripted(vec![Outcome::EditOk], || api_error(API_ERROR));
+        let sender = MockSender::ok(vec![Outcome::EditOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
@@ -495,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn reply_text_and_url_are_escaped_into_the_caption() {
-        let sender = MockSender::scripted(vec![Outcome::EditOk], || api_error(API_ERROR));
+        let sender = MockSender::ok(vec![Outcome::EditOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
@@ -565,7 +567,7 @@ mod tests {
 
     #[tokio::test]
     async fn reply_to_an_unrelated_message_is_not_consumed() {
-        let sender = MockSender::scripted(vec![], || api_error(API_ERROR));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
@@ -588,20 +590,11 @@ mod tests {
         let stores = TestStores::new();
         let ctx = stores.ctx(&bot);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
-        let message: Message = serde_json::from_value(serde_json::json!({
-            "message_id": PROMPT_ID + 1,
-            "date": 0,
-            "chat": { "id": 1, "type": "private" },
-            "from": { "id": 5, "is_bot": false, "first_name": "u" },
-            "reply_to_message": {
-                "message_id": PROMPT_ID,
-                "date": 0,
-                "chat": { "id": 1, "type": "private" },
-                "text": "prompt",
-            },
-            "text": "new caption",
-        }))
-        .expect("a minimal message deserializes");
+        let message = MessageBuilder::private(1, "new caption")
+            .id(PROMPT_ID + 1)
+            .user(5)
+            .reply_to(PROMPT_ID, "prompt")
+            .build();
 
         handle_message(&ctx, message).await.unwrap();
 
@@ -617,15 +610,10 @@ mod tests {
         // The other branch of the same entry point: a supported link in a group
         // gets the one explanatory reply (the link pipeline is private-chat only,
         // and dropping it in silence reads as a broken bot).
-        let group: Message = serde_json::from_value(serde_json::json!({
-            "message_id": 2,
-            "date": 0,
-            "chat": { "id": -100, "type": "group", "title": "g" },
-            "from": { "id": 5, "is_bot": false, "first_name": "u" },
-            "text": "https://x.com/u/status/1",
-            "entities": [{ "type": "url", "offset": 0, "length": 24 }],
-        }))
-        .expect("a minimal group message deserializes");
+        let group = MessageBuilder::group(-100, "https://x.com/u/status/1")
+            .user(5)
+            .url_entity(0, 24)
+            .build();
 
         handle_message(&ctx, group).await.unwrap();
 
@@ -637,14 +625,10 @@ mod tests {
 
         // A channel stays silent: the hint reply would be posted into the
         // channel itself, so the same link must produce no further call.
-        let channel: Message = serde_json::from_value(serde_json::json!({
-            "message_id": 3,
-            "date": 0,
-            "chat": { "id": -1001234567890i64, "type": "channel", "title": "c" },
-            "text": "https://x.com/u/status/1",
-            "entities": [{ "type": "url", "offset": 0, "length": 24 }],
-        }))
-        .expect("a minimal channel message deserializes");
+        let channel = MessageBuilder::channel(-1001234567890, "https://x.com/u/status/1")
+            .id(3)
+            .url_entity(0, 24)
+            .build();
 
         handle_message(&ctx, channel).await.unwrap();
 
@@ -656,14 +640,10 @@ mod tests {
 
         // And an *unsupported* link in a group stays silent too: the hint is
         // for links a site adapter claims (the branch's own filter).
-        let unsupported: Message = serde_json::from_value(serde_json::json!({
-            "message_id": 4,
-            "date": 0,
-            "chat": { "id": -100, "type": "group", "title": "g" },
-            "text": "https://example.com/x",
-            "entities": [{ "type": "url", "offset": 0, "length": 19 }],
-        }))
-        .expect("a minimal group message deserializes");
+        let unsupported = MessageBuilder::group(-100, "https://example.com/x")
+            .id(4)
+            .url_entity(0, 19)
+            .build();
 
         handle_message(&ctx, unsupported).await.unwrap();
 
@@ -676,27 +656,10 @@ mod tests {
 
     #[tokio::test]
     async fn edit_message_handler_caps_caption_to_telegram_limit() {
-        let sender = MockSender::scripted(vec![Outcome::EditOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::EditOk]);
         let stores = TestStores::new();
-        stores
-            .chat_store()
-            .update_with_edits(1, |data, edits| {
-                data.template.insert("t".into(), "<b>[]</b>".into());
-                edits.insert(
-                    PROMPT_ID,
-                    crate::state::EditMessage {
-                        url: "https://x.com/u/status/1".into(),
-                        chat_id: 1,
-                        forward_message_ids: vec![FORWARDED_ID],
-                        template: "t".into(),
-                        created_at: crate::db::unix_now(),
-                        locale: None,
-                    },
-                );
-            })
-            .await
-            .unwrap();
         let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
 
         let long_reply = "字".repeat(1200);
         assert!(edit_message_handler(&ctx, 1, PROMPT_ID, &long_reply, None).await);
@@ -711,19 +674,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn allowlist_drops_unauthorized_and_throttles_uncached_link_bursts() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().allowed_users = vec![500];
         let ctx = stores.ctx(&sender);
 
-        let unauthorized: Message = serde_json::from_value(serde_json::json!({
-            "message_id": 1,
-            "date": 0,
-            "chat": { "id": 999, "type": "private" },
-            "from": { "id": 999, "is_bot": false, "first_name": "u" },
-            "text": "/help",
-        }))
-        .unwrap();
+        let unauthorized = MessageBuilder::private(999, "/help")
+            .id(1)
+            .user(999)
+            .build();
         handle_message(&ctx, unauthorized).await.unwrap();
         assert!(
             sender.calls().is_empty(),
@@ -732,16 +691,12 @@ mod tests {
 
         // Authorized non-admin user (unique high user_id so parallel tests do
         // not share its bucket): 10 uncached links pass, 11th triggers reply.
-        let allowed_link = |idx: i32| -> Message {
-            serde_json::from_value(serde_json::json!({
-                "message_id": idx,
-                "date": 0,
-                "chat": { "id": 500, "type": "private" },
-                "from": { "id": 500, "is_bot": false, "first_name": "u" },
-                "text": "https://x.com/u/status/1",
-                "entities": [{ "type": "url", "offset": 0, "length": 24 }],
-            }))
-            .unwrap()
+        let allowed_link = |idx: i64| {
+            MessageBuilder::private(500, "https://x.com/u/status/1")
+                .id(idx)
+                .user(500)
+                .url_entity(0, 24)
+                .build()
         };
         for i in 1..=10 {
             handle_message(&ctx, allowed_link(i)).await.unwrap();

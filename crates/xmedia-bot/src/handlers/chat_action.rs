@@ -110,19 +110,15 @@ pub(super) async fn run_with_chat_action<F: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::test_support::permanent_error;
+    use crate::ctx::test_support::photo_item;
     use crate::media_sender::test_support::MockSender;
     use crate::send::MediaRef;
 
     #[test]
     fn action_hint_follows_the_media_kind() {
-        use MediaItemPayload::{Animation, Photo, Video};
+        use MediaItemPayload::{Animation, Video};
 
-        let photo = || Photo {
-            media: MediaRef::Source("https://p/1.jpg".into()),
-            has_spoiler: false,
-            fallback_url: None,
-        };
+        let photo = || photo_item("https://p/1.jpg", false, false);
         let video = || Video {
             media: MediaRef::Source("https://v/1.mp4".into()),
             has_spoiler: false,
@@ -154,7 +150,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_long_pipeline_keeps_the_chat_action_alive() {
-        let sender = MockSender::scripted(vec![], permanent_error);
+        let sender = MockSender::empty();
         let hint = parking_lot::Mutex::new(ActionHint::Typing);
         let pipeline = async { tokio::time::sleep(ACTION_REFRESH * 3).await };
 
@@ -170,7 +166,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fast_pipeline_skips_chat_action_and_slow_pipeline_sends_after_delay() {
-        let fast_sender = MockSender::scripted(vec![], permanent_error);
+        let fast_sender = MockSender::empty();
         let hint = parking_lot::Mutex::new(ActionHint::Typing);
         run_with_chat_action(&fast_sender, 1, &hint, async {
             tokio::time::sleep(ACTION_INITIAL_DELAY - Duration::from_millis(1)).await;
@@ -181,7 +177,7 @@ mod tests {
             "a fast pipeline must not spend a send_chat_action request"
         );
 
-        let slow_sender = MockSender::scripted(vec![], permanent_error);
+        let slow_sender = MockSender::empty();
         run_with_chat_action(&slow_sender, 1, &hint, async {
             tokio::time::sleep(ACTION_INITIAL_DELAY + Duration::from_millis(50)).await;
         })

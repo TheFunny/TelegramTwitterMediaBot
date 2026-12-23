@@ -249,18 +249,35 @@ fn debug_report(input: &DebugReportInput<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::{group_message, message_from};
     use super::super::{Command, execute_command};
     use super::{DebugReportInput, MAX_DEBUG_REPORT_CHARS, debug_report};
-    use crate::ctx::test_support::{TestStores, api_error};
+    use crate::ctx::test_support::{TestStores, group_message, message_from};
     use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::send::render_caption_quoted as preview_caption;
     use x_media::media::Media;
     use x_media::site::CaptionFields;
 
+    fn sample_report_input<'a>(caption: &'a str, media: &'a [Media]) -> DebugReportInput<'a> {
+        DebugReportInput {
+            url: "https://x.com/u/status/1",
+            site_id: "twitter",
+            source_url: "https://x.com/u/status/1",
+            fields: CaptionFields {
+                author: "",
+                author_url: "",
+                title: "t",
+                content: "c",
+                tags: "",
+            },
+            sensitive: false,
+            caption,
+            media,
+        }
+    }
+
     #[tokio::test]
     async fn debug_replies_without_sending_media() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let message = message_from(5, "/debug https://example.com/x");
@@ -361,21 +378,7 @@ mod tests {
     #[test]
     fn debug_report_does_not_nest_a_quoted_caption() {
         let quoted = "intro <blockquote expandable>long text</blockquote>";
-        let report = debug_report(&DebugReportInput {
-            url: "https://x.com/u/status/1",
-            site_id: "twitter",
-            source_url: "https://x.com/u/status/1",
-            fields: CaptionFields {
-                author: "",
-                author_url: "",
-                title: "t",
-                content: "c",
-                tags: "",
-            },
-            sensitive: false,
-            caption: quoted,
-            media: &[],
-        });
+        let report = debug_report(&sample_report_input(quoted, &[]));
         assert!(
             report.contains(&format!("caption: {quoted}")),
             "the quoted caption must be shown as-is: {report}"
@@ -396,21 +399,7 @@ mod tests {
                 fallback_url: None,
             })
             .collect();
-        let report = debug_report(&DebugReportInput {
-            url: "u",
-            site_id: "twitter",
-            source_url: "s",
-            fields: CaptionFields {
-                author: "",
-                author_url: "",
-                title: "t",
-                content: "c",
-                tags: "",
-            },
-            sensitive: false,
-            caption: "p",
-            media: &media,
-        });
+        let report = debug_report(&sample_report_input("p", &media));
         assert!(report.chars().count() <= MAX_DEBUG_REPORT_CHARS, "{report}");
         assert!(report.ends_with('…'), "{report}");
     }
@@ -418,21 +407,7 @@ mod tests {
     #[test]
     fn debug_report_preserves_balanced_html_under_truncation() {
         let quoted = format!("<blockquote expandable>{}</blockquote>", "a".repeat(1020));
-        let report = debug_report(&DebugReportInput {
-            url: "u",
-            site_id: "twitter",
-            source_url: "s",
-            fields: CaptionFields {
-                author: "",
-                author_url: "",
-                title: "t",
-                content: "c",
-                tags: "",
-            },
-            sensitive: false,
-            caption: &quoted,
-            media: &[],
-        });
+        let report = debug_report(&sample_report_input(&quoted, &[]));
         assert_eq!(
             report.matches("<blockquote").count(),
             report.matches("</blockquote>").count(),
@@ -444,21 +419,10 @@ mod tests {
             "<a href=\"https://x.com/u\">Author</a>: {}",
             "a".repeat(600)
         );
-        let report = debug_report(&DebugReportInput {
-            url: "https://x.com/u/status/1",
-            site_id: "twitter",
-            source_url: "https://x.com/u/status/1",
-            fields: CaptionFields {
-                author: "",
-                author_url: "",
-                title: "",
-                content: &long_content,
-                tags: "",
-            },
-            sensitive: false,
-            caption: &caption,
-            media: &[],
-        });
+        let mut input = sample_report_input(&caption, &[]);
+        input.fields.title = "";
+        input.fields.content = &long_content;
+        let report = debug_report(&input);
         assert!(
             report.encode_utf16().count() <= MAX_DEBUG_REPORT_CHARS,
             "utf16 len: {}",
@@ -532,9 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_command_refuses_non_admin_in_group() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk, Outcome::MessageOk], || {
-            api_error("boom")
-        });
+        let sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
         let ctx = stores.ctx(&sender);

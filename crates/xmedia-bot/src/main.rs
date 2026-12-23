@@ -626,9 +626,7 @@ mod tests {
     /// leave untested, which is how the queue's sweep kept a missing wake-up.
     #[tokio::test(start_paused = true)]
     async fn the_sweep_expires_only_the_prompts_past_their_ttl() {
-        use crate::ctx::test_support::{
-            FORWARDED_ID, PROMPT_ID, TestStores, api_error, seed_prompt,
-        };
+        use crate::ctx::test_support::{FORWARDED_ID, PROMPT_ID, TestStores, seed_prompt};
         use crate::media_sender::test_support::MockSender;
         use crate::state::EditMessage;
 
@@ -639,9 +637,7 @@ mod tests {
         assert_eq!(SWEEP_INTERVAL, Duration::from_secs(300));
 
         let stores = TestStores::new();
-        let sender = MockSender::scripted(vec![], || {
-            api_error("Bad Request: message to edit not found")
-        });
+        let sender = MockSender::empty();
         let ctx = stores.ctx(&sender);
         // Chat 1 holds an English prompt past its ttl; chat 2 a live one;
         // chat 3 a Chinese prompt past its ttl.

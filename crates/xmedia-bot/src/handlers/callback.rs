@@ -498,7 +498,7 @@ mod tests {
 
     #[tokio::test]
     async fn template_button_swaps_the_caption_and_records_the_choice() {
-        let sender = MockSender::scripted(vec![Outcome::EditOk], || api_error(API_ERROR));
+        let sender = MockSender::ok(vec![Outcome::EditOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
@@ -546,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_button_copies_then_clears_the_prompt() {
-        let sender = MockSender::scripted(vec![Outcome::CopyOk], || api_error(API_ERROR));
+        let sender = MockSender::ok(vec![Outcome::CopyOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
@@ -571,7 +571,7 @@ mod tests {
     async fn skip_drops_the_prompt_without_forwarding() {
         // "skip" needs no forward channel and no scripted outcomes: it deletes
         // the prompt and drops the record, so no forward can ever happen.
-        let sender = MockSender::scripted(vec![], || api_error(API_ERROR));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
@@ -624,7 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_without_a_channel_is_reported() {
-        let sender = MockSender::scripted(vec![], || api_error(API_ERROR));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
@@ -771,7 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_and_expired_prompts_answer_expired() {
-        let sender = MockSender::scripted(vec![], || api_error(API_ERROR));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
@@ -800,7 +800,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_forward_acknowledges_callback_early_and_blocks_concurrent_confirm_and_sweep() {
         let copy_started = std::sync::Arc::new(tokio::sync::Notify::new());
-        let sender = MockSender::scripted(vec![Outcome::CopyOk], || api_error(API_ERROR))
+        let sender = MockSender::ok(vec![Outcome::CopyOk])
             .with_copy_delay(std::time::Duration::from_secs(5))
             .with_copy_started_notify(std::sync::Arc::clone(&copy_started));
         let stores = TestStores::new();

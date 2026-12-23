@@ -173,15 +173,14 @@ async fn build_status_report(ctx: &AppContext<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::message_from;
     use super::super::{Command, execute_command};
-    use crate::ctx::test_support::{TestStores, api_error, cached_photo};
+    use crate::ctx::test_support::{TestStores, cached_photo, message_from};
     use crate::media_sender::test_support::{MockSender, Outcome};
     use std::time::Duration;
 
     #[tokio::test]
     async fn the_admin_only_commands_refuse_a_non_admin() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
         stores.link_cache().put("twitter:1", &cached_photo()).await;
@@ -229,7 +228,7 @@ mod tests {
 
     #[tokio::test]
     async fn bot_dict_sends_unescaped_plain_text_for_admin() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
         stores
@@ -260,7 +259,7 @@ mod tests {
         stores.config_mut().admin_ids = vec![42];
 
         let non_admin = message_from(1, "/status");
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let ctx = stores.ctx(&sender);
         execute_command(&ctx, &non_admin, Command::Status)
             .await
@@ -271,7 +270,7 @@ mod tests {
         assert_eq!(sender.messages(), vec!["Admin only.", "Admin only."]);
 
         let admin = message_from(42, "/status");
-        let admin_sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let admin_sender = MockSender::ok(vec![Outcome::MessageOk]);
         let admin_ctx = stores.ctx(&admin_sender);
         execute_command(&admin_ctx, &admin, Command::Status)
             .await

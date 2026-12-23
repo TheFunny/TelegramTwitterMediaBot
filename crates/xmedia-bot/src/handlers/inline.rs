@@ -448,27 +448,16 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{answer_inline_query, cached_inline_results};
-    use crate::ctx::test_support::{TestStores, api_error, cached_photo};
+    use crate::ctx::test_support::{TestStores, cached_photo, inline_query};
     use crate::link_cache::{CachedMedia, CachedMediaKind};
     use crate::media_sender::test_support::MockSender;
-    use teloxide::types::InlineQuery;
-
-    fn inline_query(url: &str) -> InlineQuery {
-        serde_json::from_value(serde_json::json!({
-            "id": "42",
-            "from": { "id": 5, "is_bot": false, "first_name": "u" },
-            "query": url,
-            "offset": "",
-        }))
-        .expect("a minimal inline query deserializes")
-    }
 
     /// A post already in the link cache is answered from its file ids: no
     /// fetch, and — unlike a URL result — media Telegram could never fetch
     /// itself (a pixiv pximg URL) can be served.
     #[tokio::test]
     async fn a_cached_post_answers_from_its_file_ids() {
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut entry = cached_photo();
@@ -505,7 +494,7 @@ mod tests {
     /// keystroke.
     #[tokio::test]
     async fn a_degraded_cached_post_answers_with_urls_or_empty() {
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
@@ -555,7 +544,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_inline_query_answers_empty() {
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let answered = answer_inline_query(&ctx, inline_query("not a supported post"))
@@ -568,7 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn answer_caps_cached_results_at_telegram_limit() {
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let mut entry = cached_photo();
         entry.media = (0..51)
             .map(|i| {
@@ -643,7 +632,7 @@ mod tests {
         );
 
         // 3. Query with leading/trailing whitespace still hits link cache.
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         stores.link_cache().put("twitter:1", &cached_photo()).await;
@@ -696,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn uncached_pixiv_empty_answer_does_not_cache_or_block_later_cached_hit() {
-        let sender = MockSender::scripted(vec![], || api_error("boom"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 

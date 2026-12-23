@@ -436,40 +436,9 @@ pub async fn register_commands(bot: &Bot) -> Result<(), RequestError> {
 }
 
 #[cfg(test)]
-pub(super) mod test_helpers {
-    use teloxide::types::Message;
-
-    /// A private message from `user_id`, as the dispatcher would hand it over.
-    pub(super) fn message_from(user_id: i64, text: &str) -> Message {
-        serde_json::from_value(serde_json::json!({
-            "message_id": 2,
-            "date": 0,
-            "chat": { "id": 1, "type": "private" },
-            "from": { "id": user_id, "is_bot": false, "first_name": "u" },
-            "text": text,
-        }))
-        .expect("a minimal message deserializes")
-    }
-
-    pub(super) fn group_message(chat_id: i64, user_id: Option<i64>, text: &str) -> Message {
-        let mut val = serde_json::json!({
-            "message_id": 2,
-            "date": 0,
-            "chat": { "id": chat_id, "type": "supergroup", "title": "g" },
-            "text": text,
-        });
-        if let Some(uid) = user_id {
-            val["from"] = serde_json::json!({ "id": uid, "is_bot": false, "first_name": "u" });
-        }
-        serde_json::from_value(val).expect("group message deserializes")
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::test_helpers::message_from;
     use super::{Command, cap_text, execute_command, help_text, localized_bot_commands};
-    use crate::ctx::test_support::{TestStores, api_error};
+    use crate::ctx::test_support::{TestStores, message_from};
     use crate::i18n::Locale;
     use crate::media_sender::test_support::{MockSender, Outcome};
     use teloxide::utils::command::{BotCommands, ParseError};
@@ -477,7 +446,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_executor_uses_the_context_it_is_given() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let message = message_from(5, "/settings");

@@ -535,18 +535,18 @@ pub(super) async fn handle_set_format(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::{group_message, message_from};
     use super::super::{Command, execute_command};
     use super::{
         MAX_SETTINGS_CHARS, MAX_TEMPLATE_BODY_CHARS, MAX_TEMPLATES, settings_text,
         unknown_placeholder,
     };
-    use crate::ctx::test_support::{TestStores, api_error};
+    use crate::ctx::test_support::{
+        MessageBuilder, TestStores, api_error, group_message, message_from, seed_prompt,
+    };
     use crate::i18n::Locale;
     use crate::media_sender::test_support::{MockSender, Outcome};
     use crate::media_sender::{ChannelValidation, is_chat_admin_member};
     use crate::state::ChatData;
-    use teloxide::types::Message;
 
     #[test]
     fn settings_text_reports_defaults_and_configured_state() {
@@ -602,24 +602,14 @@ mod tests {
 
     #[tokio::test]
     async fn template_limits_reject_unusable_names_bodies_and_overflow() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk; 4], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk; 4]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let message = |reply: &str| {
-            serde_json::from_value::<Message>(serde_json::json!({
-                "message_id": 2,
-                "date": 0,
-                "chat": { "id": 1, "type": "private" },
-                "from": { "id": 5, "is_bot": false, "first_name": "u" },
-                "reply_to_message": {
-                    "message_id": 1,
-                    "date": 0,
-                    "chat": { "id": 1, "type": "private" },
-                    "text": reply,
-                },
-                "text": "/set_template x",
-            }))
-            .unwrap()
+            MessageBuilder::private(1, "/set_template x")
+                .user(5)
+                .reply_to(1, reply)
+                .build()
         };
         let short = message("before [] after");
 
@@ -671,28 +661,10 @@ mod tests {
 
     #[tokio::test]
     async fn remove_forward_channel_disables_edit_before_forward_and_clears_prompts() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
-        stores
-            .chat_store()
-            .update_with_edits(1, |data, edits| {
-                data.forward_channel_id = Some(-1001);
-                data.edit_before_forward = true;
-                edits.insert(
-                    10,
-                    crate::state::EditMessage {
-                        url: "https://x.com/u/status/1".into(),
-                        chat_id: 1,
-                        forward_message_ids: vec![20],
-                        template: String::new(),
-                        created_at: crate::db::unix_now(),
-                        locale: None,
-                    },
-                );
-            })
-            .await
-            .unwrap();
         let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
         let message = message_from(5, "/remove_forward_channel");
 
         execute_command(&ctx, &message, Command::RemoveForwardChannel)
@@ -708,7 +680,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_config_commands_require_admin_and_classify_chat_members() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
         stores
@@ -807,19 +779,14 @@ mod tests {
 
     #[tokio::test]
     async fn language_command_switches_persists_resets_and_auto_detects() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk; 8], || api_error("boom"));
+        let sender = MockSender::ok(vec![Outcome::MessageOk; 8]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
         // Auto-detect from Telegram user language_code ("zh-hans").
-        let zh_user: Message = serde_json::from_value(serde_json::json!({
-            "message_id": 2,
-            "date": 0,
-            "chat": { "id": 1, "type": "private" },
-            "from": { "id": 5, "is_bot": false, "first_name": "u", "language_code": "zh-hans" },
-            "text": "/language",
-        }))
-        .unwrap();
+        let zh_user = MessageBuilder::private(1, "/language")
+            .user_lang(5, "zh-hans")
+            .build();
         execute_command(&ctx, &zh_user, Command::Language(String::new()))
             .await
             .unwrap();

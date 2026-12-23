@@ -140,7 +140,7 @@ macro_rules! tr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::test_support::{TestStores, api_error};
+    use crate::ctx::test_support::TestStores;
     use crate::media_sender::test_support::MockSender;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -385,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn background_locale_prefers_captured_then_chat_then_default() {
-        let sender = MockSender::scripted(vec![], || api_error("unused"));
+        let sender = MockSender::empty();
         let mut stores = TestStores::new();
         stores.config_mut().default_language = Locale::En;
         stores

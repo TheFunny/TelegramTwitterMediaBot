@@ -98,6 +98,134 @@ pub(crate) mod test_support {
     pub(crate) const PROMPT_ID: i64 = 7;
     pub(crate) const FORWARDED_ID: i64 = 9;
 
+    /// Composable builder for minimal `teloxide::types::Message` test fixtures.
+    pub(crate) struct MessageBuilder {
+        value: serde_json::Value,
+    }
+
+    impl MessageBuilder {
+        fn new(chat: serde_json::Value, text: &str) -> Self {
+            Self {
+                value: serde_json::json!({
+                    "message_id": 2,
+                    "date": 0,
+                    "chat": chat,
+                    "text": text,
+                }),
+            }
+        }
+
+        pub(crate) fn private(chat_id: i64, text: &str) -> Self {
+            Self::new(
+                serde_json::json!({ "id": chat_id, "type": "private" }),
+                text,
+            )
+        }
+
+        pub(crate) fn group(chat_id: i64, text: &str) -> Self {
+            Self::new(
+                serde_json::json!({ "id": chat_id, "type": "group", "title": "g" }),
+                text,
+            )
+        }
+
+        pub(crate) fn supergroup(chat_id: i64, text: &str) -> Self {
+            Self::new(
+                serde_json::json!({ "id": chat_id, "type": "supergroup", "title": "g" }),
+                text,
+            )
+        }
+
+        pub(crate) fn channel(chat_id: i64, text: &str) -> Self {
+            Self::new(
+                serde_json::json!({ "id": chat_id, "type": "channel", "title": "c" }),
+                text,
+            )
+        }
+
+        pub(crate) fn id(mut self, message_id: i64) -> Self {
+            self.value["message_id"] = serde_json::json!(message_id);
+            self
+        }
+
+        pub(crate) fn user(mut self, user_id: i64) -> Self {
+            self.value["from"] =
+                serde_json::json!({ "id": user_id, "is_bot": false, "first_name": "u" });
+            self
+        }
+
+        pub(crate) fn user_lang(mut self, user_id: i64, lang: &str) -> Self {
+            self.value["from"] = serde_json::json!({
+                "id": user_id,
+                "is_bot": false,
+                "first_name": "u",
+                "language_code": lang,
+            });
+            self
+        }
+
+        pub(crate) fn reply_to(mut self, message_id: i64, text: &str) -> Self {
+            let chat = self.value["chat"].clone();
+            self.value["reply_to_message"] = serde_json::json!({
+                "message_id": message_id,
+                "date": 0,
+                "chat": chat,
+                "text": text,
+            });
+            self
+        }
+
+        pub(crate) fn url_entity(mut self, offset: usize, length: usize) -> Self {
+            let entity = serde_json::json!({
+                "type": "url",
+                "offset": offset,
+                "length": length,
+            });
+            match self
+                .value
+                .get_mut("entities")
+                .and_then(|v| v.as_array_mut())
+            {
+                Some(arr) => arr.push(entity),
+                None => self.value["entities"] = serde_json::json!([entity]),
+            }
+            self
+        }
+
+        pub(crate) fn build(self) -> teloxide::types::Message {
+            serde_json::from_value(self.value).expect("minimal test message deserializes")
+        }
+    }
+
+    /// A private message in chat 1 from `user_id`, as the dispatcher hands it over.
+    pub(crate) fn message_from(user_id: i64, text: &str) -> teloxide::types::Message {
+        MessageBuilder::private(1, text).user(user_id).build()
+    }
+
+    /// A supergroup message in `chat_id` optionally attributed to `user_id`.
+    pub(crate) fn group_message(
+        chat_id: i64,
+        user_id: Option<i64>,
+        text: &str,
+    ) -> teloxide::types::Message {
+        let mut builder = MessageBuilder::supergroup(chat_id, text);
+        if let Some(uid) = user_id {
+            builder = builder.user(uid);
+        }
+        builder.build()
+    }
+
+    /// A minimal `InlineQuery` from user 5 with `query`.
+    pub(crate) fn inline_query(query: &str) -> teloxide::types::InlineQuery {
+        serde_json::from_value(serde_json::json!({
+            "id": "42",
+            "from": { "id": 5, "is_bot": false, "first_name": "u" },
+            "query": query,
+            "offset": "",
+        }))
+        .expect("minimal test inline query deserializes")
+    }
+
     /// A Telegram API error, for the tests that script a failure.
     pub(crate) fn api_error(message: &str) -> RequestError {
         RequestError::Api(ApiError::Unknown(message.to_string()))
