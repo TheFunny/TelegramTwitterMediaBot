@@ -250,13 +250,38 @@ async fn edit_message_handler(
         ctx.sender,
         ChatId(chat_id),
         MessageId(*first_forward_id as i32),
-        new_text,
+        new_text.clone(),
     )
     .await
     {
-        EditOutcome::Applied => log::info!(
-            "edit-before-forward: caption swapped on message {first_forward_id} for prompt {reply_to_message_id}"
-        ),
+        EditOutcome::Applied => {
+            if let Ok((fresh_data, Some((updated, ())), true)) = ctx
+                .chat_store
+                .update_edit_message(chat_id, reply_to_message_id, |_, record| {
+                    record.current_caption = new_text;
+                })
+                .await
+            {
+                let (card_text, keyboard) = crate::send::render_edit_card(
+                    locale,
+                    ctx.config.edit_message_ttl,
+                    &fresh_data,
+                    &updated,
+                );
+                let _ = ctx
+                    .sender
+                    .edit_message_text(
+                        ChatId(chat_id),
+                        MessageId(reply_to_message_id as i32),
+                        card_text,
+                        Some(keyboard),
+                    )
+                    .await;
+            }
+            log::info!(
+                "edit-before-forward: caption swapped on message {first_forward_id} for prompt {reply_to_message_id}"
+            );
+        }
         // The reply was a caption for this prompt, so it stays consumed either
         // way — but the user is told the swap failed instead of losing it
         // silently (and can send it again).
@@ -545,7 +570,11 @@ mod tests {
         assert!(edit_message_handler(&ctx, 1, PROMPT_ID, "new caption", None).await);
         assert_eq!(
             sender.calls(),
-            vec!["edit_message_caption", "edit_message_caption"]
+            vec![
+                "edit_message_caption",
+                "edit_message_caption",
+                "edit_message_text"
+            ]
         );
     }
 
@@ -598,7 +627,7 @@ mod tests {
 
         handle_message(&ctx, message).await.unwrap();
 
-        assert_eq!(api.methods(), vec!["EditMessageCaption"]);
+        assert_eq!(api.methods(), vec!["EditMessageCaption", "EditMessageText"]);
         let body = api.body("EditMessageCaption");
         assert_eq!(body["chat_id"], 1);
         assert_eq!(body["message_id"], FORWARDED_ID);
@@ -617,7 +646,10 @@ mod tests {
 
         handle_message(&ctx, group).await.unwrap();
 
-        assert_eq!(api.methods(), vec!["EditMessageCaption", "SendMessage"]);
+        assert_eq!(
+            api.methods(),
+            vec!["EditMessageCaption", "EditMessageText", "SendMessage"]
+        );
         assert_eq!(
             api.body("SendMessage")["text"],
             crate::tr!(Locale::En, "hints.group_link_only")
@@ -634,7 +666,7 @@ mod tests {
 
         assert_eq!(
             api.methods(),
-            vec!["EditMessageCaption", "SendMessage"],
+            vec!["EditMessageCaption", "EditMessageText", "SendMessage"],
             "a channel must not get the group hint"
         );
 
@@ -649,7 +681,7 @@ mod tests {
 
         assert_eq!(
             api.methods(),
-            vec!["EditMessageCaption", "SendMessage"],
+            vec!["EditMessageCaption", "EditMessageText", "SendMessage"],
             "an unsupported link must not get the hint"
         );
     }

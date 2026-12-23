@@ -3,7 +3,10 @@
 //! post-send actions (edit prompt / channel forward) and the queue entry
 //! points.
 
-use super::{SendError, Task, forward_messages, send_animation, send_media_sequence};
+use super::{
+    MediaItemPayload, MediaRef, OriginalDocItem, SendError, SendOutcome, Task, chunk_media_items,
+    execute_forward_task, is_http_url, photos_first, send_animation, send_media_sequence,
+};
 use crate::ctx::AppContext;
 use crate::db::{now_f64, unix_now};
 use crate::handlers::log_key;
@@ -11,13 +14,11 @@ use crate::i18n::{Locale, resolve_background_locale};
 use crate::link_cache::{CachedMedia, CachedMediaKind};
 use crate::media_sender::MediaSender;
 use crate::queue::QueueError;
-use crate::state::EditMessage;
-use std::collections::HashMap;
-use std::sync::Arc;
-use teloxide::types::{
-    ChatId, InlineKeyboardButton, InlineKeyboardButtonKind, InlineKeyboardMarkup, Message,
-    MessageId,
+use crate::state::{
+    ChatData, DEFAULT_TARGET_NAME, EditMessage, ForwardTarget, OriginalFileMode, SentMediaItem,
 };
+use std::sync::Arc;
+use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId};
 
 /// Persists a successful send under the post's cache key. Skips a send that was
 /// served from the cache — its entry already holds the file ids the next repeat
@@ -203,12 +204,12 @@ fn coarsest_unit(locale: Locale, ttl: std::time::Duration) -> String {
     }
 }
 
-/// Templates per keyboard row. Telegram rejects a keyboard with more than 100
-/// buttons *outright*, which would silently drop the whole prompt, so the
-/// names are folded and capped rather than listed one per row.
+/// Templates per keyboard row.
 pub(super) const TEMPLATE_BUTTONS_PER_ROW: usize = 3;
-/// Hard cap on template buttons; the prompt text names the ones not shown.
-pub(super) const MAX_TEMPLATE_BUTTONS: usize = 60;
+/// Templates per page before pagination kicks in (3 rows × 3 columns).
+pub(super) const TEMPLATES_PER_PAGE: usize = 9;
+/// Targets per keyboard row in the edit-before-forward panel.
+pub(super) const TARGET_BUTTONS_PER_ROW: usize = 3;
 /// Telegram's callback data payload limit (bytes).
 pub(crate) const MAX_CALLBACK_DATA_BYTES: usize = 64;
 /// Callback data for the edit-before-forward prompt's Confirm button.
@@ -217,47 +218,529 @@ pub(crate) const CALLBACK_FORWARD: &str = "forward";
 pub(crate) const CALLBACK_SKIP: &str = "skip";
 /// Callback data prefix for template buttons (`"template|<name>"`).
 pub(crate) const CALLBACK_TEMPLATE_PREFIX: &str = "template|";
+/// Callback data prefix for forward target buttons (`"ch|<name>"`).
+pub(crate) const CALLBACK_TARGET_PREFIX: &str = "ch|";
+/// Callback data prefix for template pagination (`"tp|<page>"`).
+pub(crate) const CALLBACK_TEMPLATE_PAGE_PREFIX: &str = "tp|";
+/// Callback data for restoring the original caption.
+pub(crate) const CALLBACK_ACTION_RESTORE: &str = "act|restore";
+/// Callback data for toggling the spoiler override.
+pub(crate) const CALLBACK_ACTION_SPOILER: &str = "act|spoiler";
+/// Callback data for toggling silent forwarding (`disable_notification`).
+pub(crate) const CALLBACK_ACTION_SILENT: &str = "act|silent";
+/// Callback data for cycling the 3-state original file mode.
+pub(crate) const CALLBACK_ACTION_ORIGINAL: &str = "act|orig";
 
-/// Template buttons ([`TEMPLATE_BUTTONS_PER_ROW`] per row, at most
-/// [`MAX_TEMPLATE_BUTTONS`]), then the confirm/skip pair. Sorted by name: the
-/// templates live in a `HashMap`, so an unsorted walk would reshuffle the
-/// buttons between prompts. A name that cannot fit Telegram's callback-data
-/// limit is omitted; legacy/imported state cannot poison the whole prompt.
-pub(super) fn build_edit_markup(
+fn original_mode_short_label(locale: Locale, mode: OriginalFileMode) -> String {
+    match mode {
+        OriginalFileMode::Off => crate::tr!(locale, "original_file.mode_off"),
+        OriginalFileMode::Attach => crate::tr!(locale, "original_file.mode_attach"),
+        OriginalFileMode::Replace => crate::tr!(locale, "original_file.mode_replace"),
+    }
+}
+
+fn route_reason_label(locale: Locale, reason: &str) -> String {
+    if reason == "nsfw" {
+        crate::tr!(locale, "edit_before_forward.route_nsfw")
+    } else if let Some(site) = reason.strip_prefix("site:") {
+        crate::tr!(locale, "edit_before_forward.route_site", site = site)
+    } else {
+        crate::tr!(locale, "edit_before_forward.route_default")
+    }
+}
+
+/// Renders the interactive edit-before-forward status card text and layered
+/// inline keyboard for `(chat_data, edit)`.
+pub(crate) fn render_edit_card(
     locale: Locale,
-    templates: &HashMap<String, String>,
-) -> InlineKeyboardMarkup {
-    let mut names: Vec<&String> = templates
+    ttl: std::time::Duration,
+    chat_data: &ChatData,
+    edit: &EditMessage,
+) -> (String, InlineKeyboardMarkup) {
+    let targets = chat_data.resolved_targets();
+    let selected_name = edit
+        .target_name
+        .as_deref()
+        .filter(|name| targets.iter().any(|(n, _)| n == name))
+        .map(str::to_string)
+        .or_else(|| chat_data.default_target_name());
+    let selected_target = selected_name
+        .as_deref()
+        .and_then(|name| chat_data.get_target(name));
+
+    let mut lines = Vec::new();
+    lines.push(edit_prompt_text(locale, ttl));
+
+    if let (Some(name), Some(target)) = (&selected_name, &selected_target) {
+        let target_label = if name == DEFAULT_TARGET_NAME && target.title.is_none() {
+            target.display_label()
+        } else {
+            format!("{name} ({})", target.display_label())
+        };
+        let target_line = match &edit.route_reason {
+            Some(reason) if targets.len() > 1 || reason != "default" => crate::tr!(
+                locale,
+                "edit_before_forward.status_target_routed",
+                target = target_label,
+                route = route_reason_label(locale, reason)
+            ),
+            _ => crate::tr!(
+                locale,
+                "edit_before_forward.status_target",
+                target = target_label
+            ),
+        };
+        lines.push(target_line);
+    }
+
+    let caption_status = if !edit.template.is_empty() {
+        crate::tr!(
+            locale,
+            "edit_before_forward.status_caption_template",
+            name = edit.template
+        )
+    } else if !edit.original_caption.is_empty() && edit.current_caption != edit.original_caption {
+        crate::tr!(locale, "edit_before_forward.status_caption_custom")
+    } else {
+        crate::tr!(locale, "edit_before_forward.status_caption_default")
+    };
+    lines.push(caption_status);
+
+    let on_label = crate::tr!(locale, "settings.state_on");
+    let off_label = crate::tr!(locale, "settings.state_off");
+    let mut opts_parts = Vec::new();
+    if edit.has_spoilerable_media() {
+        opts_parts.push(crate::tr!(
+            locale,
+            "edit_before_forward.opt_spoiler",
+            state = if edit.effective_spoiler() {
+                &on_label
+            } else {
+                &off_label
+            }
+        ));
+    }
+    opts_parts.push(crate::tr!(
+        locale,
+        "edit_before_forward.opt_silent",
+        state = if edit.silent { &on_label } else { &off_label }
+    ));
+    if edit.has_original_photos() {
+        opts_parts.push(crate::tr!(
+            locale,
+            "edit_before_forward.opt_original",
+            mode = original_mode_short_label(locale, edit.original_file_mode)
+        ));
+    }
+    lines.push(crate::tr!(
+        locale,
+        "edit_before_forward.status_options",
+        options = opts_parts.join(" · ")
+    ));
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+
+    // 1. Target selector rows (only when 2+ targets are configured).
+    if targets.len() >= 2 {
+        let usable_targets: Vec<&(String, ForwardTarget)> = targets
+            .iter()
+            .filter(|(name, _)| {
+                CALLBACK_TARGET_PREFIX.len() + name.len() <= MAX_CALLBACK_DATA_BYTES
+            })
+            .collect();
+        for chunk in usable_targets.chunks(TARGET_BUTTONS_PER_ROW) {
+            rows.push(
+                chunk
+                    .iter()
+                    .map(|(name, _)| {
+                        let is_selected = selected_name.as_deref() == Some(name.as_str());
+                        let label = if is_selected {
+                            format!("✅ {name}")
+                        } else {
+                            name.clone()
+                        };
+                        InlineKeyboardButton::callback(
+                            label,
+                            format!("{CALLBACK_TARGET_PREFIX}{name}"),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    // 2. Options & restore control row(s).
+    let mut opt_buttons = Vec::new();
+    if edit.has_spoilerable_media() {
+        opt_buttons.push(InlineKeyboardButton::callback(
+            crate::tr!(
+                locale,
+                "edit_before_forward.button_spoiler",
+                state = if edit.effective_spoiler() {
+                    &on_label
+                } else {
+                    &off_label
+                }
+            ),
+            CALLBACK_ACTION_SPOILER,
+        ));
+    }
+    opt_buttons.push(InlineKeyboardButton::callback(
+        crate::tr!(
+            locale,
+            "edit_before_forward.button_silent",
+            state = if edit.silent { &on_label } else { &off_label }
+        ),
+        CALLBACK_ACTION_SILENT,
+    ));
+    if edit.has_original_photos() {
+        opt_buttons.push(InlineKeyboardButton::callback(
+            crate::tr!(
+                locale,
+                "edit_before_forward.button_original",
+                mode = original_mode_short_label(locale, edit.original_file_mode)
+            ),
+            CALLBACK_ACTION_ORIGINAL,
+        ));
+    }
+    if !opt_buttons.is_empty() {
+        rows.push(opt_buttons);
+    }
+    if !edit.original_caption.is_empty() {
+        rows.push(vec![InlineKeyboardButton::callback(
+            crate::tr!(locale, "edit_before_forward.button_restore"),
+            CALLBACK_ACTION_RESTORE,
+        )]);
+    }
+
+    // 3. Template rows (sorted, paginated at TEMPLATES_PER_PAGE).
+    let mut names: Vec<&String> = chat_data
+        .template
         .keys()
         .filter(|name| CALLBACK_TEMPLATE_PREFIX.len() + name.len() <= MAX_CALLBACK_DATA_BYTES)
         .collect();
     names.sort();
-    let shown = names.len().min(MAX_TEMPLATE_BUTTONS);
-    let mut rows = Vec::with_capacity(shown / TEMPLATE_BUTTONS_PER_ROW + 2);
-    for chunk in names[..shown].chunks(TEMPLATE_BUTTONS_PER_ROW) {
-        rows.push(
-            chunk
-                .iter()
-                .map(|name| {
-                    InlineKeyboardButton::callback(
-                        name.as_str(),
-                        format!("{CALLBACK_TEMPLATE_PREFIX}{name}"),
-                    )
-                })
-                .collect(),
-        );
+    if !names.is_empty() {
+        let total_pages = names.len().div_ceil(TEMPLATES_PER_PAGE);
+        let page = edit.template_page.min(total_pages - 1);
+        let start = page * TEMPLATES_PER_PAGE;
+        let end = (start + TEMPLATES_PER_PAGE).min(names.len());
+        for chunk in names[start..end].chunks(TEMPLATE_BUTTONS_PER_ROW) {
+            rows.push(
+                chunk
+                    .iter()
+                    .map(|name| {
+                        let label = if edit.template == **name {
+                            format!("✓ {name}")
+                        } else {
+                            (*name).clone()
+                        };
+                        InlineKeyboardButton::callback(
+                            label,
+                            format!("{CALLBACK_TEMPLATE_PREFIX}{name}"),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        if total_pages > 1 {
+            let prev_page = if page == 0 { total_pages - 1 } else { page - 1 };
+            let next_page = (page + 1) % total_pages;
+            rows.push(vec![
+                InlineKeyboardButton::callback(
+                    "◀️",
+                    format!("{CALLBACK_TEMPLATE_PAGE_PREFIX}{prev_page}"),
+                ),
+                InlineKeyboardButton::callback(
+                    format!("{}/{total_pages}", page + 1),
+                    format!("{CALLBACK_TEMPLATE_PAGE_PREFIX}{page}"),
+                ),
+                InlineKeyboardButton::callback(
+                    "▶️",
+                    format!("{CALLBACK_TEMPLATE_PAGE_PREFIX}{next_page}"),
+                ),
+            ]);
+        }
     }
+
+    // 4. Final confirm / skip action row (always pinned at the bottom).
+    let confirm_label = match selected_name.as_deref() {
+        Some(name) if targets.len() > 1 || name != DEFAULT_TARGET_NAME => {
+            crate::tr!(
+                locale,
+                "edit_before_forward.button_confirm_target",
+                target = name
+            )
+        }
+        _ => crate::tr!(locale, "edit_before_forward.button_confirm"),
+    };
     rows.push(vec![
-        InlineKeyboardButton::callback(
-            crate::tr!(locale, "edit_before_forward.button_confirm"),
-            CALLBACK_FORWARD,
-        ),
+        InlineKeyboardButton::callback(confirm_label, CALLBACK_FORWARD),
         InlineKeyboardButton::callback(
             crate::tr!(locale, "edit_before_forward.button_skip"),
             CALLBACK_SKIP,
         ),
     ]);
-    InlineKeyboardMarkup::new(rows)
+
+    (lines.join("\n"), InlineKeyboardMarkup::new(rows))
+}
+
+/// Extracts remote original photo descriptors from delivered media snapshots.
+fn collect_original_docs(sent_items: &[SentMediaItem]) -> Vec<OriginalDocItem> {
+    sent_items
+        .iter()
+        .filter(|item| item.kind == CachedMediaKind::Photo && is_http_url(&item.source_url))
+        .map(|item| OriginalDocItem {
+            url: item.source_url.clone(),
+            fallback_url: item.fallback_url.clone(),
+        })
+        .collect()
+}
+
+/// Builds a `Task::ForwardMedia` from `sent_items` using Telegram `file_id`s
+/// with the requested spoiler flag (optionally filtering out photos when
+/// `Replace` mode sends photos separately as lossless documents).
+#[allow(clippy::too_many_arguments)]
+fn build_forward_media_task(
+    target: &ForwardTarget,
+    disable_notification: bool,
+    caption: String,
+    source_url: String,
+    sent_items: &[SentMediaItem],
+    spoiler: bool,
+    skip_photos: bool,
+    originals_after: Option<Vec<OriginalDocItem>>,
+    notify_chat_id: Option<i64>,
+    notify_message_id: Option<i64>,
+    locale: Option<Locale>,
+) -> Option<Task> {
+    let items: Vec<MediaItemPayload> = sent_items
+        .iter()
+        .filter(|item| !skip_photos || item.kind != CachedMediaKind::Photo)
+        .filter(|item| !item.file_id.is_empty())
+        .map(|item| {
+            if item.is_document {
+                MediaItemPayload::Document {
+                    media: MediaRef::FileId(item.file_id.clone()),
+                }
+            } else {
+                match item.kind {
+                    CachedMediaKind::Photo => MediaItemPayload::Photo {
+                        media: MediaRef::FileId(item.file_id.clone()),
+                        has_spoiler: spoiler,
+                        fallback_url: None,
+                    },
+                    CachedMediaKind::Video => MediaItemPayload::Video {
+                        media: MediaRef::FileId(item.file_id.clone()),
+                        has_spoiler: spoiler,
+                        thumbnail: None,
+                        fallback_url: None,
+                    },
+                    CachedMediaKind::Animation => MediaItemPayload::Animation {
+                        media: MediaRef::FileId(item.file_id.clone()),
+                        has_spoiler: spoiler,
+                    },
+                }
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let is_single_animation =
+        items.len() == 1 && matches!(items[0], MediaItemPayload::Animation { .. });
+    let media_batches = if is_single_animation {
+        vec![items]
+    } else {
+        // Documents cannot be mixed with photos/videos inside one
+        // sendMediaGroup, so isolate document items into their own batches.
+        let mut standard = Vec::new();
+        let mut docs = Vec::new();
+        for item in items {
+            match item {
+                MediaItemPayload::Document { .. } => docs.push(vec![item]),
+                MediaItemPayload::Animation { media, has_spoiler } => {
+                    standard.push(MediaItemPayload::Video {
+                        media,
+                        has_spoiler,
+                        thumbnail: None,
+                        fallback_url: None,
+                    });
+                }
+                other => standard.push(other),
+            }
+        }
+        let mut batches = chunk_media_items(photos_first(standard));
+        batches.extend(docs);
+        batches
+    };
+    Some(Task::ForwardMedia {
+        to_chat_id: target.chat_id,
+        thread_id: target.thread_id,
+        disable_notification,
+        caption,
+        source_url,
+        media_batches,
+        batch_index: 0,
+        is_single_animation,
+        originals_after,
+        notify_chat_id,
+        notify_message_id,
+        locale,
+    })
+}
+
+/// Builds the concrete forwarding [`Task`] for a confirmed edit-before-forward
+/// prompt, selecting between fast `copyMessages`, `file_id` spoiler-override
+/// `ForwardMedia`, and lossless `ForwardOriginals`.
+pub(crate) fn build_forward_task_from_edit(
+    target: &ForwardTarget,
+    edit: &EditMessage,
+    notify_chat_id: Option<i64>,
+    notify_message_id: Option<i64>,
+    locale: Locale,
+) -> Task {
+    let originals = collect_original_docs(&edit.sent_items);
+    let effective_mode = if originals.is_empty() {
+        OriginalFileMode::Off
+    } else {
+        edit.original_file_mode
+    };
+    let effective_spoiler = edit.effective_spoiler();
+    let caption = if !edit.current_caption.is_empty() {
+        edit.current_caption.clone()
+    } else {
+        edit.original_caption.clone()
+    };
+
+    if effective_mode == OriginalFileMode::Replace {
+        if let Some(mixed_task) = build_forward_media_task(
+            target,
+            edit.silent,
+            caption.clone(),
+            edit.url.clone(),
+            &edit.sent_items,
+            effective_spoiler,
+            true,
+            Some(originals.clone()),
+            notify_chat_id,
+            notify_message_id,
+            Some(locale),
+        ) {
+            return mixed_task;
+        }
+        return Task::ForwardOriginals {
+            to_chat_id: target.chat_id,
+            thread_id: target.thread_id,
+            disable_notification: edit.silent,
+            caption: (!caption.is_empty()).then_some(caption),
+            source_url: edit.url.clone(),
+            items: originals,
+            item_offset: 0,
+            notify_chat_id,
+            notify_message_id,
+            locale: Some(locale),
+        };
+    }
+
+    let originals_after = (effective_mode == OriginalFileMode::Attach).then_some(originals);
+    if edit.spoiler_changed()
+        && edit.has_spoilerable_media()
+        && let Some(media_task) = build_forward_media_task(
+            target,
+            edit.silent,
+            caption,
+            edit.url.clone(),
+            &edit.sent_items,
+            effective_spoiler,
+            false,
+            originals_after.clone(),
+            notify_chat_id,
+            notify_message_id,
+            Some(locale),
+        )
+    {
+        return media_task;
+    }
+
+    Task::ForwardMessages {
+        from_chat_id: edit.chat_id,
+        to_chat_id: target.chat_id,
+        thread_id: target.thread_id,
+        disable_notification: edit.silent,
+        message_ids: edit.forward_message_ids.clone(),
+        forward_offset: 0,
+        originals_after,
+        source_url: Some(edit.url.clone()),
+        notify_chat_id,
+        notify_message_id,
+        locale: Some(locale),
+    }
+}
+
+/// Builds the auto-forward [`Task`] when `edit_before_forward` is disabled.
+#[allow(clippy::too_many_arguments)]
+fn build_auto_forward_task(
+    chat_id: i64,
+    target: &ForwardTarget,
+    disable_notification: bool,
+    original_file_mode: OriginalFileMode,
+    sensitive: bool,
+    source_url: &str,
+    outcome: &SendOutcome,
+    notify_chat_id: Option<i64>,
+    notify_message_id: Option<i64>,
+    locale: Locale,
+) -> Task {
+    let originals = collect_original_docs(&outcome.sent_items);
+    let effective_mode = if originals.is_empty() {
+        OriginalFileMode::Off
+    } else {
+        original_file_mode
+    };
+    if effective_mode == OriginalFileMode::Replace {
+        if let Some(mixed_task) = build_forward_media_task(
+            target,
+            disable_notification,
+            outcome.rendered_caption.clone(),
+            source_url.to_string(),
+            &outcome.sent_items,
+            sensitive,
+            true,
+            Some(originals.clone()),
+            notify_chat_id,
+            notify_message_id,
+            Some(locale),
+        ) {
+            return mixed_task;
+        }
+        return Task::ForwardOriginals {
+            to_chat_id: target.chat_id,
+            thread_id: target.thread_id,
+            disable_notification,
+            caption: (!outcome.rendered_caption.is_empty())
+                .then_some(outcome.rendered_caption.clone()),
+            source_url: source_url.to_string(),
+            items: originals,
+            item_offset: 0,
+            notify_chat_id,
+            notify_message_id,
+            locale: Some(locale),
+        };
+    }
+    Task::ForwardMessages {
+        from_chat_id: chat_id,
+        to_chat_id: target.chat_id,
+        thread_id: target.thread_id,
+        disable_notification,
+        message_ids: outcome.message_ids.clone(),
+        forward_offset: 0,
+        originals_after: (effective_mode == OriginalFileMode::Attach).then_some(originals),
+        source_url: Some(source_url.to_string()),
+        notify_chat_id,
+        notify_message_id,
+        locale: Some(locale),
+    }
 }
 
 /// Notifies a chat about a dead-lettered task (skips when `notify_chat_id` is
@@ -282,8 +765,8 @@ pub(crate) async fn notify_failure(
 }
 
 /// After a successful send: either open the edit-before-forward prompt or
-/// forward to the configured channel (with retry/queue handling).
-pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message_ids: Vec<i64>) {
+/// forward to the configured target (with retry/queue handling).
+pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, outcome: SendOutcome) {
     let Some(meta) = task.send_meta() else {
         return;
     };
@@ -291,39 +774,51 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
     let reply_to = meta.reply_to_message_id;
     let source_url = &meta.source_url;
     let edit_before_forward = meta.edit_before_forward;
-    let forward_channel_id = meta.forward_channel_id;
     let notify_chat_id = meta.notify_chat_id;
     let notify_message_id = meta.notify_message_id;
     let locale = resolve_background_locale(ctx, Some(chat_id), meta.locale).await;
 
     if edit_before_forward {
-        let templates = ctx.chat_store.get(chat_id).await.template;
-        let keyboard = build_edit_markup(locale, &templates);
-        let mut text = edit_prompt_text(locale, ctx.config.edit_message_ttl);
-        let shown = keyboard
-            .inline_keyboard
-            .iter()
-            .flatten()
-            .filter(|button| {
-                matches!(&button.kind, InlineKeyboardButtonKind::CallbackData(data) if data.starts_with(CALLBACK_TEMPLATE_PREFIX))
-            })
-            .count();
-        let hidden = templates.len().saturating_sub(shown);
-        if hidden > 0 {
-            // The keyboard is capped; say so instead of silently hiding them.
-            text.push('\n');
-            text.push_str(&crate::tr!(
-                locale,
-                "edit_before_forward.hidden_templates",
-                count = hidden
-            ));
-        }
+        let chat_data = ctx.chat_store.get(chat_id).await;
+        let (target_name, route_reason) = match &meta.forward_target_name {
+            Some(name) => (Some(name.clone()), meta.forward_route_reason.clone()),
+            None => match chat_data.resolve_route(&meta.site_id, meta.sensitive) {
+                Some((name, _, matched)) => (Some(name), Some(matched.code())),
+                None => (None, None),
+            },
+        };
+        let message_count = outcome.message_ids.len();
+        let prompt_reply_to = outcome.message_ids.first().copied().unwrap_or(reply_to);
+        let edit_record = EditMessage {
+            url: source_url.clone(),
+            chat_id,
+            forward_message_ids: outcome.message_ids,
+            template: String::new(),
+            created_at: unix_now(),
+            locale: Some(locale),
+            site_id: meta.site_id.clone(),
+            target_name,
+            route_reason,
+            original_caption: outcome.rendered_caption.clone(),
+            current_caption: outcome.rendered_caption,
+            original_sensitive: meta.sensitive,
+            spoiler_override: None,
+            silent: meta.silent_forward,
+            original_file_mode: meta.original_file_mode,
+            sent_items: outcome.sent_items,
+            template_page: 0,
+        };
+        let (text, keyboard) = render_edit_card(
+            locale,
+            ctx.config.edit_message_ttl,
+            &chat_data,
+            &edit_record,
+        );
         // Reply to this post's own first media message rather than the user's
         // link message: one message carrying several links opens several
         // prompts, and replying them all to that one message made each
         // indistinguishable from the others. The media message is the thing
         // the prompt actually edits and forwards.
-        let prompt_reply_to = message_ids.first().copied().unwrap_or(reply_to);
         let prompt = ctx
             .sender
             .send_message(
@@ -337,23 +832,11 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             Ok(prompt_id) => {
                 let key = log_key(source_url);
                 log::info!(
-                    "edit-before-forward prompt {prompt_id} opened for {} message(s) [key={key}] chat={chat_id}",
-                    message_ids.len()
+                    "edit-before-forward prompt {prompt_id} opened for {message_count} message(s) [key={key}] chat={chat_id}",
                 );
                 let saved = ctx
                     .chat_store
-                    .insert_edit_message(
-                        chat_id,
-                        prompt_id,
-                        EditMessage {
-                            url: source_url.clone(),
-                            chat_id,
-                            forward_message_ids: message_ids,
-                            template: String::new(),
-                            created_at: unix_now(),
-                            locale: Some(locale),
-                        },
-                    )
+                    .insert_edit_message(chat_id, prompt_id, edit_record)
                     .await
                     .unwrap_or(false);
                 if !saved {
@@ -379,10 +862,6 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
                     log_key(source_url),
                     crate::handlers::log_escape(&e.to_string())
                 );
-                // Nothing is forwarded until the prompt is confirmed, so a
-                // prompt that never arrived means this post is never forwarded.
-                // Tell the chat instead of letting it wait for a prompt that
-                // will not come.
                 notify_failure(
                     ctx.sender,
                     notify_chat_id,
@@ -395,33 +874,44 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
         return;
     }
 
-    if let Some(channel_id) = forward_channel_id {
-        let count = message_ids.len();
+    let resolved_target = meta.forward_target.clone().or_else(|| {
+        meta.forward_channel_id.map(|chat_id| ForwardTarget {
+            chat_id,
+            thread_id: None,
+            title: None,
+        })
+    });
+    if let Some(target) = resolved_target {
+        let count = outcome.message_ids.len();
         let key = log_key(source_url);
-        let forward_task = Task::ForwardMessages {
-            from_chat_id: chat_id,
-            to_chat_id: channel_id,
-            message_ids,
-            forward_offset: 0,
+        let forward_task = build_auto_forward_task(
+            chat_id,
+            &target,
+            meta.silent_forward,
+            meta.original_file_mode,
+            meta.sensitive,
+            source_url,
+            &outcome,
             notify_chat_id,
             notify_message_id,
-            locale: Some(locale),
-        };
-        match forward_messages(ctx, &forward_task).await {
+            locale,
+        );
+        match execute_forward_task(ctx, &forward_task).await {
             Ok(()) => {
                 log::info!(
-                    "forwarded {count} message(s) chat={chat_id} channel={channel_id} [key={key}]"
+                    "forwarded {count} message(s) chat={chat_id} channel={} thread={:?} [key={key}]",
+                    target.chat_id,
+                    target.thread_id
                 );
             }
             Err(SendError::Retryable {
                 delay_seconds,
                 task,
             }) => {
-                // The forward is already committed from the user's side; if it
-                // cannot be queued, say so rather than going quiet.
                 if enqueue_retry(ctx, &task, delay_seconds).await {
                     log::warn!(
-                        "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={channel_id} [key={key}]"
+                        "auto-forward queued for retry in {delay_seconds:.1}s chat={chat_id} channel={} [key={key}]",
+                        target.chat_id
                     );
                 } else {
                     let reason = crate::tr!(locale, "send.retry_not_queued_reason");
@@ -436,7 +926,8 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, message
             }
             Err(SendError::Permanent { message, .. }) => {
                 log::error!(
-                    "auto-forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
+                    "auto-forward failed permanently chat={chat_id} channel={} [key={key}]: {}",
+                    target.chat_id,
                     crate::handlers::log_escape(&message)
                 );
                 notify_failure(
@@ -513,21 +1004,7 @@ pub(crate) async fn handle_task(
     };
     match task {
         Task::SendMediaSequence { .. } | Task::SendAnimation { .. } => {
-            let message_ids = send_media_or_animation(ctx, &task).await?;
-            // A task only reaches the queue after a failed send, so this
-            // successful run is the first time post_send_actions can fire —
-            // the fresh attempt failed before it ever got here. Run it
-            // unconditionally: `post_send_actions` executes once, after the
-            // whole sequence (every batch) completed, so the channel forward
-            // and the edit-before-forward prompt must not be lost just
-            // because the send needed a retry.
-            //
-            // Unless the row was re-leased while this attempt sat between
-            // heartbeats (a ≥120 s stall): the new holder runs the same
-            // effects, so running them here too would copy to the channel a
-            // second time and open a second prompt. The keep-alive release is
-            // skipped with them — the payload (and so its temp media) is the
-            // same one the new holder is using.
+            let outcome = send_media_or_animation(ctx, &task).await?;
             if !crate::queue::lease_still_held().await {
                 let chat = task
                     .chat_id()
@@ -542,41 +1019,40 @@ pub(crate) async fn handle_task(
                 );
                 return Ok(());
             }
-            post_send_actions(ctx, &task, message_ids).await;
+            post_send_actions(ctx, &task, outcome).await;
             settle_task(ctx, &task, Settled::Sent).await;
             Ok(())
         }
-        Task::ForwardMessages {
-            from_chat_id,
-            to_chat_id,
-            ref message_ids,
-            ..
-        } => {
-            // The copy *is* the side effect here, so it is the thing to gate:
-            // a re-leased row is already being copied by its new holder.
+        Task::ForwardMessages { to_chat_id, .. }
+        | Task::ForwardMedia { to_chat_id, .. }
+        | Task::ForwardOriginals { to_chat_id, .. } => {
+            // The forward *is* the side effect here, so gate on lease ownership
+            // to prevent duplicate posts on re-lease.
             if !crate::queue::lease_still_held().await {
                 log::warn!(
-                    "queue: row re-leased before the forward chat={from_chat_id} channel={to_chat_id}; leaving it to the new holder"
+                    "queue: row re-leased before the forward channel={to_chat_id}; leaving it to the new holder"
                 );
                 return Ok(());
             }
-            let count = message_ids.len();
-            forward_messages(ctx, &task)
+            execute_forward_task(ctx, &task)
                 .await
                 .map_err(QueueError::from)?;
-            log::info!(
-                "forwarded {count} message(s) via retry chat={from_chat_id} channel={to_chat_id}"
-            );
+            log::info!("forwarded task via retry channel={to_chat_id}");
             Ok(())
         }
     }
 }
 
-async fn send_media_or_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
+async fn send_media_or_animation(
+    ctx: &AppContext<'_>,
+    task: &Task,
+) -> Result<SendOutcome, SendError> {
     match task {
         Task::SendMediaSequence { .. } => send_media_sequence(ctx, task).await,
         Task::SendAnimation { .. } => send_animation(ctx, task).await,
-        Task::ForwardMessages { .. } => unreachable!(),
+        Task::ForwardMessages { .. }
+        | Task::ForwardMedia { .. }
+        | Task::ForwardOriginals { .. } => unreachable!(),
     }
 }
 
@@ -673,6 +1149,14 @@ mod tests {
     use teloxide::types::Seconds;
     use teloxide::{ApiError, RequestError};
 
+    fn outcome_ids(ids: Vec<i64>) -> SendOutcome {
+        SendOutcome {
+            message_ids: ids,
+            sent_items: Vec::new(),
+            rendered_caption: String::new(),
+        }
+    }
+
     fn sent_task(forward_channel_id: Option<i64>, notify: bool) -> Task {
         let mut meta = default_meta("cap");
         meta.forward_channel_id = forward_channel_id;
@@ -683,73 +1167,85 @@ mod tests {
             media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         }
     }
 
     #[test]
-    fn edit_markup_lists_templates_sorted_then_confirm() {
-        let templates: HashMap<String, String> = ["z", "a", "m", "q", "b", "y"]
-            .into_iter()
-            .map(|name| (name.to_string(), "[]".to_string()))
-            .collect();
-        let labels: Vec<String> = build_edit_markup(Locale::En, &templates)
+    fn edit_card_lists_templates_sorted_and_paginates_compactly() {
+        let mut chat = ChatData {
+            template: ["z", "a", "m", "q", "b", "y"]
+                .into_iter()
+                .map(|name| (name.to_string(), "[]".to_string()))
+                .collect(),
+            ..ChatData::default()
+        };
+        let edit = EditMessage::default();
+        let (_, kb) = render_edit_card(Locale::En, Duration::from_secs(3600), &chat, &edit);
+        let template_labels: Vec<String> = kb
             .inline_keyboard
             .iter()
             .flatten()
+            .filter(|b| {
+                matches!(&b.kind, teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d.starts_with(CALLBACK_TEMPLATE_PREFIX))
+            })
             .map(|button| button.text.clone())
             .collect();
-        assert_eq!(
-            labels,
-            ["a", "b", "m", "q", "y", "z", "↩️ Confirm", "🛑 Skip"]
-        );
-    }
+        assert_eq!(template_labels, ["a", "b", "m", "q", "y", "z"]);
 
-    #[test]
-    fn edit_markup_folds_and_caps_the_template_buttons() {
-        let templates: HashMap<String, String> = (0..200)
+        // 200 templates paginate to TEMPLATES_PER_PAGE per page with pager row, well below 100 buttons.
+        chat.template = (0..200)
             .map(|i| (format!("t{i:03}"), "[]".to_string()))
             .collect();
-        let keyboard = build_edit_markup(Locale::En, &templates);
+        let (_, keyboard) = render_edit_card(Locale::En, Duration::from_secs(3600), &chat, &edit);
         let buttons: usize = keyboard.inline_keyboard.iter().map(Vec::len).sum();
         assert!(
             buttons <= 100,
             "a keyboard Telegram rejects would lose the prompt: {buttons}"
         );
-        assert_eq!(
-            buttons,
-            MAX_TEMPLATE_BUTTONS + 2,
-            "the cap plus the confirm/skip pair"
-        );
-        assert_eq!(keyboard.inline_keyboard[0].len(), 3);
+        let tpl_buttons = keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| {
+                matches!(&b.kind, teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d.starts_with(CALLBACK_TEMPLATE_PREFIX))
+            })
+            .count();
+        assert_eq!(tpl_buttons, TEMPLATES_PER_PAGE);
         assert_eq!(keyboard.inline_keyboard.last().unwrap().len(), 2);
-        assert_eq!(templates.len().saturating_sub(MAX_TEMPLATE_BUTTONS), 140);
-        let few: HashMap<String, String> = (0..4)
-            .map(|i| (format!("t{i}"), "[]".to_string()))
-            .collect();
-        assert_eq!(few.len().saturating_sub(MAX_TEMPLATE_BUTTONS), 0);
-        assert_eq!(
-            build_edit_markup(Locale::En, &few)
-                .inline_keyboard
-                .iter()
-                .map(Vec::len)
-                .sum::<usize>(),
-            6
-        );
     }
 
     #[test]
-    fn edit_markup_omits_names_that_exceed_callback_data() {
-        let allowed: HashMap<String, String> =
-            [("x".repeat(55), "[]".to_string())].into_iter().collect();
-        let allowed_markup = build_edit_markup(Locale::En, &allowed);
-        assert_eq!(allowed_markup.inline_keyboard.len(), 2);
-        assert_eq!(allowed_markup.inline_keyboard[0].len(), 1);
+    fn edit_card_omits_template_names_that_exceed_callback_data() {
+        let mut chat = ChatData {
+            template: [("x".repeat(55), "[]".to_string())].into_iter().collect(),
+            ..ChatData::default()
+        };
+        let edit = EditMessage::default();
+        let (_, allowed_markup) =
+            render_edit_card(Locale::En, Duration::from_secs(3600), &chat, &edit);
+        let allowed_tpls = allowed_markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| {
+                matches!(&b.kind, teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d.starts_with(CALLBACK_TEMPLATE_PREFIX))
+            })
+            .count();
+        assert_eq!(allowed_tpls, 1);
 
-        let too_long: HashMap<String, String> =
-            [("x".repeat(56), "[]".to_string())].into_iter().collect();
-        let rejected_markup = build_edit_markup(Locale::En, &too_long);
-        assert_eq!(rejected_markup.inline_keyboard.len(), 1);
-        assert_eq!(rejected_markup.inline_keyboard[0].len(), 2);
+        chat.template = [("x".repeat(56), "[]".to_string())].into_iter().collect();
+        let (_, rejected_markup) =
+            render_edit_card(Locale::En, Duration::from_secs(3600), &chat, &edit);
+        let rejected_tpls = rejected_markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| {
+                matches!(&b.kind, teloxide::types::InlineKeyboardButtonKind::CallbackData(d) if d.starts_with(CALLBACK_TEMPLATE_PREFIX))
+            })
+            .count();
+        assert_eq!(rejected_tpls, 0);
     }
 
     #[test]
@@ -839,7 +1335,7 @@ mod tests {
             meta.edit_before_forward = true;
         }
 
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
+        post_send_actions(&ctx, &task, outcome_ids(vec![10, 11])).await;
 
         assert_eq!(sender.calls(), vec!["send_message"]);
         let prompt_text = sender.messages().first().cloned().unwrap_or_default();
@@ -862,7 +1358,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let task = sent_task(Some(2), false);
 
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
+        post_send_actions(&ctx, &task, outcome_ids(vec![10, 11])).await;
 
         assert_eq!(sender.calls(), vec!["copy_messages"]);
         assert_eq!(stores.queued_tasks().await, 0);
@@ -877,7 +1373,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let task = sent_task(Some(2), false);
 
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
+        post_send_actions(&ctx, &task, outcome_ids(vec![10, 11])).await;
 
         assert_eq!(sender.calls(), vec!["copy_messages"]);
         assert_eq!(stores.queued_tasks().await, 1, "forward retry not queued");
@@ -950,7 +1446,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let task = sent_task(Some(2), true);
 
-        post_send_actions(&ctx, &task, vec![10, 11]).await;
+        post_send_actions(&ctx, &task, outcome_ids(vec![10, 11])).await;
 
         assert_eq!(sender.calls(), vec!["copy_messages", "send_message"]);
         assert_eq!(stores.queued_tasks().await, 0);
@@ -1027,6 +1523,7 @@ mod tests {
             media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         };
         let sent_media = vec![CachedMedia::new(
             CachedMediaKind::Photo,
@@ -1123,14 +1620,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_send_edit_prompt_reports_hidden_templates_persist_rollback_and_open_failure() {
-        // 1. Over MAX_TEMPLATE_BUTTONS adds the hidden-templates notice line.
+    async fn post_send_edit_prompt_paginates_templates_rolls_back_and_handles_open_failure() {
+        // 1. Over TEMPLATES_PER_PAGE shows pager buttons in the keyboard.
         let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
         stores
             .chat_store()
             .update(1, |data| {
-                for i in 0..(MAX_TEMPLATE_BUTTONS + 3) {
+                for i in 0..(TEMPLATES_PER_PAGE + 3) {
                     data.template.insert(format!("t{i:03}"), "[]".into());
                 }
             })
@@ -1141,11 +1638,15 @@ mod tests {
         if let Task::SendMediaSequence { meta, .. } = &mut task {
             meta.edit_before_forward = true;
         }
-        post_send_actions(&ctx, &task, vec![10]).await;
+        post_send_actions(&ctx, &task, outcome_ids(vec![10])).await;
+        let markup = sender.markups()[0].clone().expect("keyboard attached");
         assert!(
-            sender.messages()[0].contains("3 more template"),
-            "{:?}",
-            sender.messages()
+            markup
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .any(|b| b.text == "1/2"),
+            "{markup:?}"
         );
 
         // 2. When persisting the prompt record fails, the bot deletes the sent
@@ -1167,7 +1668,7 @@ mod tests {
             .unwrap();
         let rollback_sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
         let rollback_ctx = stores.ctx(&rollback_sender);
-        post_send_actions(&rollback_ctx, &rollback_task, vec![10]).await;
+        post_send_actions(&rollback_ctx, &rollback_task, outcome_ids(vec![10])).await;
         assert_eq!(
             rollback_sender.calls(),
             vec!["send_message", "delete_message", "send_message"]
@@ -1183,7 +1684,7 @@ mod tests {
             RequestError::Api(ApiError::Unknown("Bad Request: message not found".into()))
         });
         let open_ctx = stores.ctx(&open_fail);
-        post_send_actions(&open_ctx, &task, vec![10]).await;
+        post_send_actions(&open_ctx, &task, outcome_ids(vec![10])).await;
         assert_eq!(open_fail.calls(), vec!["send_message", "send_message"]);
         assert!(
             open_fail.messages()[1].contains("Could not open"),
@@ -1255,5 +1756,116 @@ mod tests {
             "{:?}",
             sender.messages()
         );
+    }
+
+    #[test]
+    fn build_forward_task_selects_copy_media_or_originals_by_options() {
+        let target = ForwardTarget {
+            chat_id: -1009,
+            thread_id: Some(77),
+            title: Some("Art".into()),
+        };
+        let photo = SentMediaItem {
+            message_id: 10,
+            kind: CachedMediaKind::Photo,
+            file_id: "AgAC-p1".into(),
+            source_url: "https://i.pximg.net/img-original/1_p0.png".into(),
+            fallback_url: Some("https://i.pximg.net/img-master/1_p0.jpg".into()),
+            is_document: false,
+        };
+        let video = SentMediaItem {
+            message_id: 11,
+            kind: CachedMediaKind::Video,
+            file_id: "BAAC-v1".into(),
+            source_url: "https://video.twimg.com/v.mp4".into(),
+            fallback_url: None,
+            is_document: false,
+        };
+        let base_edit = EditMessage {
+            url: "https://www.pixiv.net/artworks/1".into(),
+            chat_id: 1,
+            forward_message_ids: vec![10],
+            original_caption: "orig".into(),
+            current_caption: "edited".into(),
+            original_sensitive: false,
+            silent: true,
+            sent_items: vec![photo.clone()],
+            ..EditMessage::default()
+        };
+
+        // 1. Default Off + unchanged spoiler → fast copyMessages with thread_id + silent.
+        let t1 = build_forward_task_from_edit(&target, &base_edit, Some(1), Some(2), Locale::En);
+        assert!(matches!(
+            t1,
+            Task::ForwardMessages {
+                to_chat_id: -1009,
+                thread_id: Some(77),
+                disable_notification: true,
+                originals_after: None,
+                ..
+            }
+        ));
+
+        // 2. Attach + unchanged spoiler → copyMessages with originals_after populated.
+        let mut attach_edit = base_edit.clone();
+        attach_edit.original_file_mode = OriginalFileMode::Attach;
+        let t2 = build_forward_task_from_edit(&target, &attach_edit, Some(1), Some(2), Locale::En);
+        assert!(matches!(
+            t2,
+            Task::ForwardMessages {
+                originals_after: Some(ref items),
+                ..
+            } if items.len() == 1 && items[0].url == photo.source_url
+        ));
+
+        // 3. Replace on pure photo post → ForwardOriginals carrying edited caption.
+        let mut replace_edit = base_edit.clone();
+        replace_edit.original_file_mode = OriginalFileMode::Replace;
+        let t3 = build_forward_task_from_edit(&target, &replace_edit, Some(1), Some(2), Locale::En);
+        assert!(matches!(
+            t3,
+            Task::ForwardOriginals {
+                to_chat_id: -1009,
+                thread_id: Some(77),
+                disable_notification: true,
+                caption: Some(ref cap),
+                ref items,
+                ..
+            } if cap == "edited" && items.len() == 1
+        ));
+
+        // 4. Replace on mixed photo + video post → ForwardMedia for video + originals_after for photo.
+        let mut mixed_edit = replace_edit.clone();
+        mixed_edit.sent_items = vec![photo.clone(), video];
+        let t4 = build_forward_task_from_edit(&target, &mixed_edit, Some(1), Some(2), Locale::En);
+        assert!(matches!(
+            t4,
+            Task::ForwardMedia {
+                ref media_batches,
+                originals_after: Some(ref origs),
+                ..
+            } if media_batches.len() == 1 && media_batches[0].len() == 1 && origs.len() == 1
+        ));
+
+        // 5. Spoiler toggled → ForwardMedia by file_id with has_spoiler = true.
+        let mut spoiler_edit = base_edit;
+        spoiler_edit.spoiler_override = Some(true);
+        let t5 = build_forward_task_from_edit(&target, &spoiler_edit, Some(1), Some(2), Locale::En);
+        assert!(matches!(
+            t5,
+            Task::ForwardMedia {
+                ref caption,
+                ref media_batches,
+                ..
+            } if caption == "edited"
+                && matches!(
+                    media_batches[0][0],
+                    MediaItemPayload::Photo {
+                        media: MediaRef::FileId(ref id),
+                        has_spoiler: true,
+                        ..
+                    } if id == "AgAC-p1"
+                )
+        ));
     }
 }

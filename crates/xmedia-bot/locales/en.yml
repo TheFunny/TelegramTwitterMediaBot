@@ -12,8 +12,10 @@ commands:
   start: "Get started"
   help: "Show command help"
   language: "Set chat language (auto to detect)"
-  set_forward_channel: "Set forward channel (@channel or ID)"
-  remove_forward_channel: "Remove forward channel"
+  set_forward_channel: "Set or add a forward target (@channel, ID, or topic link)"
+  remove_forward_channel: "Remove a forward target (optional name or 'all')"
+  set_route: "Configure auto-routing rules (default/nsfw/site)"
+  original_file: "Set original image file forwarding mode (off/attach/replace)"
   edit_before_forward: "Toggle edit-before-forward"
   set_template: "Reply with [] to save as template"
   remove_template: "Remove a saved template"
@@ -40,7 +42,10 @@ help:
   footer: |-
     Arguments
       /language [code|auto] — view or switch chat language
-      /set_forward_channel <@channel or channel id>
+      /set_forward_channel [name] <@channel, id, or topic link> [topic_id]
+      /remove_forward_channel [name|all]
+      /set_route [default|nsfw|site:<site>] <target|->
+      /original_file [off|attach|replace]
       /set_template <name> — reply to a message containing [] to save it
       /remove_template <name> — see /settings for saved names
       /set_format <site> <format> — '-' restores the built-in format
@@ -68,7 +73,11 @@ hints:
 settings:
   forward_channel_set: "Forward channel: %{id}"
   forward_channel_unset: "Forward channel: not set (use /set_forward_channel <@channel or id>)"
+  forward_targets_header: "Forward targets:"
+  default_badge: " [default]"
+  routes_header: "Auto-routing:"
   edit_before_forward: "Edit before forward: %{state}"
+  original_file_mode: "Original image files: %{mode}"
   state_on: "on"
   state_off: "off"
   language_auto: "Language: auto (fallback: %{default})"
@@ -94,26 +103,77 @@ language:
 
 forward_channel:
   set_ok: "Forward channel set."
-  usage: "Usage: /set_forward_channel <@channel or channel id>"
-  not_channel: "The given ID or username is not a channel."
-  not_admin: "You are not an administrator of that channel."
+  target_saved: "Forward target '%{name}' set to %{label}."
+  usage: "Usage: /set_forward_channel [name] <@channel, ID, or t.me topic link> [topic_id]"
+  invalid_alias: "Invalid target name (max %{max} bytes, no spaces or '|', cannot be 'all' or '-')."
+  invalid_target: "Unrecognized target. Use @channel, -100… ID, -100…/topic_id, or a t.me link."
+  max_targets: "This chat already has the maximum of %{max} forward targets."
+  not_channel: "The given ID or username is not a channel or forum supergroup."
+  not_forum: "The given group does not have Forum Topics enabled."
+  not_admin: "You are not an administrator of that channel or group."
   not_bot_admin: |-
     %{error}
-    Please add the bot as an administrator of the channel.
-  not_bot_can_post: "The bot doesn't have permission to post in that channel."
+    Please add the bot as an administrator of the channel or group.
+  not_bot_can_post: "The bot doesn't have permission to post in that channel or group."
   removed: "Forward channel removed."
+  removed_all: "All forward targets removed."
+  target_removed: "Forward target '%{name}' removed."
+  remove_specify: "Multiple forward targets are configured (%{names}). Specify a name or 'all'."
+  target_not_found: "No forward target named '%{name}'. Saved: %{names}"
   none_to_remove: "No forward channel is set."
+
+route:
+  no_targets: "No forward targets configured yet. Use /set_forward_channel first."
+  current_header: "Current auto-routing:"
+  entry_default: "default => %{target}"
+  entry_nsfw: "nsfw => %{target}"
+  entry_site: "site:%{site} => %{target}"
+  usage: "Usage: /set_route <default|nsfw|site:<site>> <target|->"
+  unknown_rule: "Unknown route rule. Use default, nsfw, or site:<site> (%{sites})."
+  default_cannot_clear: "Cannot clear the default target; switch it with /set_route default <target>."
+  default_set: "Default forward target set to '%{target}'."
+  nsfw_set: "NSFW posts will route to '%{target}'."
+  nsfw_cleared: "NSFW route cleared (will follow site/default rules)."
+  site_set: "%{site} posts will route to '%{target}'."
+  site_cleared: "%{site} route cleared."
+
+original_file:
+  mode_off: "off"
+  mode_attach: "attach"
+  mode_replace: "replace"
+  current: |-
+    Original image file mode: %{mode}.
+    Options: off (compressed preview only), attach (preview + original files), replace (original files only).
+    Use /original_file <off|attach|replace>.
+  updated: "Original image file mode set to %{mode}."
+  unknown: "Unknown mode '%{input}'. Use off, attach, or replace."
 
 edit_before_forward:
   need_channel: "Set a forward channel first with /set_forward_channel."
   disabled: "Edit-before-forward disabled."
   enabled: "Edit-before-forward enabled."
   caption_update_failed: "Could not update the caption (%{reason}). Send it again to retry."
-  prompt: "Reply to edit the caption, or tap a template, then ↩️ Confirm to forward. Expires in %{ttl}. Nothing is forwarded until you confirm."
-  hidden_templates: "(%{count} more templates not shown — /remove_template to prune.)"
+  prompt: "Reply to edit the caption, or tap a template, then Confirm to forward. Expires in %{ttl}. Nothing is forwarded until you confirm."
+  status_target: "• Target: %{target}"
+  status_target_routed: "• Target: %{target} (route: %{route})"
+  route_default: "default"
+  route_nsfw: "NSFW"
+  route_site: "site:%{site}"
+  status_caption_default: "• Caption: default"
+  status_caption_custom: "• Caption: custom"
+  status_caption_template: "• Caption: template '%{name}'"
+  status_options: "• Options: %{options}"
+  opt_spoiler: "spoiler %{state}"
+  opt_silent: "silent %{state}"
+  opt_original: "originals %{mode}"
   expired: "⌛ Expired — nothing was forwarded."
   button_confirm: "↩️ Confirm"
+  button_confirm_target: "📤 Confirm → %{target}"
   button_skip: "🛑 Skip"
+  button_spoiler: "🙈 Spoiler: %{state}"
+  button_silent: "🔕 Silent: %{state}"
+  button_original: "📎 Orig: %{mode}"
+  button_restore: "↩️ Restore caption"
   persist_failed: "Could not save the edit-before-forward prompt — nothing was forwarded."
   open_failed: "Could not open the edit-before-forward prompt — nothing was forwarded."
 
@@ -183,6 +243,13 @@ callback:
   forward_failed: "Forward failed: %{reason}"
   forward_failed_partway: "Forward failed partway: %{reason}"
   template_apply_failed: "Could not apply the template: %{reason}"
+  target_selected: "Target switched to '%{target}'."
+  already_original: "Caption is already the original one."
+  caption_restored: "Original caption restored."
+  restore_failed: "Could not restore the caption: %{reason}"
+  spoiler_toggled: "Spoiler mask: %{state}."
+  silent_toggled: "Silent forward: %{state}."
+  original_toggled: "Original image files: %{mode}."
 
 duration:
   hours: "%{n}h"

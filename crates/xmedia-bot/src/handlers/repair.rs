@@ -313,10 +313,12 @@ mod tests {
                 notify_message_id: Some(2),
                 cache_data: None,
                 locale: None,
+                ..SendMeta::default()
             },
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index,
             sent_message_ids: sent,
+            sent_items: vec![],
         }
     }
 
@@ -354,8 +356,12 @@ mod tests {
         assert!(!needs_refetch(&Task::ForwardMessages {
             from_chat_id: 1,
             to_chat_id: 2,
+            thread_id: None,
+            disable_notification: false,
             message_ids: vec![3],
             forward_offset: 0,
+            originals_after: None,
+            source_url: None,
             notify_chat_id: None,
             notify_message_id: None,
             locale: None,
@@ -377,6 +383,7 @@ mod tests {
                 media_batches,
                 batch_index,
                 sent_message_ids,
+                ..
             } => {
                 // Same delivery: chat, reply, forward/edit settings, notify.
                 assert_eq!((meta.chat_id, meta.reply_to_message_id), (1, 2));
@@ -465,6 +472,7 @@ mod tests {
                 media_batches,
                 batch_index,
                 sent_message_ids,
+                ..
             } => {
                 let media: Vec<&str> = media_batches
                     .iter()
@@ -593,6 +601,7 @@ mod tests {
                 notify_message_id: Some(2),
                 cache_data: None,
                 locale: None,
+                ..SendMeta::default()
             },
             animation: MediaItemPayload::Animation {
                 media: MediaRef::Source("/missing-anim.mp4".into()),

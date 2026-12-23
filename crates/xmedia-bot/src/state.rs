@@ -4,6 +4,7 @@
 
 use crate::db::unix_now;
 use crate::i18n::Locale;
+use crate::link_cache::CachedMediaKind;
 use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -11,14 +12,128 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Default alias assigned when a chat configures a single unnamed forward
+/// target or migrates from legacy `forward_channel_id`.
+pub const DEFAULT_TARGET_NAME: &str = "default";
+
+/// How lossless original image files are delivered when forwarding.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalFileMode {
+    /// Send standard compressed media previews only (default).
+    #[default]
+    Off,
+    /// Send standard previews followed by lossless original files as documents.
+    Attach,
+    /// Send lossless original files as documents in place of photo previews.
+    Replace,
+}
+
+impl OriginalFileMode {
+    /// Cycles through the three edit-card states: Off → Attach → Replace → Off.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Attach,
+            Self::Attach => Self::Replace,
+            Self::Replace => Self::Off,
+        }
+    }
+
+    pub fn parse_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Some(Self::Off),
+            "attach" | "both" => Some(Self::Attach),
+            "replace" | "only" | "document" | "doc" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// A named forwarding destination: either a Telegram channel or a supergroup
+/// Forum Topic (`thread_id`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ForwardTarget {
+    pub chat_id: i64,
+    /// Supergroup forum topic id (`None` for channels or the General topic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<i32>,
+    /// Cached display title of the channel/group for UI rendering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl ForwardTarget {
+    /// Human-readable label: cached title if present, otherwise numeric chat
+    /// id, with `#<thread_id>` appended for non-General forum topics.
+    pub fn display_label(&self) -> String {
+        let base = self
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.chat_id.to_string());
+        match self.thread_id {
+            Some(tid) => format!("{base} #{tid}"),
+            None => base,
+        }
+    }
+}
+
+/// Auto-routing rules mapping posts to named [`ForwardTarget`]s.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct ForwardRouting {
+    /// Fallback target alias when no specific rule matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<String>,
+    /// Target alias for posts marked sensitive / NSFW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsfw_target: Option<String>,
+    /// Per-site target alias overrides (`site_id` -> target alias).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub site_targets: HashMap<String, String>,
+}
+
+/// Which routing rule selected a forward target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteMatch {
+    Nsfw,
+    Site(String),
+    Default,
+}
+
+impl RouteMatch {
+    pub fn code(&self) -> String {
+        match self {
+            Self::Nsfw => "nsfw".to_string(),
+            Self::Site(site) => format!("site:{site}"),
+            Self::Default => "default".to_string(),
+        }
+    }
+}
+
 /// Durable per-chat configuration persisted in `chat_state.payload`.
 /// Ephemeral edit-before-forward prompts live separately in `edit_messages`
 /// and are managed through dedicated [`ChatStore`] methods so ordinary
 /// settings reads/writes never clone or diff prompt maps.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct ChatData {
+    /// Legacy single forward channel id; kept in sync with the default target's
+    /// `chat_id` for seamless backward compatibility with older rows and tests.
+    #[serde(default)]
     pub forward_channel_id: Option<i64>,
+    /// Named forward targets (channels and supergroup forum topics).
+    #[serde(default)]
+    pub forward_targets: HashMap<String, ForwardTarget>,
+    /// Routing rules selecting a named target by sensitivity, site, or default.
+    #[serde(default)]
+    pub routing: ForwardRouting,
     pub edit_before_forward: bool,
+    /// Chat-wide default for silent forwarding (`disable_notification`).
+    #[serde(default)]
+    pub silent_forward: bool,
+    /// Chat-wide default for lossless original file forwarding.
+    #[serde(default)]
+    pub original_file_mode: OriginalFileMode,
     /// name -> HTML template containing "[]"
     pub template: HashMap<String, String>,
     /// site name (twitter/bsky/misskey/pixiv/bilibili) -> user-supplied caption format
@@ -38,9 +153,190 @@ impl ChatData {
         self.message_format.get(site).cloned().unwrap_or_default()
     }
 
+    /// True when at least one forwarding target is configured (including legacy
+    /// `forward_channel_id`).
+    pub fn has_forward_targets(&self) -> bool {
+        !self.forward_targets.is_empty() || self.forward_channel_id.is_some()
+    }
+
+    /// Migrates a legacy `forward_channel_id` into `forward_targets["default"]`
+    /// before performing target/routing mutations.
+    pub fn normalize_legacy_forward(&mut self) {
+        if self.forward_targets.is_empty()
+            && let Some(channel_id) = self.forward_channel_id
+        {
+            self.forward_targets.insert(
+                DEFAULT_TARGET_NAME.to_string(),
+                ForwardTarget {
+                    chat_id: channel_id,
+                    thread_id: None,
+                    title: None,
+                },
+            );
+            if self.routing.default_target.is_none() {
+                self.routing.default_target = Some(DEFAULT_TARGET_NAME.to_string());
+            }
+        }
+        self.sync_legacy_forward_id();
+    }
+
+    fn sync_legacy_forward_id(&mut self) {
+        self.forward_channel_id = self
+            .default_target_name()
+            .and_then(|name| self.forward_targets.get(&name))
+            .map(|t| t.chat_id);
+    }
+
+    /// All configured forward targets, sorted alphabetically by alias,
+    /// transparently including a legacy `forward_channel_id` as `"default"`.
+    pub fn resolved_targets(&self) -> Vec<(String, ForwardTarget)> {
+        if self.forward_targets.is_empty() {
+            return match self.forward_channel_id {
+                Some(chat_id) => vec![(
+                    DEFAULT_TARGET_NAME.to_string(),
+                    ForwardTarget {
+                        chat_id,
+                        thread_id: None,
+                        title: None,
+                    },
+                )],
+                None => Vec::new(),
+            };
+        }
+        let mut entries: Vec<(String, ForwardTarget)> = self
+            .forward_targets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries
+    }
+
+    /// Looks up a target by alias, including the legacy `"default"` fallback.
+    pub fn get_target(&self, name: &str) -> Option<ForwardTarget> {
+        if let Some(target) = self.forward_targets.get(name) {
+            return Some(target.clone());
+        }
+        if self.forward_targets.is_empty() && name == DEFAULT_TARGET_NAME {
+            return self.forward_channel_id.map(|chat_id| ForwardTarget {
+                chat_id,
+                thread_id: None,
+                title: None,
+            });
+        }
+        None
+    }
+
+    /// Effective default target alias: `routing.default_target` if valid, else
+    /// `"default"` if present, else the first target alphabetically.
+    pub fn default_target_name(&self) -> Option<String> {
+        if self.forward_targets.is_empty() {
+            return self
+                .forward_channel_id
+                .map(|_| DEFAULT_TARGET_NAME.to_string());
+        }
+        if let Some(name) = &self.routing.default_target
+            && self.forward_targets.contains_key(name)
+        {
+            return Some(name.clone());
+        }
+        if self.forward_targets.contains_key(DEFAULT_TARGET_NAME) {
+            return Some(DEFAULT_TARGET_NAME.to_string());
+        }
+        self.forward_targets.keys().min().cloned()
+    }
+
+    /// Resolves the forwarding target for a post according to routing priority:
+    /// `nsfw_target` (when `sensitive`) > `site_targets[site_id]` > `default_target`.
+    pub fn resolve_route(
+        &self,
+        site_id: &str,
+        sensitive: bool,
+    ) -> Option<(String, ForwardTarget, RouteMatch)> {
+        if sensitive
+            && let Some(name) = &self.routing.nsfw_target
+            && let Some(target) = self.get_target(name)
+        {
+            return Some((name.clone(), target, RouteMatch::Nsfw));
+        }
+        if !site_id.is_empty()
+            && let Some(name) = self.routing.site_targets.get(site_id)
+            && let Some(target) = self.get_target(name)
+        {
+            return Some((name.clone(), target, RouteMatch::Site(site_id.to_string())));
+        }
+        let name = self.default_target_name()?;
+        let target = self.get_target(&name)?;
+        Some((name, target, RouteMatch::Default))
+    }
+
+    /// Inserts or updates a named forward target. Sets it as default if no
+    /// valid default exists yet.
+    pub fn upsert_target(&mut self, name: String, target: ForwardTarget) {
+        self.normalize_legacy_forward();
+        self.forward_targets.insert(name.clone(), target);
+        let default_missing = self
+            .routing
+            .default_target
+            .as_ref()
+            .is_none_or(|d| !self.forward_targets.contains_key(d));
+        if default_missing {
+            self.routing.default_target = Some(name);
+        }
+        self.sync_legacy_forward_id();
+    }
+
+    /// Removes one named forward target and cleans up any routing rules
+    /// referencing it. Returns true if the target existed.
+    pub fn remove_target(&mut self, name: &str) -> bool {
+        self.normalize_legacy_forward();
+        if self.forward_targets.remove(name).is_none() {
+            return false;
+        }
+        if self.routing.default_target.as_deref() == Some(name) {
+            self.routing.default_target = self.default_target_name();
+        }
+        if self.routing.nsfw_target.as_deref() == Some(name) {
+            self.routing.nsfw_target = None;
+        }
+        self.routing.site_targets.retain(|_, target| target != name);
+        if self.forward_targets.is_empty() {
+            self.edit_before_forward = false;
+        }
+        self.sync_legacy_forward_id();
+        true
+    }
+
+    /// Removes all forward targets and routing rules, disabling
+    /// `edit_before_forward`.
+    pub fn clear_all_targets(&mut self) {
+        self.forward_targets.clear();
+        self.routing = ForwardRouting::default();
+        self.forward_channel_id = None;
+        self.edit_before_forward = false;
+    }
+
     fn serialize(&self) -> String {
         serde_json::to_string(self).expect("chat state serializes")
     }
+}
+
+/// Snapshot of a single media message delivered to the private chat, stored on
+/// [`EditMessage`] so spoiler-override forwarding can re-send by Telegram
+/// `file_id` and original-file forwarding can stream source originals.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SentMediaItem {
+    pub message_id: i64,
+    pub kind: CachedMediaKind,
+    pub file_id: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+    /// True when this item was sent via `sendDocument` (e.g. >20:1 tall photo),
+    /// which Telegram does not support `has_spoiler` on.
+    #[serde(default)]
+    pub is_document: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -55,12 +351,71 @@ pub struct EditMessage {
     /// when rewriting the expired prompt text.
     #[serde(default)]
     pub locale: Option<Locale>,
+    /// Site identifier (`twitter` / `pixiv` / …) for route display.
+    #[serde(default)]
+    pub site_id: String,
+    /// Currently selected named forward target alias on the edit card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    /// Auto-routing match code (`"default"` / `"nsfw"` / `"site:pixiv"`),
+    /// cleared once the user manually switches targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reason: Option<String>,
+    /// Final rendered HTML caption originally attached to the first message.
+    #[serde(default)]
+    pub original_caption: String,
+    /// Current HTML caption after any template application or reply edit.
+    #[serde(default)]
+    pub current_caption: String,
+    /// Spoiler flag originally sent to the private chat.
+    #[serde(default)]
+    pub original_sensitive: bool,
+    /// Optional user toggle overriding `original_sensitive` when forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoiler_override: Option<bool>,
+    /// Whether to forward silently (`disable_notification`).
+    #[serde(default)]
+    pub silent: bool,
+    /// Per-post lossless original file forwarding mode (3-state toggle).
+    #[serde(default)]
+    pub original_file_mode: OriginalFileMode,
+    /// Captured media items from the initial send (for spoiler override resend
+    /// and original document downloads).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_items: Vec<SentMediaItem>,
+    /// Current template keyboard page (0-indexed).
+    #[serde(default)]
+    pub template_page: usize,
 }
 
 impl EditMessage {
     /// True when this prompt has passed its TTL at `now` (unix seconds).
     pub fn is_expired(&self, now: i64, ttl: Duration) -> bool {
         self.created_at + ttl.as_secs() as i64 <= now
+    }
+
+    pub fn effective_spoiler(&self) -> bool {
+        self.spoiler_override.unwrap_or(self.original_sensitive)
+    }
+
+    pub fn spoiler_changed(&self) -> bool {
+        self.effective_spoiler() != self.original_sensitive
+    }
+
+    /// True when at least one sent item can carry a spoiler toggle via
+    /// `file_id` resend.
+    pub fn has_spoilerable_media(&self) -> bool {
+        self.sent_items
+            .iter()
+            .any(|item| !item.is_document && !item.file_id.is_empty())
+    }
+
+    /// True when at least one sent item is a remote photo with an original URL
+    /// suitable for lossless document forwarding.
+    pub fn has_original_photos(&self) -> bool {
+        self.sent_items.iter().any(|item| {
+            item.kind == CachedMediaKind::Photo && crate::send::is_http_url(&item.source_url)
+        })
     }
 }
 
@@ -428,23 +783,41 @@ impl ChatStore {
     }
 
     /// Updates a single edit prompt's selected template name in O(1).
+    #[cfg(test)]
     pub async fn set_edit_message_template(
         &self,
         chat_id: i64,
         prompt_id: i64,
         template: String,
     ) -> Result<bool, ()> {
+        let (_, _, saved) = self
+            .update_edit_message(chat_id, prompt_id, |_, edit| {
+                edit.template = template;
+            })
+            .await?;
+        Ok(saved)
+    }
+
+    /// Atomically mutates one live edit-before-forward prompt row in O(1)
+    /// without cloning or rewriting `chat_state` or sibling prompts. Returns
+    /// `(settings, Option<(updated_edit, closure_result)>, persisted)`.
+    pub async fn update_edit_message<R>(
+        &self,
+        chat_id: i64,
+        prompt_id: i64,
+        f: impl FnOnce(&ChatData, &mut EditMessage) -> R,
+    ) -> Result<(ChatData, Option<(EditMessage, R)>, bool), ()> {
         let lock = self.lock_for(chat_id);
         let _guard = lock.lock().await;
         let mut entry = self.load_locked(chat_id).await?;
         let Some(existing) = entry.edit_messages.get(&prompt_id) else {
-            return Ok(true);
+            return Ok((entry.settings, None, true));
         };
-        if existing.template == template {
-            return Ok(true);
-        }
         let mut updated = existing.clone();
-        updated.template = template;
+        let result = f(&entry.settings, &mut updated);
+        if &updated == existing {
+            return Ok((entry.settings, Some((updated, result)), true));
+        }
         let json = serde_json::to_string(&updated).expect("edit entry serializes");
         let saved = self
             .persist_diff(
@@ -454,11 +827,12 @@ impl ChatStore {
                 Vec::new(),
             )
             .await;
+        let settings = entry.settings.clone();
         if saved {
-            entry.edit_messages.insert(prompt_id, updated);
+            entry.edit_messages.insert(prompt_id, updated.clone());
             self.cache.lock().insert(chat_id, entry);
         }
-        Ok(saved)
+        Ok((settings, Some((updated, result)), saved))
     }
 
     /// Removes edit-before-forward records whose `created_at + ttl` is in the
@@ -610,9 +984,7 @@ mod tests {
                             url: format!("https://x.com/u/status/{i}"),
                             chat_id: 1001,
                             forward_message_ids: vec![i],
-                            template: String::new(),
-                            created_at: 0,
-                            locale: None,
+                            ..EditMessage::default()
                         },
                     )
                     .await
@@ -635,9 +1007,8 @@ mod tests {
             url: "https://x.com/u/status/1".into(),
             chat_id,
             forward_message_ids: vec![9],
-            template: String::new(),
             created_at,
-            locale: None,
+            ..EditMessage::default()
         }
     }
 
@@ -1028,5 +1399,99 @@ mod tests {
         // Dropped chat_state table makes try_get return Err(()).
         raw.execute_batch("DROP TABLE chat_state").unwrap();
         assert!(store2.try_get(99).await.is_err());
+    }
+
+    #[test]
+    fn legacy_forward_channel_migrates_and_routes_by_priority() {
+        let legacy: ChatData = serde_json::from_str(
+            r#"{"forward_channel_id":-1001,"edit_before_forward":true,"template":{},"message_format":{}}"#,
+        )
+        .unwrap();
+        assert!(legacy.has_forward_targets());
+        assert_eq!(legacy.default_target_name().as_deref(), Some("default"));
+        assert_eq!(
+            legacy.resolve_route("twitter", false),
+            Some((
+                "default".into(),
+                ForwardTarget {
+                    chat_id: -1001,
+                    thread_id: None,
+                    title: None
+                },
+                RouteMatch::Default
+            ))
+        );
+
+        let mut data = legacy;
+        data.upsert_target(
+            "r18".into(),
+            ForwardTarget {
+                chat_id: -1002,
+                thread_id: None,
+                title: Some("NSFW".into()),
+            },
+        );
+        data.upsert_target(
+            "art".into(),
+            ForwardTarget {
+                chat_id: -1003,
+                thread_id: Some(42),
+                title: Some("Art Group".into()),
+            },
+        );
+        data.routing.nsfw_target = Some("r18".into());
+        data.routing
+            .site_targets
+            .insert("pixiv".into(), "art".into());
+
+        // Priority: NSFW > site > default.
+        assert_eq!(
+            data.resolve_route("pixiv", true).map(|(n, _, m)| (n, m)),
+            Some(("r18".into(), RouteMatch::Nsfw))
+        );
+        assert_eq!(
+            data.resolve_route("pixiv", false)
+                .map(|(n, t, m)| (n, t.thread_id, m)),
+            Some(("art".into(), Some(42), RouteMatch::Site("pixiv".into())))
+        );
+        assert_eq!(
+            data.resolve_route("twitter", false).map(|(n, _, m)| (n, m)),
+            Some(("default".into(), RouteMatch::Default))
+        );
+
+        // Removing a referenced target cleans up routing rules and falls back cleanly.
+        assert!(data.remove_target("r18"));
+        assert_eq!(data.routing.nsfw_target, None);
+        assert_eq!(
+            data.resolve_route("pixiv", true).map(|(n, _, m)| (n, m)),
+            Some(("art".into(), RouteMatch::Site("pixiv".into())))
+        );
+        assert!(data.remove_target("default"));
+        assert_eq!(data.default_target_name().as_deref(), Some("art"));
+        assert_eq!(data.forward_channel_id, Some(-1003));
+        assert!(data.remove_target("art"));
+        assert!(!data.has_forward_targets());
+        assert!(!data.edit_before_forward);
+        assert_eq!(data.forward_channel_id, None);
+    }
+
+    #[test]
+    fn original_file_mode_cycles_and_parses() {
+        assert_eq!(OriginalFileMode::Off.next(), OriginalFileMode::Attach);
+        assert_eq!(OriginalFileMode::Attach.next(), OriginalFileMode::Replace);
+        assert_eq!(OriginalFileMode::Replace.next(), OriginalFileMode::Off);
+        assert_eq!(
+            OriginalFileMode::parse_code("off"),
+            Some(OriginalFileMode::Off)
+        );
+        assert_eq!(
+            OriginalFileMode::parse_code("attach"),
+            Some(OriginalFileMode::Attach)
+        );
+        assert_eq!(
+            OriginalFileMode::parse_code("replace"),
+            Some(OriginalFileMode::Replace)
+        );
+        assert_eq!(OriginalFileMode::parse_code("invalid"), None);
     }
 }

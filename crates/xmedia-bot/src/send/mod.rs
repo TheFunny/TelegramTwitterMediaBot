@@ -16,6 +16,8 @@ use crate::ctx::AppContext;
 use crate::handlers::log_key;
 use crate::i18n::Locale;
 use crate::link_cache::{CachedMedia, CachedMediaKind, CachedPost};
+use crate::media_sender::ForwardOptions;
+use crate::state::{ForwardTarget, OriginalFileMode, SentMediaItem};
 pub(crate) use error::classify_to_send_error;
 pub use error::{
     Classification, SendError, classify_request_error, is_media_fetch_failure, is_size_error,
@@ -28,14 +30,20 @@ use std::sync::LazyLock;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InputMedia, MessageId};
-use upload::{PreparedItem, PreparedMedia, prepare_upload_item, send_batch_via_upload};
+use upload::{
+    PreparedItem, PreparedMedia, forward_originals_batch, prepare_upload_item,
+    send_batch_via_upload,
+};
 
 // The crate-facing API of this module lives in its submodules; re-export the
 // parts other modules use so call sites stay `send::x`.
 pub(crate) use post_send::{
-    CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, KeepAliveRegistry,
-    MAX_CALLBACK_DATA_BYTES, Settled, dead_letter_notify, edit_prompt_expired_text, enqueue_retry,
-    handle_task, notify_failure, post_send_actions, settle_task,
+    CALLBACK_ACTION_ORIGINAL, CALLBACK_ACTION_RESTORE, CALLBACK_ACTION_SILENT,
+    CALLBACK_ACTION_SPOILER, CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TARGET_PREFIX,
+    CALLBACK_TEMPLATE_PAGE_PREFIX, CALLBACK_TEMPLATE_PREFIX, KeepAliveRegistry,
+    MAX_CALLBACK_DATA_BYTES, Settled, build_forward_task_from_edit, dead_letter_notify,
+    edit_prompt_expired_text, enqueue_retry, handle_task, notify_failure, post_send_actions,
+    render_edit_card, settle_task,
 };
 
 /// Total HTTP timeout for Bot API send/upload calls (`sendMediaGroup`,
@@ -111,6 +119,11 @@ pub enum MediaItemPayload {
         media: MediaRef,
         has_spoiler: bool,
     },
+    /// Document payload used when re-sending an item that Telegram delivered as
+    /// a document (e.g. >20:1 tall image) during spoiler-override forwarding.
+    Document {
+        media: MediaRef,
+    },
 }
 
 impl MediaItemPayload {
@@ -119,7 +132,8 @@ impl MediaItemPayload {
         match self {
             MediaItemPayload::Photo { media, .. }
             | MediaItemPayload::Video { media, .. }
-            | MediaItemPayload::Animation { media, .. } => media,
+            | MediaItemPayload::Animation { media, .. }
+            | MediaItemPayload::Document { media } => media,
         }
     }
 
@@ -127,7 +141,7 @@ impl MediaItemPayload {
         match self {
             MediaItemPayload::Photo { fallback_url, .. }
             | MediaItemPayload::Video { fallback_url, .. } => fallback_url.as_deref(),
-            MediaItemPayload::Animation { .. } => None,
+            MediaItemPayload::Animation { .. } | MediaItemPayload::Document { .. } => None,
         }
     }
 
@@ -136,15 +150,35 @@ impl MediaItemPayload {
     fn thumbnail_url(&self) -> Option<&str> {
         match self {
             MediaItemPayload::Video { thumbnail, .. } => thumbnail.as_deref(),
-            MediaItemPayload::Photo { .. } | MediaItemPayload::Animation { .. } => None,
+            MediaItemPayload::Photo { .. }
+            | MediaItemPayload::Animation { .. }
+            | MediaItemPayload::Document { .. } => None,
         }
     }
+}
+
+/// One lossless original photo queued for delivery as a Telegram `Document`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OriginalDocItem {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+}
+
+/// Result of delivering a post to the originating chat: message ids, per-item
+/// snapshots (for spoiler-override / original-file forwarding), and the final
+/// rendered HTML caption attached to message 0.
+#[derive(Clone, Debug, Default)]
+pub struct SendOutcome {
+    pub message_ids: Vec<i64>,
+    pub sent_items: Vec<SentMediaItem>,
+    pub rendered_caption: String,
 }
 
 /// Common delivery and caching metadata shared by [`Task::SendMediaSequence`]
 /// and [`Task::SendAnimation`]. Flattened on the wire (`#[serde(flatten)]`) so
 /// existing SQLite task rows keep the exact same JSON schema.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct SendMeta {
     pub chat_id: i64,
     pub reply_to_message_id: i64,
@@ -152,6 +186,23 @@ pub struct SendMeta {
     pub source_url: String,
     pub edit_before_forward: bool,
     pub forward_channel_id: Option<i64>,
+    /// Resolved named forward target (channel or forum topic).
+    #[serde(default)]
+    pub forward_target: Option<ForwardTarget>,
+    /// Resolved target alias (for edit-card pre-selection).
+    #[serde(default)]
+    pub forward_target_name: Option<String>,
+    /// Route match code (`"default"` / `"nsfw"` / `"site:pixiv"`).
+    #[serde(default)]
+    pub forward_route_reason: Option<String>,
+    #[serde(default)]
+    pub silent_forward: bool,
+    #[serde(default)]
+    pub original_file_mode: OriginalFileMode,
+    #[serde(default)]
+    pub site_id: String,
+    #[serde(default)]
+    pub sensitive: bool,
     pub notify_chat_id: Option<i64>,
     pub notify_message_id: Option<i64>,
     /// Raw render data captured on a cache miss; the send fills in the
@@ -173,6 +224,8 @@ pub enum Task {
         media_batches: Vec<Vec<MediaItemPayload>>,
         batch_index: usize,
         sent_message_ids: Vec<i64>,
+        #[serde(default)]
+        sent_items: Vec<SentMediaItem>,
     },
     SendAnimation {
         #[serde(flatten)]
@@ -182,9 +235,63 @@ pub enum Task {
     ForwardMessages {
         from_chat_id: i64,
         to_chat_id: i64,
+        #[serde(default)]
+        thread_id: Option<i32>,
+        #[serde(default)]
+        disable_notification: bool,
         message_ids: Vec<i64>,
         #[serde(default)]
         forward_offset: usize,
+        /// Optional lossless original photos to deliver immediately after
+        /// `copyMessages` succeeds (`OriginalFileMode::Attach`).
+        #[serde(default)]
+        originals_after: Option<Vec<OriginalDocItem>>,
+        #[serde(default)]
+        source_url: Option<String>,
+        notify_chat_id: Option<i64>,
+        notify_message_id: Option<i64>,
+        #[serde(default)]
+        locale: Option<Locale>,
+    },
+    /// Forwards media directly to a target channel/topic by Telegram `file_id`
+    /// (used when spoiler state was toggled on the edit card, or for
+    /// non-photo media alongside `Replace`-mode original documents).
+    ForwardMedia {
+        to_chat_id: i64,
+        #[serde(default)]
+        thread_id: Option<i32>,
+        #[serde(default)]
+        disable_notification: bool,
+        caption: String,
+        #[serde(default)]
+        source_url: String,
+        media_batches: Vec<Vec<MediaItemPayload>>,
+        #[serde(default)]
+        batch_index: usize,
+        #[serde(default)]
+        is_single_animation: bool,
+        #[serde(default)]
+        originals_after: Option<Vec<OriginalDocItem>>,
+        notify_chat_id: Option<i64>,
+        notify_message_id: Option<i64>,
+        #[serde(default)]
+        locale: Option<Locale>,
+    },
+    /// Streams lossless original photo files and sends them as `Document`
+    /// messages/albums to a target channel or forum topic.
+    ForwardOriginals {
+        to_chat_id: i64,
+        #[serde(default)]
+        thread_id: Option<i32>,
+        #[serde(default)]
+        disable_notification: bool,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(default)]
+        source_url: String,
+        items: Vec<OriginalDocItem>,
+        #[serde(default)]
+        item_offset: usize,
         notify_chat_id: Option<i64>,
         notify_message_id: Option<i64>,
         #[serde(default)]
@@ -197,11 +304,19 @@ pub enum Task {
 /// edit-before-forward / channel-forward settings apply. The fresh-send path
 /// fills it from the chat's settings, the startup repair from the queued row it
 /// replaces, so the two shapes cannot drift apart.
+#[derive(Default)]
 pub(crate) struct Delivery {
     pub chat_id: i64,
     pub reply_to_message_id: i64,
     pub edit_before_forward: bool,
     pub forward_channel_id: Option<i64>,
+    pub forward_target: Option<ForwardTarget>,
+    pub forward_target_name: Option<String>,
+    pub forward_route_reason: Option<String>,
+    pub silent_forward: bool,
+    pub original_file_mode: OriginalFileMode,
+    pub site_id: String,
+    pub sensitive: bool,
     pub notify_chat_id: Option<i64>,
     pub notify_message_id: Option<i64>,
     pub locale: Option<Locale>,
@@ -225,6 +340,13 @@ impl Task {
             source_url,
             edit_before_forward: delivery.edit_before_forward,
             forward_channel_id: delivery.forward_channel_id,
+            forward_target: delivery.forward_target,
+            forward_target_name: delivery.forward_target_name,
+            forward_route_reason: delivery.forward_route_reason,
+            silent_forward: delivery.silent_forward,
+            original_file_mode: delivery.original_file_mode,
+            site_id: delivery.site_id,
+            sensitive: delivery.sensitive,
             notify_chat_id: delivery.notify_chat_id,
             notify_message_id: delivery.notify_message_id,
             cache_data,
@@ -259,6 +381,7 @@ impl Task {
                 // A fresh delivery: nothing of this payload has been sent.
                 batch_index: 0,
                 sent_message_ids: vec![],
+                sent_items: vec![],
             }
         }
     }
@@ -266,7 +389,9 @@ impl Task {
     pub(crate) fn send_meta(&self) -> Option<&SendMeta> {
         match self {
             Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => Some(meta),
-            Task::ForwardMessages { .. } => None,
+            Task::ForwardMessages { .. }
+            | Task::ForwardMedia { .. }
+            | Task::ForwardOriginals { .. } => None,
         }
     }
 
@@ -277,6 +402,13 @@ impl Task {
             reply_to_message_id: meta.reply_to_message_id,
             edit_before_forward: meta.edit_before_forward,
             forward_channel_id: meta.forward_channel_id,
+            forward_target: meta.forward_target.clone(),
+            forward_target_name: meta.forward_target_name.clone(),
+            forward_route_reason: meta.forward_route_reason.clone(),
+            silent_forward: meta.silent_forward,
+            original_file_mode: meta.original_file_mode,
+            site_id: meta.site_id.clone(),
+            sensitive: meta.sensitive,
             notify_chat_id: meta.notify_chat_id,
             notify_message_id: meta.notify_message_id,
             locale: meta.locale,
@@ -288,13 +420,39 @@ impl Task {
     }
 
     pub(crate) fn source_url(&self) -> Option<&str> {
-        self.send_meta().map(|m| m.source_url.as_str())
+        match self {
+            Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => {
+                Some(meta.source_url.as_str())
+            }
+            Task::ForwardMessages { source_url, .. } => source_url.as_deref(),
+            Task::ForwardMedia { source_url, .. } | Task::ForwardOriginals { source_url, .. } => {
+                (!source_url.is_empty()).then_some(source_url.as_str())
+            }
+        }
     }
 
     pub(crate) fn locale(&self) -> Option<Locale> {
         match self {
             Task::SendMediaSequence { meta, .. } | Task::SendAnimation { meta, .. } => meta.locale,
-            Task::ForwardMessages { locale, .. } => *locale,
+            Task::ForwardMessages { locale, .. }
+            | Task::ForwardMedia { locale, .. }
+            | Task::ForwardOriginals { locale, .. } => *locale,
+        }
+    }
+
+    /// True when this forward task already delivered part of its payload
+    /// (partial copy / partial batch / partial original upload), so the prompt
+    /// must be closed instead of allowing a duplicate restart from offset 0.
+    pub(crate) fn has_partial_forward_progress(&self) -> bool {
+        match self {
+            Task::ForwardMessages { forward_offset, .. } => *forward_offset > 0,
+            Task::ForwardMedia { batch_index, .. } => *batch_index > 0,
+            Task::ForwardOriginals {
+                item_offset,
+                caption,
+                ..
+            } => *item_offset > 0 || caption.is_none(),
+            Task::SendMediaSequence { .. } | Task::SendAnimation { .. } => false,
         }
     }
 
@@ -322,6 +480,16 @@ impl Task {
                 notify_chat_id,
                 notify_message_id,
                 ..
+            }
+            | Task::ForwardMedia {
+                notify_chat_id,
+                notify_message_id,
+                ..
+            }
+            | Task::ForwardOriginals {
+                notify_chat_id,
+                notify_message_id,
+                ..
             } => (*notify_chat_id, *notify_message_id),
         }
     }
@@ -337,7 +505,9 @@ impl Task {
             Task::SendAnimation { animation, .. } => {
                 std::slice::from_ref(animation).iter().collect()
             }
-            Task::ForwardMessages { .. } => Vec::new(),
+            Task::ForwardMessages { .. }
+            | Task::ForwardMedia { .. }
+            | Task::ForwardOriginals { .. } => Vec::new(),
         };
         let mut out = Vec::new();
         for item in items {
@@ -365,14 +535,70 @@ fn file_id_of_message(message: &Message, item: &MediaItemPayload) -> Option<Stri
             .map(|p| p.file.id.to_string()),
         MediaItemPayload::Video { .. } => message.video().map(|v| v.file.id.to_string()),
         MediaItemPayload::Animation { .. } => message.animation().map(|a| a.file.id.to_string()),
+        MediaItemPayload::Document { .. } => message.document().map(|d| d.file.id.to_string()),
     }
 }
 
 fn kind_of_item(item: &MediaItemPayload) -> CachedMediaKind {
     match item {
-        MediaItemPayload::Photo { .. } => CachedMediaKind::Photo,
+        MediaItemPayload::Photo { .. } | MediaItemPayload::Document { .. } => {
+            CachedMediaKind::Photo
+        }
         MediaItemPayload::Video { .. } => CachedMediaKind::Video,
         MediaItemPayload::Animation { .. } => CachedMediaKind::Animation,
+    }
+}
+
+/// Resolves a replayable remote source URL for `item` (from `MediaRef::Source`
+/// on fresh sends, or by looking up its `file_id` in `cache_data` on cache-hit
+/// sends so lossless original forwarding works on cached posts too).
+fn resolve_item_source_url(item: &MediaItemPayload, cache_data: Option<&CachedPost>) -> String {
+    match item.media_ref() {
+        MediaRef::Source(url) => replayable_cache_url(url),
+        MediaRef::FileId(id) => cache_data
+            .and_then(|cached| cached.media.iter().find(|m| m.file_id == *id))
+            .map(|m| replayable_cache_url(&m.url))
+            .unwrap_or_default(),
+    }
+}
+
+/// Captures [`SentMediaItem`] snapshots for a delivered batch so edit-before-
+/// forward can toggle spoiler (via `file_id` resend) or forward lossless
+/// originals (via `source_url` document upload).
+fn collect_sent_items(
+    messages: &[Message],
+    batch: &[MediaItemPayload],
+    cache_data: Option<&CachedPost>,
+    out: &mut Vec<SentMediaItem>,
+) {
+    for (message, item) in messages.iter().zip(batch.iter()) {
+        let is_document =
+            message.document().is_some() || matches!(item, MediaItemPayload::Document { .. });
+        let file_id = if is_document {
+            message
+                .document()
+                .map(|d| d.file.id.to_string())
+                .unwrap_or_default()
+        } else {
+            file_id_of_message(message, item)
+                .or_else(|| match item.media_ref() {
+                    MediaRef::FileId(id) => Some(id.clone()),
+                    MediaRef::Source(_) => None,
+                })
+                .unwrap_or_default()
+        };
+        let fallback_url = item
+            .fallback_url()
+            .filter(|u| is_http_url(u))
+            .map(str::to_string);
+        out.push(SentMediaItem {
+            message_id: message.id.0 as i64,
+            kind: kind_of_item(item),
+            file_id,
+            source_url: resolve_item_source_url(item, cache_data),
+            fallback_url,
+            is_document,
+        });
     }
 }
 
@@ -441,7 +667,9 @@ pub fn chunk_media_items<T>(items: Vec<T>) -> Vec<Vec<T>> {
 pub fn photos_first(mut items: Vec<MediaItemPayload>) -> Vec<MediaItemPayload> {
     items.sort_by_key(|item| match item {
         MediaItemPayload::Photo { .. } => 0,
-        MediaItemPayload::Video { .. } | MediaItemPayload::Animation { .. } => 1,
+        MediaItemPayload::Video { .. }
+        | MediaItemPayload::Animation { .. }
+        | MediaItemPayload::Document { .. } => 1,
     });
     items
 }
@@ -452,16 +680,23 @@ pub fn retry_delay_seconds(attempts: u32) -> f64 {
     (2f64.powi(attempts as i32) + jitter).min(30.0)
 }
 
-fn updated_sequence_task(task: &Task, batch_index: usize, sent_message_ids: Vec<i64>) -> Task {
+fn updated_sequence_task(
+    task: &Task,
+    batch_index: usize,
+    sent_message_ids: Vec<i64>,
+    sent_items: Vec<SentMediaItem>,
+) -> Task {
     let mut updated = task.clone();
     match &mut updated {
         Task::SendMediaSequence {
             batch_index: index,
             sent_message_ids: ids,
+            sent_items: items,
             ..
         } => {
             *index = batch_index;
             *ids = sent_message_ids;
+            *items = sent_items;
         }
         _ => unreachable!("updated_sequence_task requires a SendMediaSequence task"),
     }
@@ -595,9 +830,12 @@ fn batch_needs_direct_upload(
 }
 
 /// Sends the media batches starting at `task.batch_index`, extending
-/// `sent_message_ids`. Returns all sent message ids on full success; on
-/// failure returns a [`SendError`] whose task carries the resumed state.
-pub async fn send_media_sequence(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
+/// `sent_message_ids`. Returns [`SendOutcome`] on full success; on failure
+/// returns a [`SendError`] whose task carries the resumed state.
+pub async fn send_media_sequence(
+    ctx: &AppContext<'_>,
+    task: &Task,
+) -> Result<SendOutcome, SendError> {
     send_media_sequence_with(ctx, task, item_needs_direct_upload).await
 }
 
@@ -608,13 +846,16 @@ async fn upload_and_record_batch(
     reply_to: i64,
     batch: &[MediaItemPayload],
     caption: Option<&str>,
+    cache_data: Option<&CachedPost>,
     resume_task: Task,
     cached_media: &mut Vec<CachedMedia>,
     sent: &mut Vec<i64>,
+    sent_items: &mut Vec<SentMediaItem>,
 ) -> Result<(), SendError> {
     let messages =
         send_batch_via_upload(ctx.sender, chat_id, reply_to, batch, caption, resume_task).await?;
     collect_file_ids(&messages, batch, cached_media);
+    collect_sent_items(&messages, batch, cache_data, sent_items);
     sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
     Ok(())
 }
@@ -623,12 +864,13 @@ async fn send_media_sequence_with(
     ctx: &AppContext<'_>,
     task: &Task,
     needs_direct_upload: fn(&MediaItemPayload) -> bool,
-) -> Result<Vec<i64>, SendError> {
+) -> Result<SendOutcome, SendError> {
     let Task::SendMediaSequence {
         meta,
         media_batches,
         batch_index,
         sent_message_ids,
+        sent_items: prev_sent_items,
     } = task
     else {
         unreachable!("send_media_sequence requires a SendMediaSequence task")
@@ -639,8 +881,10 @@ async fn send_media_sequence_with(
     // A long post is quoted so the message reads as a card rather than a wall
     // of text; the text comes from the same cache snapshot as the caption.
     let text = task_text(task);
-    let caption = quote_long_caption(caption, &text, ctx.config.caption_quote_text_chars);
+    let rendered_caption =
+        quote_long_caption(caption, &text, ctx.config.caption_quote_text_chars).into_owned();
     let mut sent = sent_message_ids.clone();
+    let mut sent_items = prev_sent_items.clone();
     // File ids accumulated across batches for the link cache. Only a fresh
     // (non-resumed) full send populates the cache.
     let mut cached_media: Vec<CachedMedia> = Vec::new();
@@ -651,7 +895,7 @@ async fn send_media_sequence_with(
         // mid-batch partial resume in batch 0 already put the caption on
         // `sent[0]`.
         let caption = if idx == 0 && sent.is_empty() {
-            Some(caption.as_ref())
+            Some(rendered_caption.as_str())
         } else {
             None
         };
@@ -666,9 +910,11 @@ async fn send_media_sequence_with(
                 reply_to,
                 batch,
                 caption,
-                updated_sequence_task(task, idx, sent.clone()),
+                meta.cache_data.as_ref(),
+                updated_sequence_task(task, idx, sent.clone(), sent_items.clone()),
                 &mut cached_media,
                 &mut sent,
+                &mut sent_items,
             )
             .await?;
             continue;
@@ -678,13 +924,18 @@ async fn send_media_sequence_with(
             Err(message) => {
                 return Err(SendError::Permanent {
                     message,
-                    task: Box::new(updated_sequence_task(task, idx, sent)),
+                    task: Box::new(updated_sequence_task(task, idx, sent, sent_items)),
                 });
             }
         };
         match ctx
             .sender
-            .send_media_group(ChatId(chat_id), MessageId(reply_to as i32), items)
+            .send_media_group(
+                ChatId(chat_id),
+                Some(MessageId(reply_to as i32)),
+                ForwardOptions::default(),
+                items,
+            )
             .await
         {
             Ok(messages) => {
@@ -694,6 +945,7 @@ async fn send_media_sequence_with(
                     batch.len()
                 );
                 collect_file_ids(&messages, batch, &mut cached_media);
+                collect_sent_items(&messages, batch, meta.cache_data.as_ref(), &mut sent_items);
                 sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
             }
             Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
@@ -708,16 +960,18 @@ async fn send_media_sequence_with(
                     reply_to,
                     batch,
                     caption,
-                    updated_sequence_task(task, idx, sent.clone()),
+                    meta.cache_data.as_ref(),
+                    updated_sequence_task(task, idx, sent.clone(), sent_items.clone()),
                     &mut cached_media,
                     &mut sent,
+                    &mut sent_items,
                 )
                 .await?;
             }
             Err(e) => {
                 return Err(classify_to_send_error(
                     &e,
-                    updated_sequence_task(task, idx, sent),
+                    updated_sequence_task(task, idx, sent, sent_items),
                     "media fetch failed",
                 ));
             }
@@ -727,7 +981,11 @@ async fn send_media_sequence_with(
     if fresh_send && cached_media.len() == expected_items {
         cache_sent_task(ctx, task, cached_media).await;
     }
-    Ok(sent)
+    Ok(SendOutcome {
+        message_ids: sent,
+        sent_items,
+        rendered_caption,
+    })
 }
 
 async fn send_animation_via_upload(
@@ -736,10 +994,12 @@ async fn send_animation_via_upload(
     meta: &SendMeta,
     animation: &MediaItemPayload,
     caption: &str,
-) -> Result<Vec<i64>, SendError> {
+) -> Result<SendOutcome, SendError> {
     let (media_url, has_spoiler) = match animation {
         MediaItemPayload::Animation { has_spoiler, .. } => (item_url(animation), *has_spoiler),
-        MediaItemPayload::Photo { .. } | MediaItemPayload::Video { .. } => {
+        MediaItemPayload::Photo { .. }
+        | MediaItemPayload::Video { .. }
+        | MediaItemPayload::Document { .. } => {
             unreachable!("SendAnimation carries an Animation payload")
         }
     };
@@ -756,7 +1016,7 @@ async fn send_animation_via_upload(
             let PreparedMedia::GroupItem { media: boxed, .. } = media else {
                 unreachable!("an Animation payload prepares to InputMedia::Animation")
             };
-            let InputMedia::Animation(animation) = *boxed else {
+            let InputMedia::Animation(animation_media) = *boxed else {
                 unreachable!("an Animation payload prepares to InputMedia::Animation")
             };
             // Hold the temp file until the request completes.
@@ -765,17 +1025,29 @@ async fn send_animation_via_upload(
                 .sender
                 .send_animation(
                     ChatId(meta.chat_id),
-                    MessageId(meta.reply_to_message_id as i32),
+                    Some(MessageId(meta.reply_to_message_id as i32)),
+                    ForwardOptions::default(),
                     caption,
                     has_spoiler,
-                    animation.media,
+                    animation_media.media,
                 )
                 .await
             {
                 Ok(message) => {
                     let id = message.id.0 as i64;
+                    let mut sent_items = Vec::new();
+                    collect_sent_items(
+                        std::slice::from_ref(&message),
+                        std::slice::from_ref(animation),
+                        meta.cache_data.as_ref(),
+                        &mut sent_items,
+                    );
                     cache_animation_send(ctx, task, &message, media_url).await;
-                    Ok(vec![id])
+                    Ok(SendOutcome {
+                        message_ids: vec![id],
+                        sent_items,
+                        rendered_caption: caption.to_string(),
+                    })
                 }
                 Err(e) => Err(classify_to_send_error(
                     &e,
@@ -790,7 +1062,7 @@ async fn send_animation_via_upload(
 
 /// Sends a lone animation (gif), URL first with the download fallback (or
 /// direct upload when the source host requires site-specific headers).
-pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<Vec<i64>, SendError> {
+pub async fn send_animation(ctx: &AppContext<'_>, task: &Task) -> Result<SendOutcome, SendError> {
     send_animation_with(ctx, task, item_needs_direct_upload).await
 }
 
@@ -798,7 +1070,7 @@ async fn send_animation_with(
     ctx: &AppContext<'_>,
     task: &Task,
     needs_direct_upload: fn(&MediaItemPayload) -> bool,
-) -> Result<Vec<i64>, SendError> {
+) -> Result<SendOutcome, SendError> {
     let Task::SendAnimation { meta, animation } = task else {
         unreachable!("send_animation requires a SendAnimation task")
     };
@@ -808,10 +1080,13 @@ async fn send_animation_with(
     // Same long-post quoting as the media-group path (see
     // `quote_long_caption`); both sends below share this string.
     let text = task_text(task);
-    let caption = quote_long_caption(caption, &text, ctx.config.caption_quote_text_chars);
+    let rendered_caption =
+        quote_long_caption(caption, &text, ctx.config.caption_quote_text_chars).into_owned();
     let (media_url, has_spoiler) = match animation {
         MediaItemPayload::Animation { has_spoiler, .. } => (item_url(animation), *has_spoiler),
-        MediaItemPayload::Photo { .. } | MediaItemPayload::Video { .. } => {
+        MediaItemPayload::Photo { .. }
+        | MediaItemPayload::Video { .. }
+        | MediaItemPayload::Document { .. } => {
             unreachable!("SendAnimation carries an Animation payload")
         }
     };
@@ -820,7 +1095,7 @@ async fn send_animation_with(
             "animation for [key={}] chat={chat_id} requires site headers; uploading directly",
             log_key(&meta.source_url)
         );
-        return send_animation_via_upload(ctx, task, meta, animation, &caption).await;
+        return send_animation_via_upload(ctx, task, meta, animation, &rendered_caption).await;
     }
     // The payload knows whether its media is a URL/path or a cached file id
     // (this used to go through `input_file_for`, which treated a file id as a
@@ -838,8 +1113,9 @@ async fn send_animation_with(
         .sender
         .send_animation(
             ChatId(chat_id),
-            MessageId(reply_to as i32),
-            &caption,
+            Some(MessageId(reply_to as i32)),
+            ForwardOptions::default(),
+            &rendered_caption,
             has_spoiler,
             url_file,
         )
@@ -847,8 +1123,19 @@ async fn send_animation_with(
     {
         Ok(message) => {
             let id = message.id.0 as i64;
+            let mut sent_items = Vec::new();
+            collect_sent_items(
+                std::slice::from_ref(&message),
+                std::slice::from_ref(animation),
+                meta.cache_data.as_ref(),
+                &mut sent_items,
+            );
             cache_animation_send(ctx, task, &message, media_url).await;
-            Ok(vec![id])
+            Ok(SendOutcome {
+                message_ids: vec![id],
+                sent_items,
+                rendered_caption,
+            })
         }
         Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
             log::warn!(
@@ -856,7 +1143,7 @@ async fn send_animation_with(
                 log_key(&meta.source_url),
                 crate::handlers::log_escape(&api.to_string())
             );
-            send_animation_via_upload(ctx, task, meta, animation, &caption).await
+            send_animation_via_upload(ctx, task, meta, animation, &rendered_caption).await
         }
         Err(e) => Err(classify_to_send_error(
             &e,
@@ -904,12 +1191,22 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
     let Task::ForwardMessages {
         from_chat_id,
         to_chat_id,
+        thread_id,
+        disable_notification,
         message_ids,
         forward_offset,
-        ..
+        originals_after,
+        source_url,
+        notify_chat_id,
+        notify_message_id,
+        locale,
     } = task
     else {
         unreachable!("forward_messages requires a ForwardMessages task")
+    };
+    let opts = ForwardOptions {
+        thread_id: *thread_id,
+        disable_notification: *disable_notification,
     };
     let mut offset = (*forward_offset).min(message_ids.len());
     while offset < message_ids.len() {
@@ -921,7 +1218,7 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
             .collect();
         if let Err(e) = ctx
             .sender
-            .copy_messages(ChatId(*to_chat_id), ChatId(*from_chat_id), ids)
+            .copy_messages(ChatId(*to_chat_id), ChatId(*from_chat_id), ids, opts)
             .await
         {
             let mut retry_task = task.clone();
@@ -933,10 +1230,191 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
         offset = end;
     }
     log::debug!(
-        "copied {} message(s) chat={from_chat_id} channel={to_chat_id}",
+        "copied {} message(s) chat={from_chat_id} channel={to_chat_id} thread={thread_id:?} silent={disable_notification}",
         message_ids.len()
     );
+    if let Some(items) = originals_after.as_ref().filter(|items| !items.is_empty()) {
+        let originals_task = Task::ForwardOriginals {
+            to_chat_id: *to_chat_id,
+            thread_id: *thread_id,
+            disable_notification: *disable_notification,
+            caption: None,
+            source_url: source_url.clone().unwrap_or_default(),
+            items: items.clone(),
+            item_offset: 0,
+            notify_chat_id: *notify_chat_id,
+            notify_message_id: *notify_message_id,
+            locale: *locale,
+        };
+        forward_originals(ctx, &originals_task).await?;
+    }
     Ok(())
+}
+
+/// Forwards media directly to a target channel/topic using existing Telegram
+/// `file_id`s (spoiler-override forwarding, or non-photo media in `Replace`
+/// mode), optionally chaining [`forward_originals`] afterwards.
+pub async fn forward_media(ctx: &AppContext<'_>, task: &Task) -> Result<(), SendError> {
+    let Task::ForwardMedia {
+        to_chat_id,
+        thread_id,
+        disable_notification,
+        caption,
+        source_url,
+        media_batches,
+        batch_index,
+        is_single_animation,
+        originals_after,
+        notify_chat_id,
+        notify_message_id,
+        locale,
+    } = task
+    else {
+        unreachable!("forward_media requires a ForwardMedia task")
+    };
+    let opts = ForwardOptions {
+        thread_id: *thread_id,
+        disable_notification: *disable_notification,
+    };
+    let target_chat = ChatId(*to_chat_id);
+    if *is_single_animation
+        && *batch_index == 0
+        && let Some(MediaItemPayload::Animation { has_spoiler, .. }) =
+            media_batches.first().and_then(|b| b.first())
+    {
+        let anim = &media_batches[0][0];
+        let file = anim.input_file().map_err(|message| SendError::Permanent {
+            message,
+            task: Box::new(task.clone()),
+        })?;
+        ctx.sender
+            .send_animation(target_chat, None, opts, caption, *has_spoiler, file)
+            .await
+            .map_err(|e| classify_to_send_error(&e, task.clone(), "forward media failed"))?;
+    } else {
+        for (idx, batch) in media_batches.iter().enumerate().skip(*batch_index) {
+            let batch_caption = (idx == 0 && !caption.is_empty()).then_some(caption.as_str());
+            let resume_task = || {
+                let mut t = task.clone();
+                if let Task::ForwardMedia { batch_index, .. } = &mut t {
+                    *batch_index = idx;
+                }
+                t
+            };
+            // Document-only single item goes via send_document directly.
+            if batch.len() == 1 && matches!(batch[0], MediaItemPayload::Document { .. }) {
+                let file = batch[0]
+                    .input_file()
+                    .map_err(|message| SendError::Permanent {
+                        message,
+                        task: Box::new(resume_task()),
+                    })?;
+                ctx.sender
+                    .send_document(target_chat, None, opts, batch_caption, file)
+                    .await
+                    .map_err(|e| {
+                        classify_to_send_error(&e, resume_task(), "forward document failed")
+                    })?;
+                continue;
+            }
+            let items = build_media_group(batch, batch_caption).map_err(|message| {
+                SendError::Permanent {
+                    message,
+                    task: Box::new(resume_task()),
+                }
+            })?;
+            ctx.sender
+                .send_media_group(target_chat, None, opts, items)
+                .await
+                .map_err(|e| {
+                    classify_to_send_error(&e, resume_task(), "forward media group failed")
+                })?;
+        }
+    }
+    if let Some(items) = originals_after.as_ref().filter(|items| !items.is_empty()) {
+        let originals_task = Task::ForwardOriginals {
+            to_chat_id: *to_chat_id,
+            thread_id: *thread_id,
+            disable_notification: *disable_notification,
+            caption: None,
+            source_url: source_url.clone(),
+            items: items.clone(),
+            item_offset: 0,
+            notify_chat_id: *notify_chat_id,
+            notify_message_id: *notify_message_id,
+            locale: *locale,
+        };
+        forward_originals(ctx, &originals_task).await?;
+    }
+    Ok(())
+}
+
+/// Streams lossless original photo files and forwards them as Telegram
+/// `Document` messages/albums, advancing `item_offset` on partial delivery.
+pub async fn forward_originals(ctx: &AppContext<'_>, task: &Task) -> Result<(), SendError> {
+    let Task::ForwardOriginals {
+        to_chat_id,
+        thread_id,
+        disable_notification,
+        caption,
+        source_url,
+        items,
+        item_offset,
+        ..
+    } = task
+    else {
+        unreachable!("forward_originals requires a ForwardOriginals task")
+    };
+    let opts = ForwardOptions {
+        thread_id: *thread_id,
+        disable_notification: *disable_notification,
+    };
+    let key = if source_url.is_empty() {
+        "?".to_string()
+    } else {
+        log_key(source_url)
+    };
+    let mut offset = (*item_offset).min(items.len());
+    while offset < items.len() {
+        let end = (offset + MAX_MEDIA_GROUP).min(items.len());
+        let batch = &items[offset..end];
+        let batch_caption = if offset == 0 {
+            caption.as_deref()
+        } else {
+            None
+        };
+        let delivered = forward_originals_batch(
+            ctx.sender,
+            *to_chat_id,
+            opts,
+            batch,
+            batch_caption,
+            &key,
+            |part_delivered| {
+                let mut retry_task = task.clone();
+                if let Task::ForwardOriginals { item_offset, .. } = &mut retry_task {
+                    *item_offset = offset + part_delivered;
+                }
+                retry_task
+            },
+        )
+        .await?;
+        offset += delivered;
+    }
+    Ok(())
+}
+
+/// Dispatches any forward task variant (`ForwardMessages`, `ForwardMedia`, or
+/// `ForwardOriginals`).
+pub async fn execute_forward_task(ctx: &AppContext<'_>, task: &Task) -> Result<(), SendError> {
+    match task {
+        Task::ForwardMessages { .. } => forward_messages(ctx, task).await,
+        Task::ForwardMedia { .. } => forward_media(ctx, task).await,
+        Task::ForwardOriginals { .. } => forward_originals(ctx, task).await,
+        Task::SendMediaSequence { .. } | Task::SendAnimation { .. } => {
+            unreachable!("execute_forward_task requires a forward task")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -963,6 +1441,7 @@ pub(super) mod fixtures {
             notify_message_id: Some(2),
             cache_data: None,
             locale: None,
+            ..SendMeta::default()
         }
     }
 
@@ -992,6 +1471,7 @@ pub(super) mod fixtures {
             media_batches: vec![vec![photo_item(media, false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         }
     }
 
@@ -1009,8 +1489,12 @@ pub(super) mod fixtures {
         Task::ForwardMessages {
             from_chat_id: 1,
             to_chat_id: 2,
+            thread_id: None,
+            disable_notification: false,
             message_ids,
             forward_offset: 0,
+            originals_after: None,
+            source_url: None,
             notify_chat_id: None,
             notify_message_id: None,
             locale: None,
@@ -1027,6 +1511,7 @@ pub(super) mod fixtures {
             media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         }
     }
 }
@@ -1189,6 +1674,7 @@ mod tests {
                 notify_message_id: Some(222),
                 cache_data: None,
                 locale: None,
+                ..SendMeta::default()
             },
             media_batches: vec![
                 vec![MediaItemPayload::Photo {
@@ -1205,6 +1691,7 @@ mod tests {
             ],
             batch_index: 1,
             sent_message_ids: vec![11, 12],
+            sent_items: vec![],
         };
         let json = serde_json::to_value(&task).unwrap();
         assert_eq!(json["type"], "send_media_sequence");
@@ -1219,6 +1706,7 @@ mod tests {
                 batch_index,
                 sent_message_ids,
                 media_batches,
+                ..
             } => {
                 assert_eq!(batch_index, 1);
                 assert_eq!(sent_message_ids, vec![11, 12]);
@@ -1714,8 +2202,8 @@ mod tests {
             sent_message_ids.push(42);
         }
 
-        let ids = send_media_sequence(&ctx, &task).await.unwrap();
-        assert_eq!(ids, vec![42]);
+        let outcome = send_media_sequence(&ctx, &task).await.unwrap();
+        assert_eq!(outcome.message_ids, vec![42]);
         assert!(
             sender.captions().is_empty(),
             "caption was already delivered on sent[0]: {:?}",
@@ -1800,8 +2288,8 @@ mod tests {
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
-        let ids = send_animation(&ctx, &task).await.unwrap();
-        assert_eq!(ids, vec![MockSender::SENT_ID]);
+        let outcome = send_animation(&ctx, &task).await.unwrap();
+        assert_eq!(outcome.message_ids, vec![MockSender::SENT_ID]);
         assert_eq!(sender.calls(), vec!["send_animation"]);
         assert!(
             sender.captions()[0].contains("<blockquote expandable>"),

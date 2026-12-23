@@ -108,17 +108,19 @@ async fn dispatch_send(
     let result = match task {
         Task::SendAnimation { .. } => send::send_animation(ctx, task).await,
         Task::SendMediaSequence { .. } => send::send_media_sequence(ctx, task).await,
-        Task::ForwardMessages { .. } => unreachable!(),
+        Task::ForwardMessages { .. }
+        | Task::ForwardMedia { .. }
+        | Task::ForwardOriginals { .. } => unreachable!(),
     };
     // Fetch + cache lookup + upload: the whole wait the user sat through.
     let ms = started.elapsed().as_millis();
     match result {
-        Ok(message_ids) => {
+        Ok(outcome) => {
             log::info!(
                 "sent {} message(s) for [key={key}] chat={chat_id} in {ms}ms",
-                message_ids.len(),
+                outcome.message_ids.len(),
             );
-            send::post_send_actions(ctx, task, message_ids).await;
+            send::post_send_actions(ctx, task, outcome).await;
             send::settle_task(ctx, task, send::Settled::Sent).await;
         }
         Err(send::SendError::Retryable {
@@ -227,9 +229,12 @@ impl SendTarget<'_> {
 
 /// Builds the send task from ready-made items, sharing the payload shape
 /// between the fresh-fetch, link-cache and `/test` paths.
+#[allow(clippy::too_many_arguments)]
 fn build_send_task(
     chat_data: &ChatData,
     target: SendTarget<'_>,
+    site_id: &str,
+    sensitive: bool,
     source_url: String,
     caption: String,
     items: Vec<MediaItemPayload>,
@@ -238,9 +243,40 @@ fn build_send_task(
 ) -> Task {
     // Notification ids stay set in both modes: a queued retry that
     // dead-letters should still tell the chat.
-    let (edit_before_forward, forward_channel_id) = match target.post_send {
-        PostSend::FromChat => (chat_data.edit_before_forward, chat_data.forward_channel_id),
-        PostSend::Suppressed => (false, None),
+    let (
+        edit_before_forward,
+        forward_channel_id,
+        forward_target,
+        forward_target_name,
+        forward_route_reason,
+        silent_forward,
+        original_file_mode,
+    ) = match target.post_send {
+        PostSend::FromChat => {
+            let resolved = chat_data.resolve_route(site_id, sensitive);
+            let (name, ft, reason) = match resolved {
+                Some((name, ft, matched)) => (Some(name), Some(ft), Some(matched.code())),
+                None => (None, None, None),
+            };
+            (
+                chat_data.edit_before_forward,
+                ft.as_ref().map(|t| t.chat_id),
+                ft,
+                name,
+                reason,
+                chat_data.silent_forward,
+                chat_data.original_file_mode,
+            )
+        }
+        PostSend::Suppressed => (
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+            crate::state::OriginalFileMode::Off,
+        ),
     };
     Task::from_items(
         Delivery {
@@ -248,6 +284,13 @@ fn build_send_task(
             reply_to_message_id: target.reply_to_message_id,
             edit_before_forward,
             forward_channel_id,
+            forward_target,
+            forward_target_name,
+            forward_route_reason,
+            silent_forward,
+            original_file_mode,
+            site_id: site_id.to_string(),
+            sensitive,
             notify_chat_id: Some(target.chat_id),
             notify_message_id: Some(target.reply_to_message_id),
             locale: Some(locale),
@@ -467,6 +510,8 @@ async fn send_cached_post(
     let task = build_send_task(
         &chat_data,
         target,
+        site,
+        cached.sensitive,
         cached.url.clone(),
         caption,
         items,
@@ -526,6 +571,8 @@ async fn send_fetched_post(
     let task = build_send_task(
         &chat_data,
         target,
+        fetched.site_id,
+        fetched.sensitive,
         fetched.source_url.clone(),
         caption,
         items,
@@ -1022,6 +1069,8 @@ mod tests {
                 post_send: PostSend::FromChat,
                 user_lang: None,
             },
+            "twitter",
+            false,
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
@@ -1042,6 +1091,8 @@ mod tests {
                 post_send: PostSend::Suppressed,
                 user_lang: None,
             },
+            "twitter",
+            false,
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
@@ -1150,6 +1201,8 @@ mod tests {
                 post_send: PostSend::FromChat,
                 user_lang: None,
             },
+            "twitter",
+            true,
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![payload],

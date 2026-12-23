@@ -8,8 +8,12 @@
 use crate::ctx::AppContext;
 use crate::db::unix_now;
 use crate::i18n::{Locale, resolve_locale, resolve_locale_from};
-use crate::send::{self, CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TEMPLATE_PREFIX, Task};
-use crate::state::EditMessage;
+use crate::send::{
+    self, CALLBACK_ACTION_ORIGINAL, CALLBACK_ACTION_RESTORE, CALLBACK_ACTION_SILENT,
+    CALLBACK_ACTION_SPOILER, CALLBACK_FORWARD, CALLBACK_SKIP, CALLBACK_TARGET_PREFIX,
+    CALLBACK_TEMPLATE_PAGE_PREFIX, CALLBACK_TEMPLATE_PREFIX, Task,
+};
+use crate::state::{ChatData, EditMessage, ForwardTarget, OriginalFileMode};
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{CallbackQuery, CallbackQueryId, MessageId};
@@ -24,9 +28,19 @@ enum ClaimResult {
     NoChannel,
     SaveFailed,
     Claimed {
-        edit: EditMessage,
-        channel_id: Option<i64>,
+        edit: Box<EditMessage>,
+        target: Option<ForwardTarget>,
     },
+}
+
+fn resolve_edit_target(data: &ChatData, edit: &EditMessage) -> Option<ForwardTarget> {
+    edit.target_name
+        .as_deref()
+        .and_then(|name| data.get_target(name))
+        .or_else(|| {
+            data.default_target_name()
+                .and_then(|name| data.get_target(&name))
+        })
 }
 
 /// Atomically validates and claims an edit-before-forward prompt under the
@@ -48,13 +62,14 @@ async fn claim_prompt(
                 edits.remove(&prompt_message_id);
                 return ClaimResult::Expired;
             }
-            if require_channel && data.forward_channel_id.is_none() {
+            let target = resolve_edit_target(data, entry);
+            if require_channel && target.is_none() {
                 return ClaimResult::NoChannel;
             }
             let edit = edits.remove(&prompt_message_id).expect("checked present");
             ClaimResult::Claimed {
-                edit,
-                channel_id: data.forward_channel_id,
+                edit: Box::new(edit),
+                target,
             }
         })
         .await?;
@@ -73,9 +88,9 @@ async fn claim_or_answer(
     prompt_message_id: i64,
     require_channel: bool,
     locale: Locale,
-) -> Option<(EditMessage, Option<i64>)> {
+) -> Option<(EditMessage, Option<ForwardTarget>)> {
     let toast = match claim_prompt(ctx, chat_id, prompt_message_id, require_channel).await {
-        Ok(ClaimResult::Claimed { edit, channel_id }) => return Some((edit, channel_id)),
+        Ok(ClaimResult::Claimed { edit, target }) => return Some((*edit, target)),
         Ok(ClaimResult::Missing | ClaimResult::Expired) => {
             log::debug!(
                 "callback from {chat_id}: no live edit record for prompt {prompt_message_id}"
@@ -96,6 +111,40 @@ async fn claim_or_answer(
         .answer_callback_query(callback_query_id.clone(), Some(toast))
         .await;
     None
+}
+
+/// Refreshes the edit-before-forward card's text and inline keyboard in place.
+async fn refresh_edit_card(
+    ctx: &AppContext<'_>,
+    chat_id: i64,
+    prompt_message_id: i64,
+    chat_data: &ChatData,
+    edit: &EditMessage,
+    locale: Locale,
+) {
+    let (text, keyboard) =
+        send::render_edit_card(locale, ctx.config.edit_message_ttl, chat_data, edit);
+    if let Err(e) = ctx
+        .sender
+        .edit_message_text(
+            ChatId(chat_id),
+            MessageId(prompt_message_id as i32),
+            text,
+            Some(keyboard),
+        )
+        .await
+    {
+        let err_text = e.to_string();
+        if !err_text
+            .to_ascii_lowercase()
+            .contains("message is not modified")
+        {
+            log::debug!(
+                "failed to refresh edit card chat={chat_id} prompt={prompt_message_id}: {}",
+                super::log_escape(&err_text)
+            );
+        }
+    }
 }
 
 pub async fn callback_query_handler(bot: Bot, query: CallbackQuery) -> Result<(), RequestError> {
@@ -165,6 +214,64 @@ async fn handle_callback(
             user_lang,
         )
         .await;
+    } else if let Some(target_name) = data.strip_prefix(CALLBACK_TARGET_PREFIX) {
+        handle_select_target(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            target_name,
+            user_lang,
+        )
+        .await;
+    } else if let Some(page_str) = data.strip_prefix(CALLBACK_TEMPLATE_PAGE_PREFIX) {
+        if let Ok(page) = page_str.parse::<usize>() {
+            handle_template_page(
+                ctx,
+                callback_query_id,
+                chat_id,
+                prompt_message_id,
+                page,
+                user_lang,
+            )
+            .await;
+        }
+    } else if data == CALLBACK_ACTION_RESTORE {
+        handle_restore_caption(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            user_lang,
+        )
+        .await;
+    } else if data == CALLBACK_ACTION_SPOILER {
+        handle_toggle_spoiler(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            user_lang,
+        )
+        .await;
+    } else if data == CALLBACK_ACTION_SILENT {
+        handle_toggle_silent(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            user_lang,
+        )
+        .await;
+    } else if data == CALLBACK_ACTION_ORIGINAL {
+        handle_cycle_original(
+            ctx,
+            callback_query_id,
+            chat_id,
+            prompt_message_id,
+            user_lang,
+        )
+        .await;
     }
 }
 
@@ -217,7 +324,7 @@ async fn run_forward_with_early_ack(
     forward_task: &Task,
     locale: Locale,
 ) -> (Result<(), send::SendError>, bool) {
-    let mut forward_fut = std::pin::pin!(send::forward_messages(ctx, forward_task));
+    let mut forward_fut = std::pin::pin!(send::execute_forward_task(ctx, forward_task));
     tokio::select! {
         res = &mut forward_fut => (res, false),
         () = tokio::time::sleep(CALLBACK_ACK_DEADLINE) => {
@@ -283,12 +390,7 @@ async fn classify_forward_outcome(
                 "forward failed permanently chat={chat_id} channel={channel_id} [key={key}]: {}",
                 super::log_escape(&message)
             );
-            // `forward_offset` is where the failed batch began, so a non-zero
-            // offset means earlier messages already reached the channel.
-            let partial = matches!(
-                *task,
-                Task::ForwardMessages { forward_offset, .. } if forward_offset > 0
-            );
+            let partial = task.has_partial_forward_progress();
             let answer = if partial {
                 crate::tr!(locale, "callback.forward_failed_partway", reason = message)
             } else {
@@ -320,7 +422,7 @@ async fn settle_forward_prompt(
         if let Ok((did_restore, true)) = ctx
             .chat_store
             .update_with_edits(chat_id, |data, edits| {
-                if data.edit_before_forward && data.forward_channel_id.is_some() {
+                if data.edit_before_forward && data.has_forward_targets() {
                     edits.entry(prompt_message_id).or_insert(edit);
                     true
                 } else {
@@ -362,7 +464,7 @@ async fn handle_forward(
     prompt_message_id: i64,
     locale: Locale,
 ) {
-    let Some((edit, channel_id)) = claim_or_answer(
+    let Some((edit, target)) = claim_or_answer(
         ctx,
         &callback_query_id,
         chat_id,
@@ -376,25 +478,23 @@ async fn handle_forward(
     };
     let key = super::log_key(&edit.url);
     log::debug!("callback chat={chat_id} prompt={prompt_message_id}: {CALLBACK_FORWARD}");
-    let Some(channel_id) = channel_id else {
-        unreachable!("require_channel ensures channel_id is Some");
+    let Some(target) = target else {
+        unreachable!("require_channel ensures target is Some");
     };
-    let forward_task = Task::ForwardMessages {
-        from_chat_id: edit.chat_id,
-        to_chat_id: channel_id,
-        message_ids: edit.forward_message_ids.clone(),
-        forward_offset: 0,
-        notify_chat_id: Some(chat_id),
-        notify_message_id: Some(prompt_message_id),
-        locale: Some(locale),
-    };
+    let forward_task = send::build_forward_task_from_edit(
+        &target,
+        &edit,
+        Some(chat_id),
+        Some(prompt_message_id),
+        locale,
+    );
     let (result, acked_early) =
         run_forward_with_early_ack(ctx, &callback_query_id, &forward_task, locale).await;
     let outcome = classify_forward_outcome(
         ctx,
         result,
         chat_id,
-        channel_id,
+        target.chat_id,
         &key,
         edit.forward_message_ids.len(),
         locale,
@@ -449,23 +549,34 @@ async fn handle_template(
             ctx.sender,
             ChatId(chat_id),
             MessageId(first_forward_id as i32),
-            template_html,
+            template_html.clone(),
         )
         .await
         {
             super::EditOutcome::Applied => {
-                let _ = ctx
+                if let Ok((fresh_data, Some((updated, ())), true)) = ctx
                     .chat_store
-                    .set_edit_message_template(chat_id, prompt_message_id, name.to_string())
+                    .update_edit_message(chat_id, prompt_message_id, |_, record| {
+                        record.template = name.to_string();
+                        record.current_caption = template_html;
+                    })
+                    .await
+                {
+                    refresh_edit_card(
+                        ctx,
+                        chat_id,
+                        prompt_message_id,
+                        &fresh_data,
+                        &updated,
+                        locale,
+                    )
                     .await;
+                }
                 log::info!(
                     "template '{}' applied to prompt {prompt_message_id} chat={chat_id} [key={key}]",
                     super::log_escape(name)
                 );
             }
-            // Nothing was applied, so nothing is recorded either: the prompt
-            // keeps rendering through whatever it used before, and the toast
-            // says why.
             super::EditOutcome::Failed(reason) => {
                 log::error!(
                     "template '{}' could not be applied to prompt {prompt_message_id} chat={chat_id} [key={key}]: {}",
@@ -484,6 +595,525 @@ async fn handle_template(
         .sender
         .answer_callback_query(callback_query_id, answer)
         .await;
+}
+
+async fn handle_select_target(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    target_name: &str,
+    user_lang: Option<&str>,
+) {
+    let ttl = ctx.config.edit_message_ttl;
+    let now = unix_now();
+    let res = ctx
+        .chat_store
+        .update_edit_message(chat_id, prompt_message_id, |data, edit| {
+            if edit.is_expired(now, ttl) {
+                return Err("expired");
+            }
+            if data.get_target(target_name).is_none() {
+                return Err("missing_target");
+            }
+            let changed = edit.target_name.as_deref() != Some(target_name);
+            edit.target_name = Some(target_name.to_string());
+            edit.route_reason = None;
+            Ok(changed)
+        })
+        .await;
+    match res {
+        Ok((chat_data, Some((updated, Ok(changed))), true)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            if changed {
+                refresh_edit_card(
+                    ctx,
+                    chat_id,
+                    prompt_message_id,
+                    &chat_data,
+                    &updated,
+                    locale,
+                )
+                .await;
+            }
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(
+                        locale,
+                        "callback.target_selected",
+                        target = target_name
+                    )),
+                )
+                .await;
+        }
+        Ok((chat_data, Some((_, Err("missing_target"))), _)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.no_channel")),
+                )
+                .await;
+        }
+        Ok((chat_data, None | Some((_, Err("expired"))), _)) => {
+            let _ = ctx
+                .chat_store
+                .remove_edit_message(chat_id, prompt_message_id)
+                .await;
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.expired")),
+                )
+                .await;
+        }
+        Ok((chat_data, Some((_, Ok(_))), false)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_save_error")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let locale = resolve_locale(ctx, chat_id, user_lang).await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_read_error")),
+                )
+                .await;
+        }
+        _ => {}
+    }
+}
+
+async fn handle_template_page(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    page: usize,
+    user_lang: Option<&str>,
+) {
+    let ttl = ctx.config.edit_message_ttl;
+    let now = unix_now();
+    match ctx
+        .chat_store
+        .update_edit_message(chat_id, prompt_message_id, |_, edit| {
+            if edit.is_expired(now, ttl) {
+                return Err(());
+            }
+            let changed = edit.template_page != page;
+            edit.template_page = page;
+            Ok(changed)
+        })
+        .await
+    {
+        Ok((chat_data, Some((updated, Ok(changed))), true)) => {
+            if changed {
+                let locale =
+                    resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+                refresh_edit_card(
+                    ctx,
+                    chat_id,
+                    prompt_message_id,
+                    &chat_data,
+                    &updated,
+                    locale,
+                )
+                .await;
+            }
+            let _ = ctx
+                .sender
+                .answer_callback_query(callback_query_id, None)
+                .await;
+        }
+        Ok((chat_data, _, _)) => {
+            let _ = ctx
+                .chat_store
+                .remove_edit_message(chat_id, prompt_message_id)
+                .await;
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.expired")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let _ = ctx
+                .sender
+                .answer_callback_query(callback_query_id, None)
+                .await;
+        }
+    }
+}
+
+async fn handle_restore_caption(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    user_lang: Option<&str>,
+) {
+    let (chat_data, edit) = super::load_live_prompt(ctx, chat_id, prompt_message_id).await;
+    let locale = resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+    let Some(edit) = edit else {
+        let _ = ctx
+            .sender
+            .answer_callback_query(
+                callback_query_id,
+                Some(crate::tr!(locale, "callback.expired")),
+            )
+            .await;
+        return;
+    };
+    if edit.original_caption.is_empty()
+        || (edit.template.is_empty() && edit.current_caption == edit.original_caption)
+    {
+        let _ = ctx
+            .sender
+            .answer_callback_query(
+                callback_query_id,
+                Some(crate::tr!(locale, "callback.already_original")),
+            )
+            .await;
+        return;
+    }
+    let Some(first_forward_id) = edit.forward_message_ids.first().copied() else {
+        let _ = ctx
+            .sender
+            .answer_callback_query(callback_query_id, None)
+            .await;
+        return;
+    };
+    let original = edit.original_caption.clone();
+    match super::apply_caption_edit(
+        ctx.sender,
+        ChatId(chat_id),
+        MessageId(first_forward_id as i32),
+        original.clone(),
+    )
+    .await
+    {
+        super::EditOutcome::Applied => {
+            if let Ok((fresh_data, Some((updated, ())), true)) = ctx
+                .chat_store
+                .update_edit_message(chat_id, prompt_message_id, |_, record| {
+                    record.template.clear();
+                    record.current_caption = original;
+                })
+                .await
+            {
+                refresh_edit_card(
+                    ctx,
+                    chat_id,
+                    prompt_message_id,
+                    &fresh_data,
+                    &updated,
+                    locale,
+                )
+                .await;
+            }
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.caption_restored")),
+                )
+                .await;
+        }
+        super::EditOutcome::Failed(reason) => {
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(
+                        locale,
+                        "callback.restore_failed",
+                        reason = reason
+                    )),
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_toggle_spoiler(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    user_lang: Option<&str>,
+) {
+    let ttl = ctx.config.edit_message_ttl;
+    let now = unix_now();
+    match ctx
+        .chat_store
+        .update_edit_message(chat_id, prompt_message_id, |_, edit| {
+            if edit.is_expired(now, ttl) {
+                return Err(());
+            }
+            let next = !edit.effective_spoiler();
+            edit.spoiler_override = Some(next);
+            Ok(next)
+        })
+        .await
+    {
+        Ok((chat_data, Some((updated, Ok(enabled))), true)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            refresh_edit_card(
+                ctx,
+                chat_id,
+                prompt_message_id,
+                &chat_data,
+                &updated,
+                locale,
+            )
+            .await;
+            let state = if enabled {
+                crate::tr!(locale, "settings.state_on")
+            } else {
+                crate::tr!(locale, "settings.state_off")
+            };
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(
+                        locale,
+                        "callback.spoiler_toggled",
+                        state = state
+                    )),
+                )
+                .await;
+        }
+        Ok((chat_data, None | Some((_, Err(()))), _)) => {
+            let _ = ctx
+                .chat_store
+                .remove_edit_message(chat_id, prompt_message_id)
+                .await;
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.expired")),
+                )
+                .await;
+        }
+        Ok((chat_data, Some((_, Ok(_))), false)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_save_error")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let locale = resolve_locale(ctx, chat_id, user_lang).await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_read_error")),
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_toggle_silent(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    user_lang: Option<&str>,
+) {
+    let ttl = ctx.config.edit_message_ttl;
+    let now = unix_now();
+    match ctx
+        .chat_store
+        .update_edit_message(chat_id, prompt_message_id, |_, edit| {
+            if edit.is_expired(now, ttl) {
+                return Err(());
+            }
+            edit.silent = !edit.silent;
+            Ok(edit.silent)
+        })
+        .await
+    {
+        Ok((chat_data, Some((updated, Ok(silent))), true)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            refresh_edit_card(
+                ctx,
+                chat_id,
+                prompt_message_id,
+                &chat_data,
+                &updated,
+                locale,
+            )
+            .await;
+            let state = if silent {
+                crate::tr!(locale, "settings.state_on")
+            } else {
+                crate::tr!(locale, "settings.state_off")
+            };
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.silent_toggled", state = state)),
+                )
+                .await;
+        }
+        Ok((chat_data, None | Some((_, Err(()))), _)) => {
+            let _ = ctx
+                .chat_store
+                .remove_edit_message(chat_id, prompt_message_id)
+                .await;
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.expired")),
+                )
+                .await;
+        }
+        Ok((chat_data, Some((_, Ok(_))), false)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_save_error")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let locale = resolve_locale(ctx, chat_id, user_lang).await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_read_error")),
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_cycle_original(
+    ctx: &AppContext<'_>,
+    callback_query_id: CallbackQueryId,
+    chat_id: i64,
+    prompt_message_id: i64,
+    user_lang: Option<&str>,
+) {
+    let ttl = ctx.config.edit_message_ttl;
+    let now = unix_now();
+    match ctx
+        .chat_store
+        .update_edit_message(chat_id, prompt_message_id, |_, edit| {
+            if edit.is_expired(now, ttl) {
+                return Err(());
+            }
+            edit.original_file_mode = edit.original_file_mode.next();
+            Ok(edit.original_file_mode)
+        })
+        .await
+    {
+        Ok((chat_data, Some((updated, Ok(mode))), true)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            refresh_edit_card(
+                ctx,
+                chat_id,
+                prompt_message_id,
+                &chat_data,
+                &updated,
+                locale,
+            )
+            .await;
+            let mode_label = match mode {
+                OriginalFileMode::Off => crate::tr!(locale, "original_file.mode_off"),
+                OriginalFileMode::Attach => crate::tr!(locale, "original_file.mode_attach"),
+                OriginalFileMode::Replace => crate::tr!(locale, "original_file.mode_replace"),
+            };
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(
+                        locale,
+                        "callback.original_toggled",
+                        mode = mode_label
+                    )),
+                )
+                .await;
+        }
+        Ok((chat_data, None | Some((_, Err(()))), _)) => {
+            let _ = ctx
+                .chat_store
+                .remove_edit_message(chat_id, prompt_message_id)
+                .await;
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "callback.expired")),
+                )
+                .await;
+        }
+        Ok((chat_data, Some((_, Ok(_))), false)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_save_error")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let locale = resolve_locale(ctx, chat_id, user_lang).await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_read_error")),
+                )
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -512,7 +1142,11 @@ mod tests {
 
         assert_eq!(
             sender.calls(),
-            vec!["edit_message_caption", "answer_callback_query"]
+            vec![
+                "edit_message_caption",
+                "edit_message_text",
+                "answer_callback_query"
+            ]
         );
         // The raw template, including the [] the user edits into.
         assert_eq!(sender.captions(), vec!["<b>[]</b>"]);
@@ -1169,5 +1803,136 @@ mod tests {
             sender.answers().last().unwrap().as_deref(),
             Some("✅ Forwarded")
         );
+    }
+
+    #[tokio::test]
+    async fn target_switch_silent_and_forum_topic_options_propagate_to_copy_messages() {
+        use crate::media_sender::ForwardOptions;
+
+        let sender = MockSender::ok(vec![Outcome::CopyOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        ctx.chat_store
+            .update_with_edits(1, |data, edits| {
+                data.upsert_target(
+                    "main".into(),
+                    ForwardTarget {
+                        chat_id: -1001,
+                        thread_id: None,
+                        title: Some("Main".into()),
+                    },
+                );
+                data.upsert_target(
+                    "art".into(),
+                    ForwardTarget {
+                        chat_id: -1002,
+                        thread_id: Some(42),
+                        title: Some("Forum".into()),
+                    },
+                );
+                let edit = edits.get_mut(&PROMPT_ID).unwrap();
+                edit.target_name = Some("main".into());
+                edit.route_reason = Some("default".into());
+            })
+            .await
+            .unwrap();
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "ch|art", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|silent", None).await;
+        let updated = ctx.chat_store.get_edit_message(1, PROMPT_ID).await.unwrap();
+        assert_eq!(updated.target_name.as_deref(), Some("art"));
+        assert_eq!(updated.route_reason, None);
+        assert!(updated.silent);
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+        assert_eq!(
+            sender.copied_targets(),
+            vec![(
+                -1002,
+                ForwardOptions {
+                    thread_id: Some(42),
+                    disable_notification: true,
+                }
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn spoiler_toggle_forwards_via_file_id_with_updated_spoiler_and_caption() {
+        use crate::link_cache::CachedMediaKind;
+        use crate::media_sender::ForwardOptions;
+        use crate::state::SentMediaItem;
+
+        let sender = MockSender::ok(vec![Outcome::EditOk, Outcome::EditOk, Outcome::GroupOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        ctx.chat_store
+            .update_with_edits(1, |_, edits| {
+                let edit = edits.get_mut(&PROMPT_ID).unwrap();
+                edit.original_caption = "orig caption".into();
+                edit.current_caption = "orig caption".into();
+                edit.original_sensitive = false;
+                edit.sent_items = vec![SentMediaItem {
+                    message_id: FORWARDED_ID,
+                    kind: CachedMediaKind::Photo,
+                    file_id: "AgAC-1".into(),
+                    source_url: "https://pbs.twimg.com/media/1.jpg".into(),
+                    fallback_url: None,
+                    is_document: false,
+                }];
+            })
+            .await
+            .unwrap();
+
+        // Apply template, then restore original caption, then toggle spoiler on.
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|restore", None).await;
+        // Second restore reports already original without editing caption again.
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|restore", None).await;
+        assert_eq!(
+            sender.answers().last().unwrap().as_deref(),
+            Some("Caption is already the original one.")
+        );
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|spoiler", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|orig", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|orig", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "act|orig", None).await;
+        let edit = ctx.chat_store.get_edit_message(1, PROMPT_ID).await.unwrap();
+        assert_eq!(edit.original_file_mode, OriginalFileMode::Off);
+        assert!(edit.effective_spoiler());
+
+        // Confirm uses send_media_group (not copy_messages) because spoiler changed.
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+        assert!(sender.copied_batches().is_empty());
+        assert_eq!(
+            sender.group_sends(),
+            vec![(2, ForwardOptions::default(), vec![true], 0)]
+        );
+        assert_eq!(
+            sender.captions().last().map(String::as_str),
+            Some("orig caption")
+        );
+    }
+
+    #[tokio::test]
+    async fn template_pagination_updates_page_and_refreshes_card() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "tp|1", None).await;
+        assert_eq!(
+            ctx.chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .unwrap()
+                .template_page,
+            1
+        );
+        assert_eq!(sender.edited_texts().len(), 1);
     }
 }

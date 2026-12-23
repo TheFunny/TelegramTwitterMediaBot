@@ -8,10 +8,17 @@ use super::{
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale_from};
 use crate::media_sender::ChannelValidation;
-use crate::state::ChatData;
+use crate::state::{ChatData, DEFAULT_TARGET_NAME, ForwardTarget, OriginalFileMode};
 use teloxide::RequestError;
 use teloxide::types::{ChatId, Message, Recipient};
 use x_media::site::FORMAT_PLACEHOLDERS;
+
+/// Maximum number of named forward targets per chat. Keeps the edit-before-
+/// forward target selector row compact and readable.
+const MAX_FORWARD_TARGETS: usize = 10;
+/// Maximum UTF-8 byte length of a target alias (well under Telegram's 64-byte
+/// callback payload cap after the `ch|` prefix).
+const MAX_TARGET_NAME_BYTES: usize = 24;
 
 /// Cap on template names echoed by `/settings`: a chat with hundreds of
 /// templates must not produce a message Telegram rejects for length.
@@ -36,6 +43,41 @@ fn sorted_template_names(data: &ChatData) -> Vec<String> {
     names
 }
 
+/// Human-readable localized label for [`OriginalFileMode`].
+pub(crate) fn original_mode_label(locale: Locale, mode: OriginalFileMode) -> String {
+    match mode {
+        OriginalFileMode::Off => crate::tr!(locale, "original_file.mode_off"),
+        OriginalFileMode::Attach => crate::tr!(locale, "original_file.mode_attach"),
+        OriginalFileMode::Replace => crate::tr!(locale, "original_file.mode_replace"),
+    }
+}
+
+/// Formats a chat's active routing rules for `/settings` and `/set_route`.
+fn format_routing_lines(data: &ChatData, locale: Locale) -> Vec<String> {
+    let mut routes = Vec::new();
+    if let Some(default_name) = data.default_target_name() {
+        routes.push(crate::tr!(
+            locale,
+            "route.entry_default",
+            target = default_name
+        ));
+    }
+    if let Some(nsfw) = &data.routing.nsfw_target {
+        routes.push(crate::tr!(locale, "route.entry_nsfw", target = nsfw));
+    }
+    let mut site_rules: Vec<(&String, &String)> = data.routing.site_targets.iter().collect();
+    site_rules.sort_by_key(|(a, _)| *a);
+    for (site, target) in site_rules {
+        routes.push(crate::tr!(
+            locale,
+            "route.entry_site",
+            site = site,
+            target = target
+        ));
+    }
+    routes
+}
+
 /// `/settings`: what this chat is configured to do, readable by anyone in it
 /// (unlike `/bot_dict`, which dumps the raw state and is admin-only).
 fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> String {
@@ -52,9 +94,50 @@ fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> S
             default = default_language.display_label()
         )),
     }
-    match data.forward_channel_id {
-        Some(id) => lines.push(crate::tr!(locale, "settings.forward_channel_set", id = id)),
-        None => lines.push(crate::tr!(locale, "settings.forward_channel_unset")),
+    let targets = data.resolved_targets();
+    if targets.is_empty() {
+        lines.push(crate::tr!(locale, "settings.forward_channel_unset"));
+    } else if targets.len() == 1
+        && targets[0].0 == DEFAULT_TARGET_NAME
+        && targets[0].1.thread_id.is_none()
+        && targets[0].1.title.is_none()
+    {
+        lines.push(crate::tr!(
+            locale,
+            "settings.forward_channel_set",
+            id = targets[0].1.chat_id
+        ));
+    } else {
+        let default_name = data.default_target_name();
+        let target_lines: Vec<String> = targets
+            .iter()
+            .map(|(name, target)| {
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                let suffix = if is_default {
+                    crate::tr!(locale, "settings.default_badge")
+                } else {
+                    String::new()
+                };
+                format!("  {name}{suffix} => {}", target.display_label())
+            })
+            .collect();
+        lines.push(format!(
+            "{}\n{}",
+            crate::tr!(locale, "settings.forward_targets_header"),
+            target_lines.join("\n")
+        ));
+    }
+    let route_lines = format_routing_lines(data, locale);
+    if !route_lines.is_empty()
+        && (targets.len() > 1
+            || data.routing.nsfw_target.is_some()
+            || !data.routing.site_targets.is_empty())
+    {
+        lines.push(format!(
+            "{}\n  {}",
+            crate::tr!(locale, "settings.routes_header"),
+            route_lines.join("\n  ")
+        ));
     }
     let state = if data.edit_before_forward {
         crate::tr!(locale, "settings.state_on")
@@ -65,6 +148,11 @@ fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> S
         locale,
         "settings.edit_before_forward",
         state = state
+    ));
+    lines.push(crate::tr!(
+        locale,
+        "settings.original_file_mode",
+        mode = original_mode_label(locale, data.original_file_mode)
     ));
     let mut formats: Vec<String> = data
         .message_format
@@ -195,9 +283,169 @@ fn unknown_placeholder(format: &str) -> Option<&str> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedTargetSpec {
+    recipient: Recipient,
+    /// Normalized topic id (`None` for channels or General topic `1`).
+    thread_id: Option<i32>,
+    /// True when the user explicitly specified a topic id (even `1`), requiring
+    /// a forum supergroup during validation.
+    require_forum: bool,
+}
+
+fn parse_positive_topic_id(raw: &str) -> Option<i32> {
+    raw.parse::<i32>().ok().filter(|&id| id > 0)
+}
+
+/// Normalizes a Telegram Forum Topic id: Telegram rejects `message_thread_id=1`
+/// for the General topic in some Bot API methods, so `1` maps to `None`.
+fn normalize_thread_id(raw: Option<i32>) -> Option<i32> {
+    raw.filter(|&id| id > 1)
+}
+
+/// Parses a single target token (`@channel`, `@group/42`, `-100123`,
+/// `-100123/42`, `https://t.me/c/123456/42[/msg]`, `https://t.me/name[/42[/msg]]`).
+fn parse_target_token(raw: &str, extra_topic: Option<i32>) -> Option<ParsedTargetSpec> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return None;
+    }
+    // Strip optional scheme + t.me / telegram.me prefix.
+    let tme_path = token
+        .strip_prefix("https://t.me/")
+        .or_else(|| token.strip_prefix("http://t.me/"))
+        .or_else(|| token.strip_prefix("t.me/"))
+        .or_else(|| token.strip_prefix("https://telegram.me/"))
+        .or_else(|| token.strip_prefix("http://telegram.me/"))
+        .or_else(|| token.strip_prefix("telegram.me/"));
+
+    if let Some(path) = tme_path {
+        let path = path.split(['?', '#']).next().unwrap_or("");
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+        if segments[0] == "c" {
+            let internal_id = segments.get(1)?;
+            if !internal_id.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let chat_id: i64 = format!("-100{internal_id}").parse().ok()?;
+            let url_topic = match segments.get(2) {
+                Some(seg) => Some(parse_positive_topic_id(seg)?),
+                None => None,
+            };
+            let raw_topic = url_topic.or(extra_topic);
+            return Some(ParsedTargetSpec {
+                recipient: Recipient::Id(ChatId(chat_id)),
+                thread_id: normalize_thread_id(raw_topic),
+                require_forum: raw_topic.is_some(),
+            });
+        }
+        let username = segments[0];
+        if username.starts_with('+') || username == "joinchat" {
+            return None;
+        }
+        let url_topic = match segments.get(1) {
+            Some(seg) => Some(parse_positive_topic_id(seg)?),
+            None => None,
+        };
+        let raw_topic = url_topic.or(extra_topic);
+        return Some(ParsedTargetSpec {
+            recipient: Recipient::ChannelUsername(format!("@{username}")),
+            thread_id: normalize_thread_id(raw_topic),
+            require_forum: raw_topic.is_some(),
+        });
+    }
+
+    // Handle `<id_or_@username>/<topic_id>` shorthand.
+    let (base, slash_topic) = match token.split_once('/') {
+        Some((base, topic_str)) => (base, Some(parse_positive_topic_id(topic_str)?)),
+        None => (token, None),
+    };
+    let raw_topic = slash_topic.or(extra_topic);
+    if let Ok(id) = base.parse::<i64>() {
+        return Some(ParsedTargetSpec {
+            recipient: Recipient::Id(ChatId(id)),
+            thread_id: normalize_thread_id(raw_topic),
+            require_forum: raw_topic.is_some(),
+        });
+    }
+    if base.starts_with('@') && base.len() > 1 {
+        return Some(ParsedTargetSpec {
+            recipient: Recipient::ChannelUsername(base.to_string()),
+            thread_id: normalize_thread_id(raw_topic),
+            require_forum: raw_topic.is_some(),
+        });
+    }
+    None
+}
+
+fn looks_like_target_token(token: &str) -> bool {
+    parse_target_token(token, None).is_some()
+}
+
+fn valid_target_alias(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TARGET_NAME_BYTES
+        && !name.eq_ignore_ascii_case("all")
+        && name != "-"
+        && !name.contains('|')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Parses `/set_forward_channel` arguments into `(alias, ParsedTargetSpec)`.
+///
+/// Supported shapes:
+/// - `<target>` → `("default", target)`
+/// - `<target> <topic_id>` → `("default", target + topic_id)`
+/// - `<name> <target> [topic_id]` → `(name, target [+ topic_id])`
+fn parse_set_forward_args(arg: &str) -> Result<(String, ParsedTargetSpec), SetForwardChannelError> {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => Err(SetForwardChannelError::EmptyParameter),
+        [target] => {
+            let spec = parse_target_token(target, None)
+                .ok_or(SetForwardChannelError::InvalidTargetSpec)?;
+            Ok((DEFAULT_TARGET_NAME.to_string(), spec))
+        }
+        [first, second] => {
+            if looks_like_target_token(first)
+                && let Some(topic_id) = parse_positive_topic_id(second)
+            {
+                let spec = parse_target_token(first, Some(topic_id))
+                    .ok_or(SetForwardChannelError::InvalidTargetSpec)?;
+                return Ok((DEFAULT_TARGET_NAME.to_string(), spec));
+            }
+            let alias = *first;
+            if !valid_target_alias(alias) {
+                return Err(SetForwardChannelError::InvalidAlias);
+            }
+            let spec = parse_target_token(second, None)
+                .ok_or(SetForwardChannelError::InvalidTargetSpec)?;
+            Ok((alias.to_string(), spec))
+        }
+        [alias, target, topic] => {
+            if !valid_target_alias(alias) {
+                return Err(SetForwardChannelError::InvalidAlias);
+            }
+            let topic_id =
+                parse_positive_topic_id(topic).ok_or(SetForwardChannelError::InvalidTargetSpec)?;
+            let spec = parse_target_token(target, Some(topic_id))
+                .ok_or(SetForwardChannelError::InvalidTargetSpec)?;
+            Ok(((*alias).to_string(), spec))
+        }
+        _ => Err(SetForwardChannelError::EmptyParameter),
+    }
+}
+
+#[derive(Debug)]
 enum SetForwardChannelError {
     EmptyParameter,
+    InvalidAlias,
+    InvalidTargetSpec,
     NotChannel,
+    NotForum,
     NotAdmin,
     NotBotAdmin(RequestError),
     NotBotCanPost,
@@ -206,25 +454,23 @@ enum SetForwardChannelError {
 async fn validate_forward_channel(
     ctx: &AppContext<'_>,
     message: &Message,
-    channel: String,
-) -> Result<i64, SetForwardChannelError> {
-    if channel.is_empty() {
-        return Err(SetForwardChannelError::EmptyParameter);
-    }
+    spec: &ParsedTargetSpec,
+) -> Result<ForwardTarget, SetForwardChannelError> {
     let Some(sender) = message.from.as_ref() else {
         return Err(SetForwardChannelError::NotAdmin);
     };
-    let channel = match channel.parse::<i64>() {
-        Ok(id) => Recipient::Id(ChatId(id)),
-        Err(_) => Recipient::ChannelUsername(channel),
-    };
     match ctx
         .sender
-        .validate_forward_channel(channel, sender.id)
+        .validate_forward_channel(spec.recipient.clone(), spec.require_forum, sender.id)
         .await
     {
-        Ok(ChannelValidation::Valid { channel_id }) => Ok(channel_id),
+        Ok(ChannelValidation::Valid { channel_id, title }) => Ok(ForwardTarget {
+            chat_id: channel_id,
+            thread_id: spec.thread_id,
+            title,
+        }),
         Ok(ChannelValidation::NotChannel) => Err(SetForwardChannelError::NotChannel),
+        Ok(ChannelValidation::NotForum) => Err(SetForwardChannelError::NotForum),
         Ok(ChannelValidation::SenderNotAdmin) => Err(SetForwardChannelError::NotAdmin),
         Ok(ChannelValidation::BotCannotPost) => Err(SetForwardChannelError::NotBotCanPost),
         Err(e) => Err(SetForwardChannelError::NotBotAdmin(e)),
@@ -234,41 +480,93 @@ async fn validate_forward_channel(
 pub(super) async fn handle_set_forward_channel(
     ctx: &AppContext<'_>,
     message: &Message,
-    channel: String,
+    arg: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
     if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
-    let result = match validate_forward_channel(ctx, message, channel).await {
-        Ok(channel_id) => {
+    let (alias, spec) = match parse_set_forward_args(&arg) {
+        Ok(parsed) => parsed,
+        Err(SetForwardChannelError::EmptyParameter) => {
+            return reply_to_cmd(ctx, message, crate::tr!(locale, "forward_channel.usage")).await;
+        }
+        Err(SetForwardChannelError::InvalidAlias) => {
+            return reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(
+                    locale,
+                    "forward_channel.invalid_alias",
+                    max = MAX_TARGET_NAME_BYTES
+                ),
+            )
+            .await;
+        }
+        Err(SetForwardChannelError::InvalidTargetSpec) => {
+            return reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(locale, "forward_channel.invalid_target"),
+            )
+            .await;
+        }
+        Err(_) => unreachable!(),
+    };
+
+    let result = match validate_forward_channel(ctx, message, &spec).await {
+        Ok(target) => {
             let user_id = message.from.as_ref().map(|u| u.id.0 as i64).unwrap_or(-1);
+            let label = target.display_label();
+            let chat_id = target.chat_id;
+            let thread_id = target.thread_id;
+            let is_single_default = alias == DEFAULT_TARGET_NAME && thread_id.is_none();
             match ctx
                 .chat_store
                 .update(message.chat.id.0, |data| {
-                    data.forward_channel_id = Some(channel_id);
+                    data.normalize_legacy_forward();
+                    if data.forward_targets.len() >= MAX_FORWARD_TARGETS
+                        && !data.forward_targets.contains_key(&alias)
+                    {
+                        return Err(());
+                    }
+                    let count_before = data.forward_targets.len();
+                    data.upsert_target(alias.clone(), target);
+                    Ok(count_before)
                 })
                 .await
             {
-                Ok((_, persisted)) => {
+                Ok((Ok(count_before), true)) => {
                     log::info!(
-                        "forward channel set chat={} user={user_id} channel={channel_id} persisted={persisted}",
-                        message.chat.id.0
+                        "forward target set chat={} user={user_id} alias={} target={chat_id} thread={thread_id:?}",
+                        message.chat.id.0,
+                        super::super::log_escape(&alias),
                     );
-                    if persisted {
+                    if is_single_default && count_before == 0 {
                         crate::tr!(locale, "forward_channel.set_ok")
                     } else {
-                        chat_state_save_error(locale)
+                        crate::tr!(
+                            locale,
+                            "forward_channel.target_saved",
+                            name = alias,
+                            label = label
+                        )
                     }
                 }
+                Ok((Ok(_), false)) => chat_state_save_error(locale),
+                Ok((Err(()), _)) => crate::tr!(
+                    locale,
+                    "forward_channel.max_targets",
+                    max = MAX_FORWARD_TARGETS
+                ),
                 Err(()) => chat_state_read_error(locale),
             }
         }
-        Err(SetForwardChannelError::EmptyParameter) => {
-            crate::tr!(locale, "forward_channel.usage")
-        }
         Err(SetForwardChannelError::NotChannel) => {
             crate::tr!(locale, "forward_channel.not_channel")
+        }
+        Err(SetForwardChannelError::NotForum) => {
+            crate::tr!(locale, "forward_channel.not_forum")
         }
         Err(SetForwardChannelError::NotAdmin) => crate::tr!(locale, "forward_channel.not_admin"),
         Err(SetForwardChannelError::NotBotAdmin(e)) => {
@@ -277,6 +575,7 @@ pub(super) async fn handle_set_forward_channel(
         Err(SetForwardChannelError::NotBotCanPost) => {
             crate::tr!(locale, "forward_channel.not_bot_can_post")
         }
+        Err(_) => unreachable!(),
     };
     reply_to_cmd(ctx, message, result).await
 }
@@ -284,26 +583,233 @@ pub(super) async fn handle_set_forward_channel(
 pub(super) async fn handle_remove_forward_channel(
     ctx: &AppContext<'_>,
     message: &Message,
+    arg: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
     if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
+    let name = arg.trim().to_string();
     let text = match ctx
         .chat_store
         .update_with_edits(message.chat.id.0, |data, edits| {
-            if data.forward_channel_id.is_some() {
-                data.forward_channel_id = None;
-                data.edit_before_forward = false;
+            let targets = data.resolved_targets();
+            if targets.is_empty() {
+                return crate::tr!(locale, "forward_channel.none_to_remove");
+            }
+            if name.eq_ignore_ascii_case("all") {
+                data.clear_all_targets();
                 edits.clear();
-                crate::tr!(locale, "forward_channel.removed")
+                return crate::tr!(locale, "forward_channel.removed_all");
+            }
+            if name.is_empty() {
+                if targets.len() == 1 {
+                    data.clear_all_targets();
+                    edits.clear();
+                    return crate::tr!(locale, "forward_channel.removed");
+                }
+                let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
+                return crate::tr!(
+                    locale,
+                    "forward_channel.remove_specify",
+                    names = names.join(", ")
+                );
+            }
+            if data.remove_target(&name) {
+                if !data.has_forward_targets() {
+                    edits.clear();
+                } else {
+                    // Re-point any live prompt that targeted the deleted alias.
+                    let fallback = data.default_target_name();
+                    for edit in edits.values_mut() {
+                        if edit.target_name.as_deref() == Some(name.as_str()) {
+                            edit.target_name = fallback.clone();
+                            edit.route_reason = None;
+                        }
+                    }
+                }
+                crate::tr!(locale, "forward_channel.target_removed", name = name)
             } else {
-                crate::tr!(locale, "forward_channel.none_to_remove")
+                let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
+                crate::tr!(
+                    locale,
+                    "forward_channel.target_not_found",
+                    name = name,
+                    names = names.join(", ")
+                )
             }
         })
         .await
     {
         Ok((text, true)) => text,
+        Ok((_, false)) => chat_state_save_error(locale),
+        Err(()) => chat_state_read_error(locale),
+    };
+    reply_to_cmd(ctx, message, text).await
+}
+
+pub(super) async fn handle_set_route(
+    ctx: &AppContext<'_>,
+    message: &Message,
+    arg: String,
+    locale: Locale,
+) -> Result<(), RequestError> {
+    let chat_id = message.chat.id.0;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let data = ctx.chat_store.get(chat_id).await;
+        if !data.has_forward_targets() {
+            return reply_to_cmd(ctx, message, crate::tr!(locale, "route.no_targets")).await;
+        }
+        let routes = format_routing_lines(&data, locale);
+        let text = format!(
+            "{}\n  {}\n\n{}",
+            crate::tr!(locale, "route.current_header"),
+            routes.join("\n  "),
+            crate::tr!(locale, "route.usage")
+        );
+        return reply_to_cmd(ctx, message, text).await;
+    }
+    if !require_chat_admin(ctx, message, locale).await? {
+        return Ok(());
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let [rule_raw, target_raw] = parts.as_slice() else {
+        return reply_to_cmd(ctx, message, crate::tr!(locale, "route.usage")).await;
+    };
+    let rule_lower = rule_raw.to_ascii_lowercase();
+    enum RouteRule {
+        Default,
+        Nsfw,
+        Site(String),
+    }
+    let rule = if rule_lower == "default" {
+        RouteRule::Default
+    } else if rule_lower == "nsfw" {
+        RouteRule::Nsfw
+    } else {
+        let site = rule_lower.strip_prefix("site:").unwrap_or(&rule_lower);
+        if !x_media::site::site_ids().contains(&site) {
+            return reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(
+                    locale,
+                    "route.unknown_rule",
+                    sites = supported_sites_list(locale)
+                ),
+            )
+            .await;
+        }
+        RouteRule::Site(site.to_string())
+    };
+
+    let target_name = *target_raw;
+    let is_clear = target_name == "-";
+    let text = match ctx
+        .chat_store
+        .update(chat_id, |data| {
+            data.normalize_legacy_forward();
+            if !data.has_forward_targets() {
+                return crate::tr!(locale, "route.no_targets");
+            }
+            if !is_clear && !data.forward_targets.contains_key(target_name) {
+                let names: Vec<String> = data
+                    .resolved_targets()
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                return crate::tr!(
+                    locale,
+                    "forward_channel.target_not_found",
+                    name = target_name,
+                    names = names.join(", ")
+                );
+            }
+            match rule {
+                RouteRule::Default => {
+                    if is_clear {
+                        return crate::tr!(locale, "route.default_cannot_clear");
+                    }
+                    data.routing.default_target = Some(target_name.to_string());
+                    data.normalize_legacy_forward();
+                    crate::tr!(locale, "route.default_set", target = target_name)
+                }
+                RouteRule::Nsfw => {
+                    if is_clear {
+                        data.routing.nsfw_target = None;
+                        crate::tr!(locale, "route.nsfw_cleared")
+                    } else {
+                        data.routing.nsfw_target = Some(target_name.to_string());
+                        crate::tr!(locale, "route.nsfw_set", target = target_name)
+                    }
+                }
+                RouteRule::Site(site) => {
+                    if is_clear {
+                        data.routing.site_targets.remove(&site);
+                        crate::tr!(locale, "route.site_cleared", site = site)
+                    } else {
+                        data.routing
+                            .site_targets
+                            .insert(site.clone(), target_name.to_string());
+                        crate::tr!(locale, "route.site_set", site = site, target = target_name)
+                    }
+                }
+            }
+        })
+        .await
+    {
+        Ok((text, true)) => text,
+        Ok((_, false)) => chat_state_save_error(locale),
+        Err(()) => chat_state_read_error(locale),
+    };
+    reply_to_cmd(ctx, message, text).await
+}
+
+pub(super) async fn handle_original_file(
+    ctx: &AppContext<'_>,
+    message: &Message,
+    arg: String,
+    locale: Locale,
+) -> Result<(), RequestError> {
+    let chat_id = message.chat.id.0;
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let mode = ctx.chat_store.get(chat_id).await.original_file_mode;
+        return reply_to_cmd(
+            ctx,
+            message,
+            crate::tr!(
+                locale,
+                "original_file.current",
+                mode = original_mode_label(locale, mode)
+            ),
+        )
+        .await;
+    }
+    if !require_chat_admin(ctx, message, locale).await? {
+        return Ok(());
+    }
+    let Some(mode) = OriginalFileMode::parse_code(arg) else {
+        return reply_to_cmd(
+            ctx,
+            message,
+            crate::tr!(locale, "original_file.unknown", input = arg),
+        )
+        .await;
+    };
+    let text = match ctx
+        .chat_store
+        .update(chat_id, |data| {
+            data.original_file_mode = mode;
+        })
+        .await
+    {
+        Ok((_, true)) => crate::tr!(
+            locale,
+            "original_file.updated",
+            mode = original_mode_label(locale, mode)
+        ),
         Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
@@ -321,7 +827,7 @@ pub(super) async fn handle_edit_before_forward(
     let text = match ctx
         .chat_store
         .update_with_edits(message.chat.id.0, |data, edits| {
-            if data.forward_channel_id.is_none() {
+            if !data.has_forward_targets() {
                 crate::tr!(locale, "edit_before_forward.need_channel")
             } else if data.edit_before_forward {
                 data.edit_before_forward = false;
@@ -570,6 +1076,7 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            ..ChatData::default()
         };
         let text = settings_text(&configured, Locale::En, Locale::En);
         assert!(text.contains("Language: 简体中文 (zh-CN)"), "{text}");
@@ -667,7 +1174,7 @@ mod tests {
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
         let message = message_from(5, "/remove_forward_channel");
 
-        execute_command(&ctx, &message, Command::RemoveForwardChannel)
+        execute_command(&ctx, &message, Command::RemoveForwardChannel(String::new()))
             .await
             .unwrap();
 
@@ -697,7 +1204,7 @@ mod tests {
         for cmd in [
             Command::SetFormat("twitter {url}".into()),
             Command::EditBeforeForward,
-            Command::RemoveForwardChannel,
+            Command::RemoveForwardChannel(String::new()),
             Command::SetTemplate("x".into()),
             Command::RemoveTemplate("tpl".into()),
         ] {
@@ -866,6 +1373,7 @@ mod tests {
                 Outcome::MessageOk,
                 Outcome::ChannelCheck(ChannelValidation::Valid {
                     channel_id: -100777,
+                    title: None,
                 }),
                 Outcome::MessageOk,
             ],
@@ -900,6 +1408,7 @@ mod tests {
             Outcome::MessageOk,
             Outcome::ChannelCheck(ChannelValidation::Valid {
                 channel_id: -100555,
+                title: None,
             }),
             Outcome::MessageOk,
         ]);
@@ -908,7 +1417,7 @@ mod tests {
         let msg = message_from(5, "/cmd");
 
         // 1. /remove_forward_channel when unset & /edit_before_forward without channel.
-        execute_command(&ctx, &msg, Command::RemoveForwardChannel)
+        execute_command(&ctx, &msg, Command::RemoveForwardChannel(String::new()))
             .await
             .unwrap();
         execute_command(&ctx, &msg, Command::EditBeforeForward)
@@ -1041,5 +1550,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stores.chat_store().get(1).await.language, None);
+    }
+
+    #[test]
+    fn parse_target_specs_handles_channels_ids_and_forum_topic_links() {
+        use super::{ParsedTargetSpec, parse_set_forward_args, parse_target_token};
+        use teloxide::types::{ChatId, Recipient};
+
+        assert_eq!(
+            parse_target_token("https://t.me/c/123456789/42/999", None),
+            Some(ParsedTargetSpec {
+                recipient: Recipient::Id(ChatId(-100123456789)),
+                thread_id: Some(42),
+                require_forum: true,
+            })
+        );
+        // General topic (1) requires forum validation but stores thread_id=None.
+        assert_eq!(
+            parse_target_token("https://t.me/c/123456789/1", None),
+            Some(ParsedTargetSpec {
+                recipient: Recipient::Id(ChatId(-100123456789)),
+                thread_id: None,
+                require_forum: true,
+            })
+        );
+        assert_eq!(
+            parse_target_token("https://t.me/my_forum/77", None),
+            Some(ParsedTargetSpec {
+                recipient: Recipient::ChannelUsername("@my_forum".into()),
+                thread_id: Some(77),
+                require_forum: true,
+            })
+        );
+        assert_eq!(
+            parse_target_token("-100999/15", None),
+            Some(ParsedTargetSpec {
+                recipient: Recipient::Id(ChatId(-100999)),
+                thread_id: Some(15),
+                require_forum: true,
+            })
+        );
+
+        let (alias, spec) = parse_set_forward_args("art -100999 15").unwrap();
+        assert_eq!(alias, "art");
+        assert_eq!(spec.thread_id, Some(15));
+        assert!(spec.require_forum);
+
+        let (alias, spec) = parse_set_forward_args("-100999 15").unwrap();
+        assert_eq!(alias, "default");
+        assert_eq!(spec.thread_id, Some(15));
+    }
+
+    #[tokio::test]
+    async fn multi_target_routing_and_original_file_commands_work_end_to_end() {
+        let sender = MockSender::ok(vec![
+            Outcome::ChannelCheck(ChannelValidation::Valid {
+                channel_id: -1001,
+                title: Some("Main".into()),
+            }),
+            Outcome::MessageOk,
+            Outcome::ChannelCheck(ChannelValidation::Valid {
+                channel_id: -1002,
+                title: Some("NSFW".into()),
+            }),
+            Outcome::MessageOk,
+            Outcome::ChannelCheck(ChannelValidation::Valid {
+                channel_id: -1003,
+                title: Some("Forum".into()),
+            }),
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+            Outcome::MessageOk,
+        ]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let msg = message_from(5, "/cmd");
+
+        execute_command(&ctx, &msg, Command::SetForwardChannel("main @main".into()))
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::SetForwardChannel("r18 @r18".into()))
+            .await
+            .unwrap();
+        execute_command(
+            &ctx,
+            &msg,
+            Command::SetForwardChannel("art https://t.me/c/3/42".into()),
+        )
+        .await
+        .unwrap();
+        execute_command(&ctx, &msg, Command::SetRoute("nsfw r18".into()))
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::SetRoute("site:pixiv art".into()))
+            .await
+            .unwrap();
+        execute_command(&ctx, &msg, Command::OriginalFile("attach".into()))
+            .await
+            .unwrap();
+
+        let data = stores.chat_store().get(1).await;
+        assert_eq!(data.forward_targets.len(), 3);
+        assert_eq!(data.forward_targets["art"].thread_id, Some(42));
+        assert_eq!(data.routing.nsfw_target.as_deref(), Some("r18"));
+        assert_eq!(
+            data.routing.site_targets.get("pixiv").map(String::as_str),
+            Some("art")
+        );
+        assert_eq!(
+            data.original_file_mode,
+            crate::state::OriginalFileMode::Attach
+        );
+
+        // Removing without name when multiple targets exist prompts the user.
+        execute_command(&ctx, &msg, Command::RemoveForwardChannel(String::new()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.forward_targets.len(), 3);
+
+        // Removing one named target cleans up its routing rule.
+        execute_command(&ctx, &msg, Command::RemoveForwardChannel("r18".into()))
+            .await
+            .unwrap();
+        let data = stores.chat_store().get(1).await;
+        assert_eq!(data.forward_targets.len(), 2);
+        assert_eq!(data.routing.nsfw_target, None);
     }
 }

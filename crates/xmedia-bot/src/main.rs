@@ -441,6 +441,7 @@ async fn edit_expired_prompt(
             ChatId(chat_id),
             MessageId(prompt_message_id as i32),
             send::edit_prompt_expired_text(locale),
+            None,
         )
         .await
     {
@@ -655,6 +656,7 @@ mod tests {
                     template: String::new(),
                     created_at: crate::db::unix_now(),
                     locale: None,
+                    ..EditMessage::default()
                 },
             )
             .await
@@ -671,6 +673,7 @@ mod tests {
                     template: String::new(),
                     created_at: stale,
                     locale: Some(i18n::Locale::ZhCn),
+                    ..EditMessage::default()
                 },
             )
             .await

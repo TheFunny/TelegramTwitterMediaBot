@@ -33,12 +33,25 @@ pub(crate) enum Command {
     )]
     Language(String),
     #[command(
-        description = "Set forward channel (@channel or ID)",
-        parse_with = parse_single_arg
+        description = "Set or add a forward target (@channel, ID, or topic link)",
+        parse_with = parse_arg_remainder
     )]
     SetForwardChannel(String),
-    #[command(description = "Remove forward channel")]
-    RemoveForwardChannel,
+    #[command(
+        description = "Remove a forward target (optional name or 'all')",
+        parse_with = parse_arg_remainder
+    )]
+    RemoveForwardChannel(String),
+    #[command(
+        description = "Configure auto-routing rules (default/nsfw/site)",
+        parse_with = parse_arg_remainder
+    )]
+    SetRoute(String),
+    #[command(
+        description = "Set original image file forwarding mode (off/attach/replace)",
+        parse_with = parse_single_arg
+    )]
+    OriginalFile(String),
     #[command(description = "Toggle edit-before-forward")]
     EditBeforeForward,
     #[command(
@@ -131,6 +144,11 @@ pub(crate) fn localized_bot_commands(locale: Locale) -> Vec<BotCommand> {
             "remove_forward_channel",
             crate::tr!(locale, "commands.remove_forward_channel"),
         ),
+        BotCommand::new("set_route", crate::tr!(locale, "commands.set_route")),
+        BotCommand::new(
+            "original_file",
+            crate::tr!(locale, "commands.original_file"),
+        ),
         BotCommand::new(
             "edit_before_forward",
             crate::tr!(locale, "commands.edit_before_forward"),
@@ -216,9 +234,11 @@ pub(crate) async fn execute_command(
         Command::SetForwardChannel(channel) => {
             config::handle_set_forward_channel(ctx, message, channel, locale).await
         }
-        Command::RemoveForwardChannel => {
-            config::handle_remove_forward_channel(ctx, message, locale).await
+        Command::RemoveForwardChannel(name) => {
+            config::handle_remove_forward_channel(ctx, message, name, locale).await
         }
+        Command::SetRoute(arg) => config::handle_set_route(ctx, message, arg, locale).await,
+        Command::OriginalFile(arg) => config::handle_original_file(ctx, message, arg, locale).await,
         Command::EditBeforeForward => {
             config::handle_edit_before_forward(ctx, message, locale).await
         }
@@ -572,15 +592,40 @@ mod tests {
             ("/edit_before_forward", |c| {
                 matches!(c, Command::EditBeforeForward)
             }),
-            ("/remove_forward_channel", |c| {
-                matches!(c, Command::RemoveForwardChannel)
-            }),
+            (
+                "/remove_forward_channel",
+                |c| matches!(c, Command::RemoveForwardChannel(a) if a.is_empty()),
+            ),
+            (
+                "/remove_forward_channel r18",
+                |c| matches!(c, Command::RemoveForwardChannel(a) if a == "r18"),
+            ),
+            (
+                "/set_route",
+                |c| matches!(c, Command::SetRoute(a) if a.is_empty()),
+            ),
+            (
+                "/set_route nsfw r18",
+                |c| matches!(c, Command::SetRoute(a) if a == "nsfw r18"),
+            ),
+            (
+                "/original_file",
+                |c| matches!(c, Command::OriginalFile(a) if a.is_empty()),
+            ),
+            (
+                "/original_file attach",
+                |c| matches!(c, Command::OriginalFile(a) if a == "attach"),
+            ),
             ("/bot_dict", |c| matches!(c, Command::BotDict)),
             ("/status", |c| matches!(c, Command::Status)),
             ("/recheck_pixiv", |c| matches!(c, Command::RecheckPixiv)),
             (
                 "/set_forward_channel @a_channel",
                 |c| matches!(c, Command::SetForwardChannel(a) if a == "@a_channel"),
+            ),
+            (
+                "/set_forward_channel art https://t.me/c/123456/42",
+                |c| matches!(c, Command::SetForwardChannel(a) if a == "art https://t.me/c/123456/42"),
             ),
             (
                 "/set_template tpl",
@@ -635,15 +680,15 @@ mod tests {
     #[test]
     fn parse_single_arg_matches_split_semantics() {
         assert!(matches!(
-            Command::parse("/set_forward_channel", ""),
-            Ok(Command::SetForwardChannel(arg)) if arg.is_empty()
+            Command::parse("/original_file", ""),
+            Ok(Command::OriginalFile(arg)) if arg.is_empty()
         ));
         assert!(matches!(
             Command::parse("/set_template tpl", ""),
             Ok(Command::SetTemplate(arg)) if arg == "tpl"
         ));
         assert!(matches!(
-            Command::parse("/set_forward_channel @a extra", ""),
+            Command::parse("/original_file attach extra", ""),
             Err(ParseError::TooManyArguments {
                 expected: 1,
                 found: 2,

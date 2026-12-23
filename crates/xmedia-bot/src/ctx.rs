@@ -298,6 +298,7 @@ pub(crate) mod test_support {
                         template: template.to_string(),
                         created_at,
                         locale: None,
+                        ..EditMessage::default()
                     },
                 );
             })

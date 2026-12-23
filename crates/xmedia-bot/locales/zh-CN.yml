@@ -11,8 +11,10 @@ commands:
   start: "开始使用"
   help: "查看命令帮助"
   language: "设置聊天语言（auto 自动检测）"
-  set_forward_channel: "设置转发频道（@频道 或 ID）"
-  remove_forward_channel: "移除转发频道"
+  set_forward_channel: "设置或添加转发目标（@频道、ID 或话题链接）"
+  remove_forward_channel: "移除转发目标（可选指定名称或 all）"
+  set_route: "配置自动路由规则（default/nsfw/站点）"
+  original_file: "设置原图文件转发模式（off/attach/replace）"
   edit_before_forward: "开关转发前编辑说明"
   set_template: "回复含 [] 的消息保存为模板"
   remove_template: "删除已保存的模板"
@@ -39,7 +41,10 @@ help:
   footer: |-
     参数说明
       /language [语言码|auto] — 查看或切换聊天语言
-      /set_forward_channel <@频道 或 频道 ID>
+      /set_forward_channel [名称] <@频道、ID 或话题链接> [话题 ID]
+      /remove_forward_channel [名称|all]
+      /set_route [default|nsfw|site:<站点>] <目标名|->
+      /original_file [off|attach|replace]
       /set_template <名称> — 回复一条包含 [] 的消息即可保存为模板
       /remove_template <名称> — 可通过 /settings 查看已保存的模板名
       /set_format <站点> <格式> — 传入 '-' 恢复内置格式
@@ -67,7 +72,11 @@ hints:
 settings:
   forward_channel_set: "转发频道：%{id}"
   forward_channel_unset: "转发频道：未设置（使用 /set_forward_channel <@频道 或 ID>）"
+  forward_targets_header: "转发目标："
+  default_badge: " [默认]"
+  routes_header: "自动路由："
   edit_before_forward: "转发前编辑：%{state}"
+  original_file_mode: "原图文件模式：%{mode}"
   state_on: "开启"
   state_off: "关闭"
   language_auto: "语言：自动检测（默认回退：%{default}）"
@@ -93,26 +102,77 @@ language:
 
 forward_channel:
   set_ok: "已设置转发频道。"
-  usage: "用法：/set_forward_channel <@频道 或 频道 ID>"
-  not_channel: "指定的 ID 或用户名不是频道。"
-  not_admin: "你不是该频道的管理员。"
+  target_saved: "已将转发目标「%{name}」设置为 %{label}。"
+  usage: "用法：/set_forward_channel [名称] <@频道、ID 或 t.me 话题链接> [话题 ID]"
+  invalid_alias: "目标名称无效（最多 %{max} 字节，不可含空格或 '|'，不可为 all 或 -）。"
+  invalid_target: "无法识别的目标格式，请使用 @频道、-100… ID、-100…/话题ID 或 t.me 链接。"
+  max_targets: "当前聊天已达到转发目标上限（最多 %{max} 个）。"
+  not_channel: "指定的 ID 或用户名不是频道或已开启话题的超级群组。"
+  not_forum: "指定的群组未开启话题（Forum Topics）功能。"
+  not_admin: "你不是该频道或群组的管理员。"
   not_bot_admin: |-
     %{error}
-    请先将机器人添加为该频道的管理员。
-  not_bot_can_post: "机器人没有在该频道发帖的权限。"
+    请先将机器人添加为该频道或群组的管理员。
+  not_bot_can_post: "机器人没有在该频道或群组发帖的权限。"
   removed: "已移除转发频道。"
+  removed_all: "已移除全部转发目标。"
+  target_removed: "已移除转发目标「%{name}」。"
+  remove_specify: "当前配置了多个转发目标（%{names}），请指定要移除的名称或输入 all。"
+  target_not_found: "未找到名为「%{name}」的转发目标。已保存：%{names}"
   none_to_remove: "当前未设置转发频道。"
+
+route:
+  no_targets: "尚未配置转发目标，请先使用 /set_forward_channel 添加。"
+  current_header: "当前自动路由规则："
+  entry_default: "default => %{target}"
+  entry_nsfw: "nsfw => %{target}"
+  entry_site: "site:%{site} => %{target}"
+  usage: "用法：/set_route <default|nsfw|site:<站点>> <目标名|->"
+  unknown_rule: "未知路由规则。请使用 default、nsfw 或 site:<站点>（%{sites}）。"
+  default_cannot_clear: "默认目标不可清空，请使用 /set_route default <目标名> 切换。"
+  default_set: "已将默认转发目标设为「%{target}」。"
+  nsfw_set: "敏感/NSFW 帖子将自动路由至「%{target}」。"
+  nsfw_cleared: "已清除 NSFW 路由规则（将按站点/默认规则转发）。"
+  site_set: "%{site} 帖子将自动路由至「%{target}」。"
+  site_cleared: "已清除 %{site} 路由规则。"
+
+original_file:
+  mode_off: "关"
+  mode_attach: "附带原图"
+  mode_replace: "仅发原图"
+  current: |-
+    当前原图文件转发模式：%{mode}。
+    可选模式：off（仅发压缩预览图）、attach（预览图 + 附带原图文件）、replace（仅以原图文件替代照片）。
+    使用 /original_file <off|attach|replace> 切换。
+  updated: "原图文件转发模式已切换为：%{mode}。"
+  unknown: "未知模式 '%{input}'。可选：off、attach、replace。"
 
 edit_before_forward:
   need_channel: "请先通过 /set_forward_channel 设置转发频道。"
   disabled: "已关闭转发前编辑。"
   enabled: "已开启转发前编辑。"
   caption_update_failed: "无法更新文案（%{reason}），请重新发送以重试。"
-  prompt: "回复此消息可修改文案，或点击下方模板按钮，完成后点击 ↩️ 确认转发。%{ttl} 后过期，确认前不会转发。"
-  hidden_templates: "（另有 %{count} 个模板未显示，可使用 /remove_template 清理。）"
+  prompt: "回复此消息可修改文案，或点击下方模板/选项按钮，完成后点击确认转发。%{ttl} 后过期，确认前不会转发。"
+  status_target: "• 目标：%{target}"
+  status_target_routed: "• 目标：%{target}（路由：%{route}）"
+  route_default: "默认"
+  route_nsfw: "NSFW"
+  route_site: "站点:%{site}"
+  status_caption_default: "• 文案：默认文案"
+  status_caption_custom: "• 文案：自定义文案"
+  status_caption_template: "• 文案：模板「%{name}」"
+  status_options: "• 选项：%{options}"
+  opt_spoiler: "剧透 %{state}"
+  opt_silent: "静音 %{state}"
+  opt_original: "原图 %{mode}"
   expired: "⌛ 已过期 — 未转发任何消息。"
   button_confirm: "↩️ 确认转发"
+  button_confirm_target: "📤 确认转发 → %{target}"
   button_skip: "🛑 跳过"
+  button_spoiler: "🙈 剧透:%{state}"
+  button_silent: "🔕 静音:%{state}"
+  button_original: "📎 原图:%{mode}"
+  button_restore: "↩️ 恢复原案"
   persist_failed: "无法保存转发前编辑提示 — 未转发任何消息。"
   open_failed: "无法发送转发前编辑提示 — 未转发任何消息。"
 
@@ -182,6 +242,13 @@ callback:
   forward_failed: "转发失败：%{reason}"
   forward_failed_partway: "转发中途失败：%{reason}"
   template_apply_failed: "无法应用模板：%{reason}"
+  target_selected: "已切换目标至「%{target}」。"
+  already_original: "当前已是原始文案。"
+  caption_restored: "已恢复原始文案。"
+  restore_failed: "无法恢复文案：%{reason}"
+  spoiler_toggled: "剧透遮罩：%{state}。"
+  silent_toggled: "静默转发：%{state}。"
+  original_toggled: "原图模式：%{mode}。"
 
 duration:
   hours: "%{n} 小时"

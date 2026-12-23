@@ -11,15 +11,27 @@ use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQueryId, ChatAction, ChatId, ChatMember, ChatMemberKind, InlineKeyboardMarkup,
     InlineQueryId, InlineQueryResult, InputFile, InputMedia, Message, MessageId, ParseMode,
-    Recipient, ReplyParameters, UserId,
+    Recipient, ReplyParameters, ThreadId, UserId,
 };
 
+/// Optional delivery controls shared by media sends and message copies
+/// (Forum Topic routing and silent delivery).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardOptions {
+    pub thread_id: Option<i32>,
+    pub disable_notification: bool,
+}
+
 /// Result of verifying whether a Telegram target can be bound as a chat's
-/// forward channel for `sender_id`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// forward destination (channel or supergroup Forum Topic) for `sender_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelValidation {
-    Valid { channel_id: i64 },
+    Valid {
+        channel_id: i64,
+        title: Option<String>,
+    },
     NotChannel,
+    NotForum,
     SenderNotAdmin,
     BotCannotPost,
 }
@@ -63,40 +75,45 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// cover the fallback and classification logic without touching the
 /// Telegram API.
 pub trait MediaSender: Send + Sync {
-    /// Sends a media group, replying to `reply_to`.
+    /// Sends a media group, optionally replying to `reply_to` and applying
+    /// [`ForwardOptions`] (forum topic / silent notification).
     fn send_media_group(
         &self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         items: Vec<InputMedia>,
     ) -> BoxFuture<'_, Result<Vec<Message>, RequestError>>;
 
-    /// Sends a lone animation, replying to `reply_to`.
+    /// Sends a lone animation, optionally replying to `reply_to`.
     fn send_animation<'a>(
         &'a self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         caption: &'a str,
         spoiler: bool,
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>>;
 
-    /// Sends a single file as a document (used for photos whose >20:1 aspect
-    /// ratio Telegram rejects on `sendPhoto`).
+    /// Sends a single file as a document (used for >20:1 tall photos and
+    /// single-photo lossless original delivery).
     fn send_document<'a>(
         &'a self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         caption: Option<&'a str>,
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>>;
 
-    /// Copies messages between chats (forward to channel).
+    /// Copies messages between chats (forward to channel / forum topic).
     fn copy_messages(
         &self,
         to: ChatId,
         from: ChatId,
         ids: Vec<MessageId>,
+        opts: ForwardOptions,
     ) -> BoxFuture<'_, Result<Vec<MessageId>, RequestError>>;
 
     /// Sends a plain text message, optionally replying to `reply_to` and
@@ -139,14 +156,15 @@ pub trait MediaSender: Send + Sync {
         text: Option<String>,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
 
-    /// Rewrites a message's text and drops its inline keyboard: the
-    /// edit-expiry sweep rewriting a prompt whose record expired (a button left
-    /// behind could only answer "Expired").
+    /// Rewrites a message's text and inline keyboard (`None` clears the
+    /// keyboard, e.g. when expiring a prompt; `Some(markup)` updates the
+    /// interactive edit-before-forward panel in place).
     fn edit_message_text(
         &self,
         chat_id: ChatId,
         message_id: MessageId,
         text: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
 
     /// Rewrites a message's caption, always with HTML parse mode (every caller
@@ -180,11 +198,13 @@ pub trait MediaSender: Send + Sync {
         user_id: UserId,
     ) -> BoxFuture<'_, Result<bool, RequestError>>;
 
-    /// Verifies that `channel` is a Telegram channel where `sender_id` is an
-    /// administrator and this bot is an administrator with post permissions.
+    /// Verifies that `channel` is a Telegram channel (or forum supergroup when
+    /// `require_forum` is set or targeting a forum's General topic) where
+    /// `sender_id` is an administrator and this bot can post.
     fn validate_forward_channel(
         &self,
         channel: Recipient,
+        require_forum: bool,
         sender_id: UserId,
     ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>>;
 }
@@ -193,7 +213,8 @@ impl MediaSender for Bot {
     fn send_media_group(
         &self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         items: Vec<InputMedia>,
     ) -> BoxFuture<'_, Result<Vec<Message>, RequestError>> {
         Box::pin(async move {
@@ -204,16 +225,26 @@ impl MediaSender for Bot {
                 .await;
             // `<Bot as Requester>::` disambiguates from this trait's same-named
             // method (teloxide's API lives in the `Requester` trait).
-            <Bot as Requester>::send_media_group(self, chat_id, items)
-                .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply())
-                .await
+            let mut request = <Bot as Requester>::send_media_group(self, chat_id, items);
+            if let Some(reply_to) = reply_to {
+                request = request
+                    .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+            }
+            if let Some(thread_id) = opts.thread_id {
+                request = request.message_thread_id(ThreadId(MessageId(thread_id)));
+            }
+            if opts.disable_notification {
+                request = request.disable_notification(true);
+            }
+            request.await
         })
     }
 
     fn send_animation<'a>(
         &'a self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         caption: &'a str,
         spoiler: bool,
         file: InputFile,
@@ -224,8 +255,17 @@ impl MediaSender for Bot {
                 .await;
             let mut request = <Bot as Requester>::send_animation(self, chat_id, file)
                 .caption(caption)
-                .parse_mode(ParseMode::Html)
-                .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+                .parse_mode(ParseMode::Html);
+            if let Some(reply_to) = reply_to {
+                request = request
+                    .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+            }
+            if let Some(thread_id) = opts.thread_id {
+                request = request.message_thread_id(ThreadId(MessageId(thread_id)));
+            }
+            if opts.disable_notification {
+                request = request.disable_notification(true);
+            }
             if spoiler {
                 request = request.has_spoiler(true);
             }
@@ -236,7 +276,8 @@ impl MediaSender for Bot {
     fn send_document<'a>(
         &'a self,
         chat_id: ChatId,
-        reply_to: MessageId,
+        reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         caption: Option<&'a str>,
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
@@ -244,8 +285,17 @@ impl MediaSender for Bot {
             crate::handlers::RATE_LIMITERS
                 .acquire_chat_and_global(chat_id.0, 1.0)
                 .await;
-            let mut request = <Bot as Requester>::send_document(self, chat_id, file)
-                .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+            let mut request = <Bot as Requester>::send_document(self, chat_id, file);
+            if let Some(reply_to) = reply_to {
+                request = request
+                    .reply_parameters(ReplyParameters::new(reply_to).allow_sending_without_reply());
+            }
+            if let Some(thread_id) = opts.thread_id {
+                request = request.message_thread_id(ThreadId(MessageId(thread_id)));
+            }
+            if opts.disable_notification {
+                request = request.disable_notification(true);
+            }
             if let Some(caption) = caption.filter(|c| !c.is_empty()) {
                 request = request.caption(caption).parse_mode(ParseMode::Html);
             }
@@ -258,6 +308,7 @@ impl MediaSender for Bot {
         to: ChatId,
         from: ChatId,
         ids: Vec<MessageId>,
+        opts: ForwardOptions,
     ) -> BoxFuture<'_, Result<Vec<MessageId>, RequestError>> {
         Box::pin(async move {
             // Channel forwards are the burstiest path (batch copies); pace
@@ -265,7 +316,14 @@ impl MediaSender for Bot {
             crate::handlers::RATE_LIMITERS
                 .acquire_chat_and_global(to.0, ids.len() as f64)
                 .await;
-            <Bot as Requester>::copy_messages(self, to, from, ids).await
+            let mut request = <Bot as Requester>::copy_messages(self, to, from, ids);
+            if let Some(thread_id) = opts.thread_id {
+                request = request.message_thread_id(ThreadId(MessageId(thread_id)));
+            }
+            if opts.disable_notification {
+                request = request.disable_notification(true);
+            }
+            request.await
         })
     }
 
@@ -345,13 +403,14 @@ impl MediaSender for Bot {
         chat_id: ChatId,
         message_id: MessageId,
         text: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
             crate::handlers::RATE_LIMITERS
                 .acquire_chat_and_global(chat_id.0, 1.0)
                 .await;
             <Bot as Requester>::edit_message_text(self, chat_id, message_id, text)
-                .reply_markup(InlineKeyboardMarkup::default())
+                .reply_markup(reply_markup.unwrap_or_default())
                 .await
                 .map(|_| ())
         })
@@ -421,6 +480,7 @@ impl MediaSender for Bot {
     fn validate_forward_channel(
         &self,
         channel: Recipient,
+        require_forum: bool,
         sender_id: UserId,
     ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>> {
         Box::pin(async move {
@@ -435,10 +495,24 @@ impl MediaSender for Bot {
                     return Err(e);
                 }
             };
-            if !chat.is_channel() {
+            let is_channel = chat.is_channel();
+            let is_forum_supergroup = matches!(
+                &chat.kind,
+                teloxide::types::ChatFullInfoKind::Public(public)
+                    if matches!(
+                        &public.kind,
+                        teloxide::types::ChatFullInfoPublicKind::Supergroup(sg) if sg.is_forum
+                    )
+            );
+            if require_forum {
+                if !is_forum_supergroup {
+                    return Ok(ChannelValidation::NotForum);
+                }
+            } else if !is_channel && !is_forum_supergroup {
                 return Ok(ChannelValidation::NotChannel);
             }
             let channel_id = chat.id.0;
+            let title = chat.title().map(str::to_string);
             let admins =
                 match <Bot as Requester>::get_chat_administrators(self, channel.clone()).await {
                     Ok(admins) => admins,
@@ -459,32 +533,55 @@ impl MediaSender for Bot {
             })
             .await?;
             Ok(evaluate_forward_channel(
-                true, channel_id, &admins, sender_id, bot_id,
+                is_channel,
+                is_forum_supergroup,
+                require_forum,
+                channel_id,
+                title,
+                &admins,
+                sender_id,
+                bot_id,
             ))
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_forward_channel(
     is_channel: bool,
+    is_forum_supergroup: bool,
+    require_forum: bool,
     channel_id: i64,
+    title: Option<String>,
     admins: &[teloxide::types::ChatMember],
     sender_id: UserId,
     bot_id: UserId,
 ) -> ChannelValidation {
-    if !is_channel {
+    if require_forum {
+        if !is_forum_supergroup {
+            return ChannelValidation::NotForum;
+        }
+    } else if !is_channel && !is_forum_supergroup {
         return ChannelValidation::NotChannel;
     }
     if !admins.iter().any(|admin| admin.user.id == sender_id) {
         return ChannelValidation::SenderNotAdmin;
     }
-    let bot_ok = admins
-        .iter()
-        .any(|admin| admin.user.id == bot_id && admin.can_post_messages());
+    let bot_ok = if is_channel {
+        admins
+            .iter()
+            .any(|admin| admin.user.id == bot_id && admin.can_post_messages())
+    } else {
+        // Supergroup administrators do not carry `can_post_messages` (a
+        // channel-only flag); being an administrator grants posting rights.
+        admins
+            .iter()
+            .any(|admin| admin.user.id == bot_id && is_chat_admin_member(admin))
+    };
     if !bot_ok {
         return ChannelValidation::BotCannotPost;
     }
-    ChannelValidation::Valid { channel_id }
+    ChannelValidation::Valid { channel_id, title }
 }
 
 #[cfg(test)]
@@ -614,17 +711,33 @@ mod tests {
         let bot = UserId(20);
 
         assert_eq!(
-            evaluate_forward_channel(false, -1001, &[], sender, bot),
+            evaluate_forward_channel(false, false, false, -1001, None, &[], sender, bot),
             ChannelValidation::NotChannel
         );
         assert_eq!(
-            evaluate_forward_channel(true, -1001, &[admin_member(20, true)], sender, bot),
+            evaluate_forward_channel(true, false, true, -1001, None, &[], sender, bot),
+            ChannelValidation::NotForum
+        );
+        assert_eq!(
+            evaluate_forward_channel(
+                true,
+                false,
+                false,
+                -1001,
+                Some("Ch".into()),
+                &[admin_member(20, true)],
+                sender,
+                bot
+            ),
             ChannelValidation::SenderNotAdmin
         );
         assert_eq!(
             evaluate_forward_channel(
                 true,
+                false,
+                false,
                 -1001,
+                Some("Ch".into()),
                 &[admin_member(10, true), admin_member(20, false)],
                 sender,
                 bot
@@ -634,12 +747,35 @@ mod tests {
         assert_eq!(
             evaluate_forward_channel(
                 true,
+                false,
+                false,
                 -1001,
+                Some("Ch".into()),
                 &[admin_member(10, true), admin_member(20, true)],
                 sender,
                 bot
             ),
-            ChannelValidation::Valid { channel_id: -1001 }
+            ChannelValidation::Valid {
+                channel_id: -1001,
+                title: Some("Ch".into()),
+            }
+        );
+        // Forum supergroups allow admins without channel-only `can_post_messages`.
+        assert_eq!(
+            evaluate_forward_channel(
+                false,
+                true,
+                true,
+                -1002,
+                Some("Forum".into()),
+                &[admin_member(10, false), admin_member(20, false)],
+                sender,
+                bot
+            ),
+            ChannelValidation::Valid {
+                channel_id: -1002,
+                title: Some("Forum".into()),
+            }
         );
     }
 }

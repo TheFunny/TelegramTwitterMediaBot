@@ -270,6 +270,7 @@ mod tests {
                         template: String::new(),
                         created_at: crate::db::unix_now(),
                         locale: None,
+                        ..crate::state::EditMessage::default()
                     },
                 );
             })

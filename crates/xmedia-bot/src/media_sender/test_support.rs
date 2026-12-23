@@ -9,7 +9,7 @@ use teloxide::types::InlineQueryResult;
 
 /// One scripted outcome, consumed front-to-back; the last entry repeats
 /// for further calls of the same method kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     GroupOk,
     GroupErr,
@@ -123,9 +123,8 @@ pub(crate) mod fake_api {
         match method {
             "CopyMessages" => serde_json::json!([{ "message_id": 11 }]),
             "SendMediaGroup" => serde_json::json!([minimal_message()]),
-            "SendMessage" | "SendAnimation" | "SendDocument" | "EditMessageCaption" => {
-                minimal_message()
-            }
+            "SendMessage" | "SendAnimation" | "SendDocument" | "EditMessageCaption"
+            | "EditMessageText" => minimal_message(),
             _ => serde_json::Value::Bool(true),
         }
     }
@@ -228,6 +227,9 @@ pub(crate) mod fake_api {
     }
 }
 
+/// Recorded details of one `send_media_group` call: `(chat_id, opts, spoilers, doc_count)`.
+pub(crate) type GroupSendRecord = (i64, ForwardOptions, Vec<bool>, usize);
+
 /// Replays a script and records what was sent, so tests can assert the
 /// user-visible text a path produced.
 pub(crate) struct MockSender {
@@ -243,6 +245,14 @@ pub(crate) struct MockSender {
     group_sizes: Mutex<Vec<usize>>,
     /// Message ID batches passed to each `copy_messages` call, in order.
     copied_batches: Mutex<Vec<Vec<i64>>>,
+    /// `(to_chat_id, ForwardOptions)` passed to each `copy_messages` call.
+    copied_targets: Mutex<Vec<(i64, ForwardOptions)>>,
+    /// `(chat_id, ForwardOptions, has_spoiler_flags, doc_count)` per `send_media_group`.
+    group_sends: Mutex<Vec<GroupSendRecord>>,
+    /// `(chat_id, ForwardOptions)` per `send_document`.
+    doc_sends: Mutex<Vec<(i64, ForwardOptions)>>,
+    /// Inline keyboards passed to `send_message` / `edit_message_text`.
+    markups: Mutex<Vec<Option<InlineKeyboardMarkup>>>,
     answers: Mutex<Vec<Option<String>>>,
     /// `(chat, message, text)` of every text rewrite, in order.
     edited_texts: Mutex<Vec<(i64, i64, String)>>,
@@ -326,6 +336,10 @@ impl MockSender {
             captions: Mutex::new(Vec::new()),
             group_sizes: Mutex::new(Vec::new()),
             copied_batches: Mutex::new(Vec::new()),
+            copied_targets: Mutex::new(Vec::new()),
+            group_sends: Mutex::new(Vec::new()),
+            doc_sends: Mutex::new(Vec::new()),
+            markups: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             edited_texts: Mutex::new(Vec::new()),
             animation_files: Mutex::new(Vec::new()),
@@ -399,6 +413,27 @@ impl MockSender {
         self.copied_batches.lock().clone()
     }
 
+    /// `(to_chat_id, ForwardOptions)` for each `copy_messages` call.
+    pub(crate) fn copied_targets(&self) -> Vec<(i64, ForwardOptions)> {
+        self.copied_targets.lock().clone()
+    }
+
+    /// `(chat_id, ForwardOptions, spoiler_flags, doc_count)` for each `send_media_group`.
+    pub(crate) fn group_sends(&self) -> Vec<GroupSendRecord> {
+        self.group_sends.lock().clone()
+    }
+
+    /// `(chat_id, ForwardOptions)` for each `send_document`.
+    #[allow(dead_code)]
+    pub(crate) fn doc_sends(&self) -> Vec<(i64, ForwardOptions)> {
+        self.doc_sends.lock().clone()
+    }
+
+    /// Inline keyboards passed to `send_message` and `edit_message_text`.
+    pub(crate) fn markups(&self) -> Vec<Option<InlineKeyboardMarkup>> {
+        self.markups.lock().clone()
+    }
+
     /// Toast texts of the answered callback queries, in order.
     pub(crate) fn answers(&self) -> Vec<Option<String>> {
         self.answers.lock().clone()
@@ -433,7 +468,7 @@ impl MockSender {
         }
         let idx = (*cursor).min(script.len() - 1);
         *cursor = idx + 1;
-        script[idx]
+        script[idx].clone()
     }
 
     fn error(&self) -> RequestError {
@@ -444,21 +479,37 @@ impl MockSender {
 impl MediaSender for MockSender {
     fn send_media_group(
         &self,
-        _chat_id: ChatId,
-        _reply_to: MessageId,
+        chat_id: ChatId,
+        _reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         items: Vec<InputMedia>,
     ) -> BoxFuture<'_, Result<Vec<Message>, RequestError>> {
         Box::pin(async move {
             self.group_sizes.lock().push(items.len());
+            let mut spoilers = Vec::new();
+            let mut docs = 0usize;
+            for item in &items {
+                match item {
+                    InputMedia::Photo(photo) => spoilers.push(photo.has_spoiler),
+                    InputMedia::Video(video) => spoilers.push(video.has_spoiler),
+                    InputMedia::Animation(animation) => spoilers.push(animation.has_spoiler),
+                    InputMedia::Document(_) => docs += 1,
+                    _ => {}
+                }
+            }
+            self.group_sends
+                .lock()
+                .push((chat_id.0, opts, spoilers, docs));
             // Record the captions exactly as Telegram receives them (only
-            // the first item of a group carries one), so tests can assert
-            // what a recipient sees.
+            // the first item of a group carries one, or the last document), so
+            // tests can assert what a recipient sees.
             self.captions
                 .lock()
                 .extend(items.iter().filter_map(|item| match item {
                     InputMedia::Photo(photo) => photo.caption.clone(),
                     InputMedia::Video(video) => video.caption.clone(),
                     InputMedia::Animation(animation) => animation.caption.clone(),
+                    InputMedia::Document(doc) => doc.caption.clone(),
                     _ => None,
                 }));
             match self.next("send_media_group") {
@@ -472,7 +523,8 @@ impl MediaSender for MockSender {
     fn send_animation<'a>(
         &'a self,
         _chat_id: ChatId,
-        _reply_to: MessageId,
+        _reply_to: Option<MessageId>,
+        _opts: ForwardOptions,
         caption: &'a str,
         _spoiler: bool,
         file: InputFile,
@@ -500,12 +552,14 @@ impl MediaSender for MockSender {
 
     fn send_document<'a>(
         &'a self,
-        _chat_id: ChatId,
-        _reply_to: MessageId,
+        chat_id: ChatId,
+        _reply_to: Option<MessageId>,
+        opts: ForwardOptions,
         caption: Option<&'a str>,
         _file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
         Box::pin(async move {
+            self.doc_sends.lock().push((chat_id.0, opts));
             if let Some(caption) = caption {
                 self.captions.lock().push(caption.to_string());
             }
@@ -519,14 +573,16 @@ impl MediaSender for MockSender {
 
     fn copy_messages(
         &self,
-        _to: ChatId,
+        to: ChatId,
         _from: ChatId,
         ids: Vec<MessageId>,
+        opts: ForwardOptions,
     ) -> BoxFuture<'_, Result<Vec<MessageId>, RequestError>> {
         Box::pin(async move {
             self.copied_batches
                 .lock()
                 .push(ids.iter().map(|id| id.0 as i64).collect());
+            self.copied_targets.lock().push((to.0, opts));
             if let Some(notify) = &self.copy_started {
                 notify.notify_one();
             }
@@ -546,13 +602,14 @@ impl MediaSender for MockSender {
         _chat_id: ChatId,
         text: String,
         reply_to: Option<MessageId>,
-        _reply_markup: Option<InlineKeyboardMarkup>,
+        reply_markup: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'_, Result<i64, RequestError>> {
         Box::pin(async move {
             self.messages.lock().push(text);
             self.message_replies
                 .lock()
                 .push(reply_to.map(|id| id.0 as i64));
+            self.markups.lock().push(reply_markup);
             match self.next("send_message") {
                 Outcome::MessageOk => Ok(MockSender::SENT_ID),
                 Outcome::MessageErr => Err(self.error()),
@@ -619,15 +676,15 @@ impl MediaSender for MockSender {
         chat_id: ChatId,
         message_id: MessageId,
         text: String,
+        reply_markup: Option<InlineKeyboardMarkup>,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
-        // Always succeeds: the only caller is the expiry sweep, which
-        // tolerates a failure (a prompt the user already deleted), so the
-        // script stays free for the call the test is about.
+        // Always succeeds: used by the expiry sweep and live edit-card refreshes.
         Box::pin(async move {
             self.calls.lock().push("edit_message_text");
             self.edited_texts
                 .lock()
                 .push((chat_id.0, message_id.0 as i64, text));
+            self.markups.lock().push(reply_markup);
             Ok(())
         })
     }
@@ -696,6 +753,7 @@ impl MediaSender for MockSender {
     fn validate_forward_channel(
         &self,
         _channel: Recipient,
+        _require_forum: bool,
         _sender_id: UserId,
     ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>> {
         Box::pin(async move {

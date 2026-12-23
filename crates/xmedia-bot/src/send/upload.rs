@@ -4,14 +4,15 @@
 
 use super::input_media::{input_file_for, item_url, media_from};
 use super::{
-    MediaItemPayload, MediaRef, SendError, Task, classify_to_send_error, retry_delay_seconds,
+    MediaItemPayload, MediaRef, OriginalDocItem, SendError, Task, classify_to_send_error,
+    retry_delay_seconds,
 };
-use crate::media_sender::MediaSender;
+use crate::media_sender::{ForwardOptions, MediaSender};
 use crate::photo::{self, PhotoPrep};
 use std::sync::LazyLock;
 use teloxide::RequestError;
 use teloxide::prelude::*;
-use teloxide::types::{ChatId, InputFile, InputMedia, MessageId};
+use teloxide::types::{ChatId, InputFile, InputMedia, InputMediaDocument, MessageId, ParseMode};
 use tempfile::NamedTempFile;
 use x_media::site::FetchError;
 
@@ -718,14 +719,15 @@ async fn deliver_prepared_batch(
     }
 
     let chat = ChatId(chat_id);
-    let reply = MessageId(reply_to as i32);
+    let reply = Some(MessageId(reply_to as i32));
+    let opts = ForwardOptions::default();
     let mut sent = Vec::with_capacity(group_items.len() + doc_paths.len());
     let mut sent_indices = Vec::with_capacity(group_items.len() + doc_paths.len());
     let mut docs = doc_paths.into_iter();
 
     if first_is_doc && let Some((index, first_doc)) = docs.next() {
         match sender
-            .send_document(chat, reply, caption, InputFile::file(first_doc))
+            .send_document(chat, reply, opts, caption, InputFile::file(first_doc))
             .await
         {
             Ok(message) => {
@@ -750,7 +752,10 @@ async fn deliver_prepared_batch(
         );
     }
     for (chunk_items, chunk_indices) in group_chunks {
-        match sender.send_media_group(chat, reply, chunk_items).await {
+        match sender
+            .send_media_group(chat, reply, opts, chunk_items)
+            .await
+        {
             Ok(messages) => {
                 sent.extend(messages);
                 sent_indices.extend(chunk_indices);
@@ -766,7 +771,7 @@ async fn deliver_prepared_batch(
     }
     for (index, doc_path) in docs {
         match sender
-            .send_document(chat, reply, None, InputFile::file(doc_path))
+            .send_document(chat, reply, opts, None, InputFile::file(doc_path))
             .await
         {
             Ok(message) => {
@@ -785,6 +790,231 @@ async fn deliver_prepared_batch(
     Ok(sent)
 }
 
+/// Derives a safe filename for an uploaded lossless original document from its
+/// source URL path, falling back to `original_<idx>.<ext>` using the sniffed
+/// extension when the URL has no usable basename.
+pub(super) fn original_filename(url: &str, ext: &str, idx: usize) -> String {
+    let from_url = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segs| segs.next_back().map(str::to_string))
+        })
+        .map(|seg| {
+            seg.chars()
+                .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty() && s != "." && s != "..");
+    match from_url {
+        Some(name) if name.contains('.') => name,
+        Some(stem) => format!("{stem}.{ext}"),
+        None => format!("original_{}.{ext}", idx + 1),
+    }
+}
+
+struct PreparedOriginalDoc {
+    index: usize,
+    file: NamedTempFile,
+    file_name: String,
+    bytes_written: u64,
+}
+
+async fn download_original_file(
+    url: &str,
+    key: &str,
+    index: usize,
+) -> Result<(NamedTempFile, &'static str, u64), FallbackError> {
+    let classify = |e: FetchError| {
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        classify_download_error_with_ctx(e, key, index, host.as_deref())
+    };
+    let file = tokio::task::spawn_blocking(|| {
+        tempfile::Builder::new()
+            .prefix(x_media::TEMP_FILE_PREFIX)
+            .tempfile()
+    })
+    .await
+    .map_err(|e| FallbackError::Permanent {
+        message: format!("temp file worker panicked: {e}"),
+    })?
+    .map_err(|e| FallbackError::Permanent {
+        message: format!("temp file failed: {e}"),
+    })?;
+    let std_file = file
+        .as_file()
+        .try_clone()
+        .map_err(|e| FallbackError::Permanent {
+            message: format!("temp file failed: {e}"),
+        })?;
+    let mut out = tokio::fs::File::from_std(std_file);
+    let streamed = x_media::site::download_media_to_file_with_timeout(
+        url,
+        MAX_MEDIA_UPLOAD_BYTES,
+        FALLBACK_DOWNLOAD_TOTAL,
+        &mut out,
+    )
+    .await
+    .map_err(classify)?;
+    drop(out);
+    let ext = sniff_ext(streamed.head_bytes());
+    Ok((file, ext, streamed.bytes_written))
+}
+
+async fn prepare_original_doc(
+    item: OriginalDocItem,
+    index: usize,
+    key: &str,
+) -> Result<PreparedOriginalDoc, FallbackError> {
+    match download_original_file(&item.url, key, index).await {
+        Ok((file, ext, bytes_written)) => Ok(PreparedOriginalDoc {
+            index,
+            file,
+            file_name: original_filename(&item.url, ext, index),
+            bytes_written,
+        }),
+        Err(FallbackError::MediaTooLarge) => {
+            let Some(fallback) = item.fallback_url.as_deref() else {
+                return Err(FallbackError::Permanent {
+                    message: "original file exceeds Telegram 50 MiB document upload limit".into(),
+                });
+            };
+            log::debug!(
+                "original file exceeded 50 MiB for [key={key}] item={index}; trying fallback"
+            );
+            let (file, ext, bytes_written) = download_original_file(fallback, key, index)
+                .await
+                .map_err(|err| match err {
+                    FallbackError::MediaTooLarge => FallbackError::Permanent {
+                        message: "fallback original file exceeds Telegram 50 MiB limit".into(),
+                    },
+                    other => other,
+                })?;
+            Ok(PreparedOriginalDoc {
+                index,
+                file,
+                file_name: original_filename(fallback, ext, index),
+                bytes_written,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Streams a batch of lossless original photos (bypassing photo compression)
+/// and delivers them as `Document` messages/albums under
+/// [`MAX_MEDIA_GROUP_UPLOAD_BYTES`]. Returns the count of delivered items on
+/// success, or `(delivered_so_far, SendError)` on failure so the caller can
+/// advance `item_offset` without duplicating already-sent files.
+pub(super) async fn forward_originals_batch(
+    sender: &dyn MediaSender,
+    to_chat_id: i64,
+    opts: ForwardOptions,
+    batch: &[OriginalDocItem],
+    caption: Option<&str>,
+    key: &str,
+    build_resume_task: impl Fn(usize) -> Task,
+) -> Result<usize, SendError> {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, item) in batch.iter().enumerate() {
+        let item = item.clone();
+        let key = key.to_string();
+        set.spawn(async move {
+            let _permit = PREP_SLOTS.acquire().await.expect("upload semaphore closed");
+            prepare_original_doc(item, i, &key).await
+        });
+    }
+    let mut prepared: Vec<Option<PreparedOriginalDoc>> = (0..batch.len()).map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        let doc = match joined {
+            Ok(Ok(doc)) => doc,
+            Ok(Err(err)) => return Err(SendError::from_fallback(err, build_resume_task(0))),
+            Err(e) => {
+                return Err(SendError::Permanent {
+                    message: format!("original upload worker panicked: {e}"),
+                    task: Box::new(build_resume_task(0)),
+                });
+            }
+        };
+        let idx = doc.index;
+        prepared[idx] = Some(doc);
+    }
+    let docs: Vec<PreparedOriginalDoc> = prepared
+        .into_iter()
+        .map(|d| d.expect("every original doc was prepared"))
+        .collect();
+
+    // Partition into sub-groups staying under Telegram's 50 MB total multipart cap.
+    let mut partitions: Vec<Vec<PreparedOriginalDoc>> = Vec::new();
+    let mut current: Vec<PreparedOriginalDoc> = Vec::new();
+    let mut current_bytes: u64 = 0;
+    for doc in docs {
+        if !current.is_empty()
+            && current_bytes.saturating_add(doc.bytes_written) > MAX_MEDIA_GROUP_UPLOAD_BYTES
+        {
+            partitions.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(doc.bytes_written);
+        current.push(doc);
+    }
+    if !current.is_empty() {
+        partitions.push(current);
+    }
+
+    let chat = ChatId(to_chat_id);
+    let mut delivered = 0usize;
+    let mut caption_pending = caption.filter(|c| !c.is_empty());
+    for part in partitions {
+        let count = part.len();
+        let part_caption = caption_pending.take();
+        if count == 1 {
+            let doc = &part[0];
+            let file = InputFile::file(doc.file.path()).file_name(doc.file_name.clone());
+            if let Err(err) = sender
+                .send_document(chat, None, opts, part_caption, file)
+                .await
+            {
+                return Err(classify_to_send_error(
+                    &err,
+                    build_resume_task(delivered),
+                    "original document upload failed",
+                ));
+            }
+        } else {
+            // In Telegram document albums, placing the caption on the last item
+            // renders it cleanly underneath the whole album.
+            let last_idx = count - 1;
+            let media: Vec<InputMedia> = part
+                .iter()
+                .enumerate()
+                .map(|(i, doc)| {
+                    let file = InputFile::file(doc.file.path()).file_name(doc.file_name.clone());
+                    let mut doc_media = InputMediaDocument::new(file).parse_mode(ParseMode::Html);
+                    if i == last_idx
+                        && let Some(cap) = part_caption
+                    {
+                        doc_media = doc_media.caption(cap);
+                    }
+                    InputMedia::Document(doc_media)
+                })
+                .collect();
+            if let Err(err) = sender.send_media_group(chat, None, opts, media).await {
+                return Err(classify_to_send_error(
+                    &err,
+                    build_resume_task(delivered),
+                    "original document album upload failed",
+                ));
+            }
+        }
+        delivered += count;
+    }
+    Ok(delivered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::default_meta;
@@ -800,6 +1030,30 @@ mod tests {
         assert_eq!(sniff_ext(b"GIF89a"), "gif");
         assert_eq!(sniff_ext(b"\x00\x00\x00\x18ftypisom"), "mp4");
         assert_eq!(sniff_ext(b"something else"), "bin");
+    }
+
+    #[test]
+    fn original_filename_preserves_basename_and_falls_back_cleanly() {
+        assert_eq!(
+            original_filename(
+                "https://i.pximg.net/img-original/img/2026/01/01/12345_p0.png",
+                "png",
+                0
+            ),
+            "12345_p0.png"
+        );
+        assert_eq!(
+            original_filename(
+                "https://pbs.twimg.com/media/ABC123?format=png&name=orig",
+                "png",
+                0
+            ),
+            "ABC123.png"
+        );
+        assert_eq!(
+            original_filename("https://example.com/", "jpg", 2),
+            "original_3.jpg"
+        );
     }
 
     #[test]
@@ -1088,6 +1342,7 @@ mod tests {
             ]],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         };
         advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
         match task {
@@ -1215,6 +1470,7 @@ mod tests {
             ],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         };
         advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
         match task {
@@ -1362,6 +1618,7 @@ mod tests {
             ],
             batch_index: 0,
             sent_message_ids: vec![],
+            sent_items: vec![],
         };
         advance_partial_batch(&mut task, &sent, &[0, 1]);
         match task {

@@ -4,7 +4,8 @@
 
 use super::{MediaItemPayload, MediaRef, is_http_url};
 use teloxide::types::{
-    InputFile, InputMedia, InputMediaAnimation, InputMediaPhoto, InputMediaVideo, ParseMode,
+    InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto,
+    InputMediaVideo, ParseMode,
 };
 
 /// The item's media string, whether it is a URL/path or a file id — callers
@@ -83,6 +84,13 @@ pub(super) fn media_from(
             }
             InputMedia::Animation(media)
         }
+        MediaItemPayload::Document { .. } => {
+            let mut media = InputMediaDocument::new(file).parse_mode(ParseMode::Html);
+            if let Some(caption) = caption {
+                media = media.caption(caption);
+            }
+            InputMedia::Document(media)
+        }
     };
     // The thumbnail comes off the item itself — only local multipart files are
     // attached because Telegram Bot API rejects remote HTTP(S) URLs on
@@ -127,6 +135,7 @@ mod tests {
             notify_chat_id: Some(1),
             notify_message_id: Some(2),
             locale: None,
+            ..Delivery::default()
         };
         let task = Task::from_items(
             delivery,
