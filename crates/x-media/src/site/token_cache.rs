@@ -156,7 +156,7 @@ mod tests {
         assert!(cache.read_at(now).is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_callers_share_single_flight_refresh() {
         let cache = Arc::new(ExpiringToken::<String>::new());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -172,7 +172,7 @@ mod tests {
                 cache
                     .get_or_refresh(|| async {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                         Ok::<_, ()>(("fresh-token".to_string(), Duration::from_secs(60)))
                     })
                     .await

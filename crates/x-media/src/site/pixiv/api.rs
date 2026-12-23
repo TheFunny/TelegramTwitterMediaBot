@@ -280,7 +280,6 @@ pub async fn fetch(illust_id: u64) -> Result<Illustration, FetchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dotenvy::dotenv;
 
     /// An empty or whitespace-only `PIXIV_REFRESH_TOKEN` (what compose injects
     /// for a blank `.env` value, and what an unset GitHub secret looks like)
@@ -301,7 +300,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "live network: requires outbound HTTPS to oauth.secure.pixiv.net"]
     async fn live_validate_with_bogus_token_fails() {
-        dotenv().ok();
         let client = PixivAPI::new("bogus_token_for_testing".to_string());
         let result = client.get_access_token().await;
         assert!(matches!(result, Err(FetchError::Blocked)), "got {result:?}");

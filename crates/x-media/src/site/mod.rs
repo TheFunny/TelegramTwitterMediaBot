@@ -716,13 +716,12 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retry_backoff_releases_fetch_slot_for_other_sites() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
-        let sleeping = Arc::new(AtomicBool::new(false));
+        let sleeping = Arc::new(tokio::sync::Notify::new());
 
         let retrying = {
             let gate = Arc::clone(&gate);
@@ -732,9 +731,9 @@ mod tests {
                     &gate,
                     2,
                     |err| matches!(err, FetchError::RateLimited { .. }),
-                    |_, _| Duration::from_millis(200),
+                    |_, _| Duration::from_secs(10),
                     |_, _, _| {
-                        sleeping.store(true, Ordering::SeqCst);
+                        sleeping.notify_one();
                     },
                     |attempt| async move {
                         if attempt == 0 {
@@ -751,11 +750,9 @@ mod tests {
             })
         };
 
-        while !sleeping.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
+        sleeping.notified().await;
 
-        // While the rate-limited fetch is sleeping on its 200ms backoff,
+        // While the rate-limited fetch is sleeping on its 10s backoff,
         // another fetch must acquire the sole permit immediately instead of
         // starving until the sleep ends.
         let other = tokio::time::timeout(

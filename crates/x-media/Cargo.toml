@@ -23,5 +23,4 @@ log = "0.4"
 tokio = { version = "1.40", features = ["time", "rt", "fs", "io-util", "process", "sync"] }
 
 [dev-dependencies]
-tokio = { version = "1.40", features = ["macros", "rt-multi-thread"] }
-dotenvy = "0.15"
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "test-util"] }

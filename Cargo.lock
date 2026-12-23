@@ -3143,7 +3143,6 @@ name = "x-media"
 version = "1.11.3"
 dependencies = [
  "bytes",
- "dotenvy",
  "html-escape",
  "log",
  "rand 0.10.5",
