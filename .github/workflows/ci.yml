@@ -16,9 +16,11 @@ name: CI
 #             gate; no secrets needed.
 #   deny    — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
 #             crate bans, registry sources) running in parallel with `test`.
-#   infra   — static lint for workflows (actionlint), Dockerfile (hadolint),
-#             entrypoint script (shellcheck), compose syntax, and .env.example
-#             parity.
+#   infra    — static lint for workflows (actionlint), Dockerfile (hadolint),
+#              entrypoint script (shellcheck), compose syntax, and .env.example
+#              parity.
+#   coverage — PR / manual-dispatch llvm-cov summary written to the job summary
+#              (skipped on release gates so publishes stay fast).
 #
 # Every action is pinned to a commit SHA (Dependabot keeps the pins current);
 # `dtolnay/rust-toolchain` deliberately stays on its channel ref, because the
@@ -121,6 +123,9 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       # `--locked` on every cargo invocation: the version bump edits
       # Cargo.lock by hand (AGENTS.md), so a stale lock must fail here instead
       # of being silently re-resolved — otherwise CI tests a different
@@ -131,7 +136,9 @@ jobs:
       - name: Lint (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run offline tests
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
+      - name: Run doc tests
+        run: cargo test --doc --workspace --locked
       # The release profile (lto/strip/codegen-units=1, overflow checks off)
       # was otherwise only exercised by the Docker build on master/tag. Same
       # package the Dockerfile builds; the cache keeps it cheap after the
@@ -189,3 +196,34 @@ jobs:
               sys.exit(1)
           print(f"Verified {len(compose_vars)} compose env vars in .env.example")
           '
+
+  # Line/region/function coverage summary for PRs and manual runs; skipped on
+  # release gates (`inputs.gate`) so publishing stays fast.
+  coverage:
+    needs: changes
+    if: always() && !cancelled() && !inputs.gate && needs.changes.result != 'failure' && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+      - name: Generate coverage summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="$(cargo llvm-cov nextest --workspace --locked --summary-only)"
+          echo "$summary"
+          {
+            echo "### Test Coverage"
+            echo '```text'
+            echo "$summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
