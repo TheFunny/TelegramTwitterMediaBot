@@ -940,6 +940,98 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
 }
 
 #[cfg(test)]
+pub(super) mod fixtures {
+    use super::*;
+    use crate::ctx::test_support::{cached_photo, photo_item};
+    use teloxide::{ApiError, RequestError};
+
+    /// Telegram's "I could not fetch this URL" error, which triggers the
+    /// download-and-reupload fallback.
+    pub(super) fn media_fetch_error() -> RequestError {
+        RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()))
+    }
+
+    pub(super) fn default_meta(caption: &str) -> SendMeta {
+        SendMeta {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            caption: caption.into(),
+            source_url: "https://x.com/u/status/1".into(),
+            edit_before_forward: false,
+            forward_channel_id: None,
+            notify_chat_id: Some(1),
+            notify_message_id: Some(2),
+            cache_data: None,
+            locale: None,
+        }
+    }
+
+    pub(super) fn sequence_task(media: &str) -> Task {
+        sequence_task_with(media, "cap", None)
+    }
+
+    /// A media-group task; `text` (when given) rides in the link-cache
+    /// snapshot as `content`, which is where the quote threshold reads it.
+    pub(super) fn sequence_task_with(media: &str, caption: &str, text: Option<&str>) -> Task {
+        let mut meta = default_meta(caption);
+        meta.cache_data = text.map(|text| CachedPost {
+            url: "https://x.com/u/status/1".into(),
+            caption: caption.into(),
+            title: String::new(),
+            content: text.into(),
+            author: "me".into(),
+            author_url: "https://x.com/u".into(),
+            tags: String::new(),
+            sensitive: false,
+            media: vec![],
+            alias_keys: vec![],
+            pre_escaped: false,
+        });
+        Task::SendMediaSequence {
+            meta,
+            media_batches: vec![vec![photo_item(media, false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        }
+    }
+
+    pub(super) fn animation_task(media: &str) -> Task {
+        Task::SendAnimation {
+            meta: default_meta("cap"),
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::Source(media.into()),
+                has_spoiler: false,
+            },
+        }
+    }
+
+    pub(super) fn forward_task(message_ids: Vec<i64>) -> Task {
+        Task::ForwardMessages {
+            from_chat_id: 1,
+            to_chat_id: 2,
+            message_ids,
+            forward_offset: 0,
+            notify_chat_id: None,
+            notify_message_id: None,
+            locale: None,
+        }
+    }
+
+    pub(super) fn cached_sequence_task() -> Task {
+        let mut meta = default_meta("cap");
+        meta.notify_chat_id = None;
+        meta.notify_message_id = None;
+        meta.cache_data = Some(cached_photo());
+        Task::SendMediaSequence {
+            meta,
+            media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::upload::sniff_ext;
     use super::*;
@@ -1172,53 +1264,10 @@ mod tests {
 
     // ── MediaSender-mock tests: fallback trigger + error classification ──
 
+    use super::fixtures::{
+        animation_task, forward_task, media_fetch_error, sequence_task, sequence_task_with,
+    };
     use crate::media_sender::test_support::{MockSender, Outcome};
-
-    /// Telegram's "I could not fetch this URL" error, which triggers the
-    /// download-and-reupload fallback.
-    fn media_fetch_error() -> RequestError {
-        RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()))
-    }
-
-    fn sequence_task(media: &str) -> Task {
-        sequence_task_with(media, "cap", None)
-    }
-
-    /// A media-group task; `text` (when given) rides in the link-cache
-    /// snapshot as `content`, which is where the quote threshold reads it.
-    fn sequence_task_with(media: &str, caption: &str, text: Option<&str>) -> Task {
-        Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: caption.into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                // The snapshot splits the post's text into title/content the way a
-                // real fetch does; the quote threshold joins them again.
-                cache_data: text.map(|text| CachedPost {
-                    url: "https://x.com/u/status/1".into(),
-                    caption: caption.into(),
-                    title: String::new(),
-                    content: text.into(),
-                    author: "me".into(),
-                    author_url: "https://x.com/u".into(),
-                    tags: String::new(),
-                    sensitive: false,
-                    media: vec![],
-                    alias_keys: vec![],
-                    pre_escaped: false,
-                }),
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item(media, false, false)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        }
-    }
 
     /// A media-group task whose built-in caption carries `text` behind the
     /// author link — the shape the quote threshold locates the text in.
@@ -1304,7 +1353,7 @@ mod tests {
             ),
             ("一二三四", format!("{prefix}一二三四")),
         ] {
-            let sender = MockSender::scripted(vec![Outcome::GroupOk], media_fetch_error);
+            let sender = MockSender::ok(vec![Outcome::GroupOk]);
             let ctx = stores.ctx(&sender);
             let task = sequence_task_with_text(file.to_str().unwrap(), text);
             assert!(send_media_sequence(&ctx, &task).await.is_ok());
@@ -1370,24 +1419,7 @@ mod tests {
             vec![Outcome::AnimationErr, Outcome::AnimationErr],
             media_fetch_error,
         );
-        let task = Task::SendAnimation {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
-            animation: MediaItemPayload::Animation {
-                media: MediaRef::Source(file.to_string_lossy().into_owned()),
-                has_spoiler: false,
-            },
-        };
+        let task = animation_task(file.to_str().unwrap());
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let result = send_animation(&ctx, &task).await;
@@ -1441,15 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn forward_classifies_retry_after_and_permanent() {
         use teloxide::types::Seconds;
-        let task = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: vec![3],
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
+        let task = forward_task(vec![3]);
         // RetryAfter → Retryable with the Telegram delay.
         let sender = MockSender::scripted(vec![Outcome::CopyErr], || {
             RequestError::RetryAfter(Seconds::from_seconds(7))
@@ -1477,21 +1501,10 @@ mod tests {
 
     #[tokio::test]
     async fn long_forward_is_split_into_telegram_batches() {
-        let sender = MockSender::scripted(
-            vec![Outcome::CopyOk, Outcome::CopyOk, Outcome::CopyOk],
-            || api_error("unused"),
-        );
+        let sender = MockSender::ok(vec![Outcome::CopyOk; 3]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let task = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: (1..=201).collect(),
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
+        let task = forward_task((1..=201).collect());
         forward_messages(&ctx, &task).await.unwrap();
         assert_eq!(
             sender.calls(),
@@ -1515,15 +1528,7 @@ mod tests {
         });
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let task = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: (1..=201).collect(),
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
+        let task = forward_task((1..=201).collect());
 
         let retry_task = match forward_messages(&ctx, &task).await {
             Err(SendError::Retryable { task, .. }) => {
@@ -1544,9 +1549,7 @@ mod tests {
             "first batch completed and second batch failed"
         );
 
-        let resume_sender = MockSender::scripted(vec![Outcome::CopyOk, Outcome::CopyOk], || {
-            api_error("unused")
-        });
+        let resume_sender = MockSender::ok(vec![Outcome::CopyOk, Outcome::CopyOk]);
         let resume_ctx = stores.ctx(&resume_sender);
         forward_messages(&resume_ctx, &retry_task).await.unwrap();
         assert_eq!(
@@ -1595,24 +1598,7 @@ mod tests {
             RequestError::Api(ApiError::Unknown("Gateway Timeout".into()))
         });
         let anim_ctx = stores.ctx(&anim_sender);
-        let anim_task = Task::SendAnimation {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
-            animation: MediaItemPayload::Animation {
-                media: MediaRef::Source(file.to_string_lossy().into_owned()),
-                has_spoiler: false,
-            },
-        };
+        let anim_task = animation_task(file.to_str().unwrap());
         assert!(matches!(
             send_animation(&anim_ctx, &anim_task).await,
             Err(SendError::Retryable { .. })
@@ -1660,7 +1646,7 @@ mod tests {
 
         // Only ONE GroupOk outcome is scripted: attempting a URL send before
         // upload would fail or make a second call.
-        let group_sender = MockSender::scripted(vec![Outcome::GroupOk], media_fetch_error);
+        let group_sender = MockSender::ok(vec![Outcome::GroupOk]);
         let stores = TestStores::new();
         let group_ctx = stores.ctx(&group_sender);
         let group_task = sequence_task(photo_file.to_str().unwrap());
@@ -1669,26 +1655,12 @@ mod tests {
             .expect("direct upload group send should succeed on first API call");
         assert_eq!(group_sender.calls(), vec!["send_media_group"]);
 
-        let anim_sender = MockSender::scripted(vec![Outcome::AnimationOk], media_fetch_error);
+        let anim_sender = MockSender::ok(vec![Outcome::AnimationOk]);
         let anim_ctx = stores.ctx(&anim_sender);
-        let anim_task = Task::SendAnimation {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://www.pixiv.net/artworks/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
-            animation: MediaItemPayload::Animation {
-                media: MediaRef::Source(gif_file.to_string_lossy().into_owned()),
-                has_spoiler: false,
-            },
-        };
+        let mut anim_task = animation_task(gif_file.to_str().unwrap());
+        if let Task::SendAnimation { meta, .. } = &mut anim_task {
+            meta.source_url = "https://www.pixiv.net/artworks/1".into();
+        }
         send_animation_with(&anim_ctx, &anim_task, |_| true)
             .await
             .expect("direct upload animation send should succeed on first API call");
@@ -1697,7 +1669,7 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_batch_zero_with_sent_ids_omits_duplicate_caption() {
-        let sender = MockSender::scripted(vec![Outcome::GroupOk], media_fetch_error);
+        let sender = MockSender::ok(vec![Outcome::GroupOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut task = sequence_task("https://cdn.example/remaining.jpg");

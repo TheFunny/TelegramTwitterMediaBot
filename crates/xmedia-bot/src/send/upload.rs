@@ -786,8 +786,11 @@ async fn deliver_prepared_batch(
 }
 
 #[cfg(test)]
-mod download_class_tests {
+mod tests {
+    use super::super::fixtures::default_meta;
     use super::*;
+    use crate::ctx::test_support::{api_error, photo_item};
+    use crate::media_sender::test_support::{MockSender, Outcome};
 
     #[test]
     fn download_errors_split_by_whether_a_retry_can_help() {
@@ -829,11 +832,7 @@ mod download_class_tests {
 
     #[tokio::test]
     async fn a_file_id_item_is_refused_before_any_download() {
-        let item = MediaItemPayload::Photo {
-            media: MediaRef::FileId("AgACAgIAAx".into()),
-            has_spoiler: false,
-            fallback_url: None,
-        };
+        let item = photo_item("AgACAgIAAx", false, true);
         match prepare_upload_item(item, 0, None, "test:1").await {
             Err(FallbackError::Permanent { .. }) => {}
             Err(_) => panic!("expected a permanent classification, got a different error"),
@@ -956,8 +955,6 @@ mod download_class_tests {
 
     #[tokio::test]
     async fn deliver_prepared_batch_routes_extreme_photos_via_send_document() {
-        use crate::media_sender::test_support::{MockSender, Outcome};
-
         let dir = tempfile::tempdir().unwrap();
         let p1 = dir.path().join("doc1.png");
         let p2 = dir.path().join("pic.jpg");
@@ -965,9 +962,7 @@ mod download_class_tests {
         std::fs::write(&p2, b"jpg").unwrap();
 
         // Single >20:1 document item uses send_document with caption (no send_media_group).
-        let sender = MockSender::scripted(vec![Outcome::DocumentOk], || {
-            teloxide::RequestError::Io(std::io::Error::other("unused").into())
-        });
+        let sender = MockSender::ok(vec![Outcome::DocumentOk]);
         let sent = deliver_prepared_batch(
             &sender,
             1,
@@ -983,18 +978,12 @@ mod download_class_tests {
 
         // Mixed [Document, GroupItem]: Document sent first with caption, then group without duplicate caption.
         let group_photo = media_from(
-            &MediaItemPayload::Photo {
-                media: MediaRef::Source("https://a/b.jpg".into()),
-                has_spoiler: false,
-                fallback_url: None,
-            },
+            &photo_item("https://a/b.jpg", false, false),
             InputFile::file(p2.clone()),
             None,
         )
         .unwrap();
-        let sender = MockSender::scripted(vec![Outcome::DocumentOk, Outcome::GroupOk], || {
-            teloxide::RequestError::Io(std::io::Error::other("unused").into())
-        });
+        let sender = MockSender::ok(vec![Outcome::DocumentOk, Outcome::GroupOk]);
         deliver_prepared_batch(
             &sender,
             1,
@@ -1017,9 +1006,8 @@ mod download_class_tests {
         assert_eq!(sender.captions(), vec!["first cap"]);
 
         // Document send error propagates with no partial progress.
-        let err_sender = MockSender::scripted(vec![Outcome::DocumentErr], || {
-            teloxide::RequestError::Api(teloxide::ApiError::Unknown("Bad Request".into()))
-        });
+        let err_sender =
+            MockSender::scripted(vec![Outcome::DocumentErr], || api_error("Bad Request"));
         let partial = deliver_prepared_batch(
             &err_sender,
             1,
@@ -1036,11 +1024,7 @@ mod download_class_tests {
         // records the sent document and trims it from the retry task so the
         // retry only delivers the remaining group item.
         let group_photo = media_from(
-            &MediaItemPayload::Photo {
-                media: MediaRef::Source("https://a/b.jpg".into()),
-                has_spoiler: false,
-                fallback_url: None,
-            },
+            &photo_item("https://a/b.jpg", false, false),
             InputFile::file(p2.clone()),
             None,
         )
@@ -1071,29 +1055,10 @@ mod download_class_tests {
         assert_eq!(partial.sent_indices, vec![0]);
 
         let mut task = Task::SendMediaSequence {
-            meta: super::super::SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "first cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
+            meta: default_meta("first cap"),
             media_batches: vec![vec![
-                MediaItemPayload::Photo {
-                    media: MediaRef::Source("https://a/tall.png".into()),
-                    has_spoiler: false,
-                    fallback_url: None,
-                },
-                MediaItemPayload::Photo {
-                    media: MediaRef::Source("https://a/b.jpg".into()),
-                    has_spoiler: false,
-                    fallback_url: None,
-                },
+                photo_item("https://a/tall.png", false, false),
+                photo_item("https://a/b.jpg", false, false),
             ]],
             batch_index: 0,
             sent_message_ids: vec![],
@@ -1160,18 +1125,12 @@ mod download_class_tests {
 
     #[tokio::test]
     async fn deliver_prepared_batch_splits_large_multipart_groups_by_byte_budget() {
-        use crate::media_sender::test_support::{MockSender, Outcome};
-
         let dir = tempfile::tempdir().unwrap();
         let make_photo = |i: usize, size: u64, cap: Option<&str>| {
             let path = dir.path().join(format!("p{i}.jpg"));
             std::fs::write(&path, b"jpg").unwrap();
             let media = media_from(
-                &MediaItemPayload::Photo {
-                    media: MediaRef::Source(format!("https://i.pximg.net/p{i}.jpg")),
-                    has_spoiler: false,
-                    fallback_url: None,
-                },
+                &photo_item(&format!("https://i.pximg.net/p{i}.jpg"), false, false),
                 InputFile::file(path),
                 cap,
             )
@@ -1194,9 +1153,7 @@ mod download_class_tests {
             .map(|i| make_photo(i, PHOTO_BYTES, (i == 0).then_some("pixiv cap")))
             .collect();
 
-        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupOk], || {
-            teloxide::RequestError::Io(std::io::Error::other("unused").into())
-        });
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::GroupOk]);
         deliver_prepared_batch(&sender, 1, 2, ordered, Some("pixiv cap"))
             .await
             .unwrap();
@@ -1221,26 +1178,13 @@ mod download_class_tests {
             .await
             .expect_err("second sub-group fails");
         assert_eq!(partial.sent_indices, vec![0, 1, 2, 3, 4]);
+        let mut meta = default_meta("pixiv cap");
+        meta.source_url = "https://www.pixiv.net/artworks/153106624".into();
         let mut task = Task::SendMediaSequence {
-            meta: super::super::SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "pixiv cap".into(),
-                source_url: "https://www.pixiv.net/artworks/153106624".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
+            meta,
             media_batches: vec![
                 (0..7)
-                    .map(|i| MediaItemPayload::Photo {
-                        media: MediaRef::Source(format!("https://i.pximg.net/p{i}.jpg")),
-                        has_spoiler: false,
-                        fallback_url: None,
-                    })
+                    .map(|i| photo_item(&format!("https://i.pximg.net/p{i}.jpg"), false, false))
                     .collect(),
             ],
             batch_index: 0,
@@ -1269,9 +1213,7 @@ mod download_class_tests {
             make_photo(0, 48 * 1024 * 1024, Some("big")),
             make_photo(1, 2 * 1024 * 1024, None),
         ];
-        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupOk], || {
-            teloxide::RequestError::Io(std::io::Error::other("unused").into())
-        });
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::GroupOk]);
         deliver_prepared_batch(&sender, 1, 2, ordered, Some("big"))
             .await
             .unwrap();
@@ -1283,9 +1225,7 @@ mod download_class_tests {
             make_photo(1, 10_000_000, None),
             make_photo(2, 10_000_000, None),
         ];
-        let sender = MockSender::scripted(vec![Outcome::GroupOk], || {
-            teloxide::RequestError::Io(std::io::Error::other("unused").into())
-        });
+        let sender = MockSender::ok(vec![Outcome::GroupOk]);
         deliver_prepared_batch(&sender, 1, 2, ordered, Some("small"))
             .await
             .unwrap();

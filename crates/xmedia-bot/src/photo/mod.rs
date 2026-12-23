@@ -1095,27 +1095,39 @@ mod tests {
         }
     }
 
+    fn encode_solid_rgb_jpeg(w: u16, h: u16, fill: u8) -> Vec<u8> {
+        let rgb = vec![fill; (w as usize) * (h as usize) * 3];
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 90)
+            .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        out
+    }
+
+    fn encode_solid_rgb_webp(w: u32, h: u32, fill: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(
+                &vec![fill; (w * h * 3) as usize],
+                w,
+                h,
+                image_webp::ColorType::Rgb8,
+            )
+            .unwrap();
+        out
+    }
+
     #[test]
     fn pipeline_resizes_oversized_jpeg() {
         // Build a small over-dimension JPEG with jpeg-encoder: 9500x501 sums to
         // one over the cap while staying under 20:1.
         let (w, h) = (9500u16, 501u16);
-        let rgb = vec![90u8; (w as usize) * (h as usize) * 3];
-        let mut bytes = Vec::new();
-        {
-            let encoder = jpeg_encoder::Encoder::new(&mut bytes, 90);
-            encoder
-                .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
-                .unwrap();
-        }
+        let bytes = encode_solid_rgb_jpeg(w, h, 90);
         match prepare_photo(&bytes).unwrap() {
             PhotoPrep::Upload(file) => {
                 let out = std::fs::read(file.path()).unwrap();
                 assert!(out.starts_with(&[0xFF, 0xD8]), "output must stay jpeg");
-                let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
-                decoder.decode_headers().unwrap();
-                let info = decoder.info().unwrap();
-                let (nw, nh) = (info.width as u32, info.height as u32);
+                let (nw, nh) = jpeg_dims(&out).unwrap();
                 assert!(
                     nw + nh <= PHOTO_MAX_DIMENSION_SUM,
                     "still over the cap: {nw}x{nh}"
@@ -1329,16 +1341,7 @@ mod tests {
 
         // End-to-end: 9500x501 JPEG (>10000 dim sum, <20:1 aspect ratio) with
         // Orientation=6 swaps stored orientation from landscape to portrait.
-        let (w, h) = (9500u16, 501u16);
-        let mut jpeg = Vec::new();
-        jpeg_encoder::Encoder::new(&mut jpeg, 90)
-            .encode(
-                &vec![100u8; w as usize * h as usize * 3],
-                w,
-                h,
-                jpeg_encoder::ColorType::Rgb,
-            )
-            .unwrap();
+        let jpeg = encode_solid_rgb_jpeg(9500, 501, 100);
         let rotated_jpeg = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 6));
         match prepare_photo(&rotated_jpeg).unwrap() {
             PhotoPrep::Upload(out_file) => {
@@ -1393,38 +1396,18 @@ mod tests {
         }
 
         // 2. Oversized WebP (9500x501) downscales and transcodes to JPEG
-        let (ow, oh) = (9500u32, 501u32);
-        let mut big_webp = Vec::new();
-        image_webp::WebPEncoder::new(&mut big_webp)
-            .encode(
-                &vec![90u8; (ow * oh * 3) as usize],
-                ow,
-                oh,
-                image_webp::ColorType::Rgb8,
-            )
-            .unwrap();
+        let big_webp = encode_solid_rgb_webp(9500, 501, 90);
         match prepare_photo(&big_webp).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
-                let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
-                dec.decode_headers().unwrap();
-                let info = dec.info().unwrap();
-                assert!((info.width as u32) + (info.height as u32) <= PHOTO_MAX_DIMENSION_SUM);
+                let (out_w, out_h) = jpeg_dims(&out).unwrap();
+                assert!(out_w + out_h <= PHOTO_MAX_DIMENSION_SUM);
             }
             other => panic!("expected resized JPEG Upload for big WebP, got {other:?}"),
         }
 
         // 3. Extreme >20:1 WebP routes directly to SendAsDocument
-        let (ew, eh) = (100u32, 2100u32);
-        let mut tall_webp = Vec::new();
-        image_webp::WebPEncoder::new(&mut tall_webp)
-            .encode(
-                &vec![90u8; (ew * eh * 3) as usize],
-                ew,
-                eh,
-                image_webp::ColorType::Rgb8,
-            )
-            .unwrap();
+        let tall_webp = encode_solid_rgb_webp(100, 2100, 90);
         assert_eq!(prepare_budget_bytes(&tall_webp), tall_webp.len() as u64);
         assert!(matches!(
             prepare_photo(&tall_webp).unwrap(),

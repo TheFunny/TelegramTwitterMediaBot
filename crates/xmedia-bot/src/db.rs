@@ -446,10 +446,15 @@ mod tests {
             .unwrap()
     }
 
+    fn temp_db_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        (dir, path)
+    }
+
     #[tokio::test]
     async fn a_pre_migration_database_upgrades_and_keeps_its_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.db");
+        let (_dir, path) = temp_db_path("old.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(V0_SCHEMA).unwrap();
@@ -529,8 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_database_lands_at_the_latest_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fresh.db");
+        let (_dir, path) = temp_db_path("fresh.db");
         let pool = open_store(path.to_str().unwrap()).unwrap();
         // Every migration is applied on creation, so a deployment that only ever
         // saw fresh databases is on the same schema as an upgraded one.
@@ -546,8 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn migration_3_backfills_edit_messages_and_wal_helpers_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v2.db");
+        let (_dir, path) = temp_db_path("v2.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(V0_SCHEMA).unwrap();
@@ -607,8 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_conn_discards_errored_or_non_autocommit_connections() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hygiene.db");
+        let (_dir, path) = temp_db_path("hygiene.db");
         let pool = open_store(path.to_str().unwrap()).unwrap();
 
         // Healthy call returns connection to the idle list.

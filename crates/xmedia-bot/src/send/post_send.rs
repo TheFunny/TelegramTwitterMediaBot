@@ -663,73 +663,24 @@ pub(crate) async fn dead_letter_notify(
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::{
+        cached_sequence_task, default_meta, forward_task, media_fetch_error, sequence_task,
+    };
     use super::*;
-    use crate::ctx::test_support::{TestStores, api_error, cached_photo, photo_item};
+    use crate::ctx::test_support::{TestStores, cached_photo, photo_item};
     use crate::media_sender::test_support::{MockSender, Outcome};
-    use crate::send::SendMeta;
     use std::time::Duration;
     use teloxide::types::Seconds;
     use teloxide::{ApiError, RequestError};
 
-    fn media_fetch_error() -> RequestError {
-        RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into()))
-    }
-
-    fn sequence_task(media: &str) -> Task {
-        Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: Some(1),
-                notify_message_id: Some(2),
-                cache_data: None,
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item(media, false, false)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        }
-    }
-
     fn sent_task(forward_channel_id: Option<i64>, notify: bool) -> Task {
+        let mut meta = default_meta("cap");
+        meta.forward_channel_id = forward_channel_id;
+        meta.notify_chat_id = notify.then_some(1);
+        meta.notify_message_id = notify.then_some(2);
         Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id,
-                notify_chat_id: notify.then_some(1),
-                notify_message_id: notify.then_some(2),
-                cache_data: None,
-                locale: None,
-            },
+            meta,
             media_batches: vec![vec![photo_item("https://p/1.jpg", false, false)]],
-            batch_index: 0,
-            sent_message_ids: vec![],
-        }
-    }
-
-    fn cached_sequence_task() -> Task {
-        Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: "https://x.com/u/status/1".into(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: None,
-                notify_message_id: None,
-                cache_data: Some(cached_photo()),
-                locale: None,
-            },
-            media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
             batch_index: 0,
             sent_message_ids: vec![],
         }
@@ -808,15 +759,7 @@ mod tests {
         assert!(text.contains("twitter:1"), "{text}");
         assert!(text.contains("retries exhausted"), "{text}");
 
-        let forward = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: vec![1],
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
+        let forward = forward_task(vec![1]);
         let text = failure_text(Locale::En, forward.source_url(), "chat not found");
         assert!(text.starts_with("Forward failed permanently"), "{text}");
         assert!(text.contains("chat not found"), "{text}");
@@ -871,7 +814,7 @@ mod tests {
         let dir_path = dir.path().to_path_buf();
         let dir = Arc::new(dir);
 
-        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         ctx.keep_alive.push(Arc::clone(&dir));
@@ -888,7 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_send_opens_and_records_the_edit_prompt() {
-        let sender = MockSender::scripted(vec![Outcome::MessageOk], media_fetch_error);
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut task = sent_task(None, false);
@@ -914,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_send_forwards_immediately_when_configured() {
-        let sender = MockSender::scripted(vec![Outcome::CopyOk], media_fetch_error);
+        let sender = MockSender::ok(vec![Outcome::CopyOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let task = sent_task(Some(2), false);
@@ -946,18 +889,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_forward_skips_the_copy_once_the_lease_is_gone() {
-        let sender = MockSender::scripted(vec![], || api_error("unused"));
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let task = Task::ForwardMessages {
-            from_chat_id: 1,
-            to_chat_id: 2,
-            message_ids: vec![10, 11],
-            forward_offset: 0,
-            notify_chat_id: None,
-            notify_message_id: None,
-            locale: None,
-        };
+        let task = forward_task(vec![10, 11]);
         let payload = serde_json::to_value(&task).unwrap();
         let pool = crate::db::open_store(stores.db_path()).unwrap();
         let outcome =
@@ -970,9 +905,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_media_send_skips_post_send_actions_once_the_lease_is_gone() {
-        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
-            api_error("unused")
-        });
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut task = sent_task(Some(2), false);
@@ -1001,9 +934,7 @@ mod tests {
             "the edit prompt must not open"
         );
 
-        let live = MockSender::scripted(vec![Outcome::GroupOk, Outcome::MessageOk], || {
-            api_error("unused")
-        });
+        let live = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
         let live_ctx = stores.ctx(&live);
         let outcome = handle_task(&live_ctx, serde_json::to_value(&task).unwrap()).await;
         assert!(outcome.is_ok());
@@ -1027,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_degraded_entry_regains_the_file_ids_a_send_produced() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let mut degraded = cached_photo();
@@ -1078,7 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_writes_and_invalidates_alias_keys() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
 
@@ -1086,19 +1017,13 @@ mod tests {
         post.url = "https://bsky.app/profile/alice.bsky.social/post/3abc".into();
         post.media[0].file_id.clear();
         post.alias_keys = vec!["bsky:did:plc:abc123/3abc".into()];
+        let mut meta = default_meta("cap");
+        meta.source_url = post.url.clone();
+        meta.notify_chat_id = None;
+        meta.notify_message_id = None;
+        meta.cache_data = Some(post);
         let task = Task::SendMediaSequence {
-            meta: SendMeta {
-                chat_id: 1,
-                reply_to_message_id: 2,
-                caption: "cap".into(),
-                source_url: post.url.clone(),
-                edit_before_forward: false,
-                forward_channel_id: None,
-                notify_chat_id: None,
-                notify_message_id: None,
-                cache_data: Some(post),
-                locale: None,
-            },
+            meta,
             media_batches: vec![vec![photo_item("https://cdn/1.jpg", false, false)]],
             batch_index: 0,
             sent_message_ids: vec![],
@@ -1148,7 +1073,7 @@ mod tests {
 
     #[tokio::test]
     async fn settled_sent_keeps_the_cache_entry() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let task = cached_sequence_task();
@@ -1168,7 +1093,7 @@ mod tests {
 
     #[tokio::test]
     async fn settled_failed_degrades_the_cache_entry_then_drops_it() {
-        let sender = MockSender::scripted(vec![], media_fetch_error);
+        let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         let task = cached_sequence_task();

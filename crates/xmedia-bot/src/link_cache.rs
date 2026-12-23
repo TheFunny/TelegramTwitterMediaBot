@@ -412,12 +412,16 @@ mod tests {
         assert_eq!(legacy_escaped.raw_text(), "A & B");
     }
 
+    fn new_cache() -> (LinkCache, std::path::PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        (LinkCache::new(pool), path, dir)
+    }
+
     #[tokio::test]
     async fn put_get_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = LinkCache::new(
-            crate::db::open_store(dir.path().join("c.db").to_str().unwrap()).unwrap(),
-        );
+        let (cache, _path, _dir) = new_cache();
         cache.put("twitter:1", &cached_photo()).await;
         let got = cache.get("twitter:1", Duration::from_secs(3600)).await;
         assert!(got.is_some());
@@ -430,9 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_entry_returns_none_without_deleting_on_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("c.db");
-        let cache = LinkCache::new(crate::db::open_store(db_path.to_str().unwrap()).unwrap());
+        let (cache, db_path, _dir) = new_cache();
         cache.put("twitter:1", &cached_photo()).await;
         // Force the row into the past so a 1s TTL expires it, and forbid
         // DELETEs to prove reads do not contend on SQLite's write lock.
@@ -469,10 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_post_remove_and_clear_cascade_alias_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = LinkCache::new(
-            crate::db::open_store(dir.path().join("m.db").to_str().unwrap()).unwrap(),
-        );
+        let (cache, _path, _dir) = new_cache();
         let mut post = cached_photo();
         post.url = "https://bsky.app/profile/alice.bsky.social/post/1".into();
         post.alias_keys = vec!["bsky:did:plc:123/1".to_string()];
@@ -532,9 +531,7 @@ mod tests {
     async fn unreadable_entry_is_dropped_on_read() {
         // A payload from an older schema must not be re-parsed on every hit:
         // the row is removed and the read reports a miss.
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("c.db");
-        let cache = LinkCache::new(crate::db::open_store(db_path.to_str().unwrap()).unwrap());
+        let (cache, db_path, _dir) = new_cache();
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute(
@@ -556,10 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_and_prune() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = LinkCache::new(
-            crate::db::open_store(dir.path().join("c.db").to_str().unwrap()).unwrap(),
-        );
+        let (cache, db_path, _dir) = new_cache();
         cache.put("twitter:1", &cached_photo()).await;
         cache.put("pixiv:2", &cached_photo()).await;
         cache.remove("twitter:1").await;
@@ -576,7 +570,7 @@ mod tests {
                 .is_some()
         );
         {
-            let conn = rusqlite::Connection::open(dir.path().join("c.db")).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute("UPDATE link_cache SET created_at = created_at - 100", [])
                 .unwrap();
         }
@@ -591,10 +585,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_one_entry_or_all() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = LinkCache::new(
-            crate::db::open_store(dir.path().join("c.db").to_str().unwrap()).unwrap(),
-        );
+        let (cache, _path, _dir) = new_cache();
         cache.put("twitter:1", &cached_photo()).await;
         cache.put("pixiv:2", &cached_photo()).await;
         // By key: only the matching row is removed.

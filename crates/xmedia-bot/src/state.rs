@@ -574,11 +574,30 @@ impl ChatStore {
 mod tests {
     use super::*;
 
+    fn new_store() -> (ChatStore, std::path::PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        (ChatStore::new(pool), path, dir)
+    }
+
+    fn forbid_table_writes(path: &std::path::Path, table: &str, ops: &[&str]) {
+        let raw = rusqlite::Connection::open(path).unwrap();
+        let mut sql = String::new();
+        for op in ops {
+            let name = format!("forbid_{table}_{}", op.to_ascii_lowercase());
+            sql.push_str(&format!(
+                "CREATE TRIGGER {name} BEFORE {op} ON {table} \
+                 BEGIN SELECT RAISE(ABORT, 'forbidden {op} on {table}'); END;\n"
+            ));
+        }
+        raw.execute_batch(&sql).unwrap();
+    }
+
     #[tokio::test]
     async fn concurrent_updates_do_not_lose_edit_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("s.db").to_str().unwrap()).unwrap();
-        let store = std::sync::Arc::new(ChatStore::new(pool));
+        let (store, _path, _dir) = new_store();
+        let store = Arc::new(store);
         let mut handles = Vec::new();
         for i in 0..4 {
             let store = Arc::clone(&store);
@@ -624,9 +643,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_removes_only_expired_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("p.db").to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, _path, _dir) = new_store();
         let now = unix_now();
         store
             .update_with_edits(7, |data, edits| {
@@ -671,9 +688,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_chat_is_evicted_and_its_state_reloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("e.db").to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, _path, _dir) = new_store();
         // Durable settings and no prompt at all: this chat used to sit in the
         // cache (and in the per-chat lock map) for the process lifetime,
         // because the sweep only ever looked at chats with an *expired* record.
@@ -705,9 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_prompt_keeps_its_chat_cached() {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("k.db").to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, _path, _dir) = new_store();
         store
             .insert_edit_message(10, 1, edit_entry(10, unix_now()))
             .await
@@ -725,9 +738,7 @@ mod tests {
     async fn prune_eviction_keeps_the_persisted_state() {
         // Every record expires → the chat is evicted from the cache; the
         // pruned state must already be in the DB when that happens.
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("p.db").to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, _path, _dir) = new_store();
         store
             .update_with_edits(8, |data, edits| {
                 data.template.insert("keep".into(), "[]".into());
@@ -753,12 +764,9 @@ mod tests {
         // A read that errors (busy, IO, a missing table) answers the default;
         // caching that answer would make the next get return it blind and the
         // next update write it back over the chat's real settings.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f.db");
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let (store, path, _dir) = new_store();
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch("DROP TABLE chat_state").unwrap();
-        let store = ChatStore::new(pool);
 
         let first = store.get(7).await;
         assert!(first.forward_channel_id.is_none());
@@ -786,9 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_read_does_not_overwrite_existing_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("update.db");
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let (store, path, _dir) = new_store();
         let raw = rusqlite::Connection::open(&path).unwrap();
         let stored = "{\"forward_channel_id\":";
         raw.execute(
@@ -796,7 +802,6 @@ mod tests {
             rusqlite::params![stored],
         )
         .unwrap();
-        let store = ChatStore::new(pool);
         let mut called = false;
         let result = store
             .update(7, |data| {
@@ -823,9 +828,7 @@ mod tests {
         // The sweep evicts uncontended locks only: removing one an update
         // still holds (its `lock_for` clone alive) would let a second writer
         // create a fresh lock and enter the critical section concurrently.
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open_store(dir.path().join("l.db").to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, _path, _dir) = new_store();
         store
             .update(1, |data| {
                 data.forward_channel_id = Some(-1);
@@ -850,10 +853,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_update_leaves_cache_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("e.db");
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, path, _dir) = new_store();
 
         let (_, saved) = store
             .update(1, |data| {
@@ -863,14 +863,7 @@ mod tests {
             .unwrap();
         assert!(saved);
 
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch(
-            "CREATE TRIGGER forbid_state_write BEFORE INSERT ON chat_state \
-               BEGIN SELECT RAISE(ABORT, 'disk full'); END;
-             CREATE TRIGGER forbid_state_update BEFORE UPDATE ON chat_state \
-               BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-        )
-        .unwrap();
+        forbid_table_writes(&path, "chat_state", &["INSERT", "UPDATE"]);
 
         let (_, saved) = store
             .update(1, |data| {
@@ -888,22 +881,14 @@ mod tests {
 
     #[tokio::test]
     async fn failed_prune_does_not_return_removed_or_evict_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("p.db");
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, path, _dir) = new_store();
         let stale = unix_now() - 3600;
         store
             .insert_edit_message(1, 10, edit_entry(1, stale))
             .await
             .unwrap();
 
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch(
-            "CREATE TRIGGER forbid_edit_del BEFORE DELETE ON edit_messages \
-               BEGIN SELECT RAISE(ABORT, 'disk busy'); END;",
-        )
-        .unwrap();
+        forbid_table_writes(&path, "edit_messages", &["DELETE"]);
 
         let removed = store.prune_expired(Duration::from_secs(60)).await;
         assert!(
@@ -918,10 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn noop_update_skips_database_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("noop.db");
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
-        let store = ChatStore::new(pool);
+        let (store, path, _dir) = new_store();
         store
             .update(1, |data| {
                 data.forward_channel_id = Some(-100);
@@ -929,18 +911,8 @@ mod tests {
             .await
             .unwrap();
 
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch(
-            "CREATE TRIGGER forbid_state_ins BEFORE INSERT ON chat_state \
-               BEGIN SELECT RAISE(ABORT, 'unexpected chat_state insert'); END;
-             CREATE TRIGGER forbid_state_upd BEFORE UPDATE ON chat_state \
-               BEGIN SELECT RAISE(ABORT, 'unexpected chat_state update'); END;
-             CREATE TRIGGER forbid_edit_ins BEFORE INSERT ON edit_messages \
-               BEGIN SELECT RAISE(ABORT, 'unexpected edit_messages insert'); END;
-             CREATE TRIGGER forbid_edit_del BEFORE DELETE ON edit_messages \
-               BEGIN SELECT RAISE(ABORT, 'unexpected edit_messages delete'); END;",
-        )
-        .unwrap();
+        forbid_table_writes(&path, "chat_state", &["INSERT", "UPDATE"]);
+        forbid_table_writes(&path, "edit_messages", &["INSERT", "DELETE"]);
 
         let (val, saved) = store.update(1, |_data| 7u32).await.unwrap();
         assert_eq!(val, 7);

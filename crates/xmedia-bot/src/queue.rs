@@ -961,12 +961,9 @@ mod tests {
 
     #[tokio::test]
     async fn idle_lease_probe_skips_write_lock_for_empty_and_future_queue() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("q.db");
-        let pool = crate::db::open_store(db_path.to_str().unwrap()).unwrap();
-        let queue = PersistentTaskQueue::new(Arc::clone(&pool));
+        let (queue, _dir) = new_queue().await;
         let worker = QueueWorker {
-            pool: Arc::clone(&pool),
+            pool: Arc::clone(&queue.pool),
             notify: Arc::new(Notify::new()),
             stop: Arc::new(AtomicBool::new(false)),
             handler: Arc::new(|_| Box::pin(async { Ok(()) })),
@@ -976,7 +973,7 @@ mod tests {
         // Hold SQLite's global write lock on a separate connection: if
         // `lease_or_next_due` attempted `BEGIN IMMEDIATE` on an empty or
         // future-only queue, it would block for the 5s busy_timeout.
-        let mut writer = rusqlite::Connection::open(&db_path).unwrap();
+        let mut writer = rusqlite::Connection::open(queue.pool.path()).unwrap();
         let tx = writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
@@ -1484,13 +1481,10 @@ mod tests {
 
     #[tokio::test]
     async fn stale_in_progress_row_is_recovered_on_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("queue.db");
-        // Insert a stale leased row directly (lease expired). open_store runs
-        // the schema; the queue below shares the same pool.
-        let pool = crate::db::open_store(path.to_str().unwrap()).unwrap();
+        let (queue, _dir) = new_queue().await;
+        // Insert a stale leased row directly (lease expired).
         {
-            let conn = rusqlite::Connection::open(&path).unwrap();
+            let conn = rusqlite::Connection::open(queue.pool.path()).unwrap();
             conn.execute(
                 "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, created_at) \
                  VALUES ('task_stale', '{\"s\":1}', 0, 0, 'in_progress', ?1, 0)",
@@ -1498,7 +1492,6 @@ mod tests {
             )
             .unwrap();
         }
-        let queue = PersistentTaskQueue::new(pool);
         let calls = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(Notify::new());
         let c = calls.clone();
