@@ -410,6 +410,9 @@ mod tests {
     #[test]
     fn truncate_html_handles_zero_nested_self_closing_and_bare_symbols() {
         assert_eq!(truncate_html("<b>hello</b>", 0), "");
+        assert_eq!(truncate_html("a", 1), "a");
+        assert_eq!(truncate_html("ab", 1), "…");
+        assert_eq!(truncate_html("<b>hello</b>", 1), "…");
 
         // Nested open tags close in strict reverse order.
         let nested = "<b><a href=\"https://x.com\">0123456789abcdef</a></b>";
