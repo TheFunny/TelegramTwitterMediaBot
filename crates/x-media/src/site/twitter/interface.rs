@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn syndication_text_is_unescaped_before_storing() {
+    fn payload_text_is_unescaped_before_storing() {
         // Real API shape: the text arrives pre-escaped for HTML — e.g. the
         // tweet `>^ω^<` comes back as `&gt;^ω^&lt;` (fxtwitter's raw_text for
         // 2060196388252827954) and apostrophes as `&#39;`. Storing it raw and
@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn syndication_json_converts_to_fetched() {
+    fn tweet_payload_converts_to_fetched() {
         let tweet = payload_with_media(serde_json::json!([
             { "type": "photo", "media_url_https": "https://pbs.twimg.com/media/photo.jpg" },
             {
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn syndication_gif_maps_to_animated() {
+    fn animated_gif_maps_to_animated() {
         let tweet = payload_with_media(serde_json::json!([
             {
                 "type": "animated_gif",
@@ -696,7 +696,7 @@ mod tests {
         let ok = fetch_with_fallback(
             "42",
             true,
-            |id| async move { Ok(sample_tweet(id, "from syndication")) },
+            |id| async move { Ok(sample_tweet(id, "from guest")) },
             |id| {
                 auth_called = true;
                 async move { Ok(sample_tweet(id, "from auth")) }
@@ -704,12 +704,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!auth_called, "successful syndication must not invoke auth");
-        assert_eq!(ok.text, "from syndication");
+        assert!(!auth_called, "successful guest fetch must not invoke auth");
+        assert_eq!(ok.text, "from guest");
     }
 
     #[tokio::test]
-    async fn fallback_preserves_syndication_error_when_auth_disabled_and_auth_error_when_enabled() {
+    async fn fallback_preserves_guest_error_when_auth_disabled_and_auth_error_when_enabled() {
         let mut auth_called = false;
         let err = fetch_with_fallback(
             "42",
