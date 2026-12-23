@@ -11,7 +11,7 @@ A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misske
 - **Inline mode & caching**: Supports `@bot <link>` inline queries (skips uncached media requiring a Referer or local transcoding); caches Telegram `file_id`s locally to re-send repeat links without re-fetching
 - **Multi-target forwarding, routing & interactive editing**: Bind multiple named channels or supergroup Forum Topics with automatic NSFW/per-site routing; the edit-before-forward status card supports target switching, spoiler & silent toggles, 3-state lossless original file mode (`off`/`attach`/`replace`), caption restore, paginated templates, and per-site caption formats
 - **Persistent retries**: Automatically retries failed sends with persistence and notifies on permanent failure
-- **Multi-language UI**: Ships with English (`en`) and Simplified Chinese (`zh-CN`); auto-detects each user's Telegram client language with per-chat `/language` override and `DEFAULT_LANGUAGE` fallback
+- **Multi-language UI**: Ships with English (`en`), Simplified Chinese (`zh-CN`), Traditional Chinese (`zh-TW`), and Japanese (`ja`); auto-detects each user's Telegram client language with per-chat `/language` override and `DEFAULT_LANGUAGE` fallback
 
 ## Quick Start
 
@@ -89,7 +89,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | Edit-before-forward prompt expiry in seconds |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | Link cache expiry in seconds (7 days) |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | Collapse post body into a blockquote at or above this character count (`0` disables) |
-| `DEFAULT_LANGUAGE` | `en` | Fallback UI language when neither a per-chat override nor the user's Telegram language matches (`en`, `zh-CN`) |
+| `DEFAULT_LANGUAGE` | `en` | Fallback UI language when neither a per-chat override nor the user's Telegram language matches (`en`, `zh-CN`, `zh-TW`, `ja`) |
 | `DATA_DIR` | `data` | Directory for the SQLite database `task_queue.db` |
 | `RUST_LOG` | `info,hyper_util=warn,reqwest=warn,h2=warn,rustls=warn` | Log filter (`RUST_LOG=debug` keeps noisy HTTP/TLS crates at `warn` unless overridden, e.g. `debug,reqwest=debug`) |
 | `TELOXIDE_PROXY` | — | HTTP proxy (e.g. `http://127.0.0.1:10808`); **never leave blank** (omit when unused); in Docker add it to `docker-compose.yml` using `host.docker.internal` |
@@ -111,7 +111,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 |---|---|
 | `/start` | Show introduction and supported sites |
 | `/help` | List all commands and usage |
-| `/language [code\|auto]` | View or switch chat language (`en`, `zh-CN`, or `auto` to follow client language) |
+| `/language [code\|auto]` | View or switch chat language (`en`, `zh-CN`, `zh-TW`, `ja`, or `auto` to follow client language) |
 | `/set_forward_channel [name] <target> [topic_id]` | Set or add a named forward target (`@channel`, ID, `-100…/topic_id`, or `t.me` topic link) |
 | `/remove_forward_channel [name\|all]` | Remove a forward target (omit name when only one is set; `all` removes every target) |
 | `/set_route [rule] [target\|-]` | View or set auto-routing rules (`default`/`nsfw`/`site:<site>`, priority: NSFW > site > default; `-` clears a rule) |

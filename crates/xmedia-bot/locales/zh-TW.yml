@@ -1,0 +1,256 @@
+# Traditional Chinese (zh-TW) locale for xmedia-bot.
+
+bot:
+  description: >-
+    傳送 X/Twitter、Pixiv、Bluesky、Misskey (misskey.io) 或 Bilibili 貼文連結，
+    自動擷取其中的圖片、影片與動圖，並附上標題、作者和標籤。
+    私訊可直接傳送連結，群組請使用行內模式。傳送 /help 查看所有指令。
+  short_description: "將 X / Pixiv / Bluesky / Misskey / Bilibili 貼文連結轉為媒體訊息"
+
+commands:
+  start: "開始使用"
+  help: "查看指令說明"
+  language: "設定聊天語言（auto 自動偵測）"
+  set_forward_channel: "設定或新增轉發目標（@頻道、ID 或主題連結）"
+  remove_forward_channel: "移除轉發目標（可選指定名稱或 all）"
+  set_route: "設定自動路由規則（default/nsfw/站點）"
+  original_file: "設定原圖檔案轉發模式（off/attach/replace）"
+  edit_before_forward: "切換轉發前編輯說明"
+  set_template: "回覆含 [] 的訊息儲存為範本"
+  remove_template: "刪除已儲存的範本"
+  settings: "查看目前聊天設定"
+  bot_dict: "查看聊天原始狀態（除錯，僅管理員）"
+  status: "查看機器人運作狀態（僅管理員）"
+  recheck_pixiv: "重新驗證並啟用 Pixiv（僅管理員）"
+  set_format: "設定站點說明格式（- 恢復預設）"
+  clear_cache: "清除連結快取（管理員；可選指定連結）"
+  test: "測試傳送連結媒體（不觸發轉發）"
+  debug: "解析連結並輸出除錯報告（不傳送媒體）"
+
+start:
+  welcome: |-
+    直接傳送貼文連結，我會回傳其中的圖片、影片和動圖，並附上標題、作者與標籤。
+
+    支援站點：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili。
+    在私訊中直接貼上連結即可；在群組中請使用行內模式（輸入 @ 選擇本機器人後貼上連結）。
+
+    傳送 /help 查看所有指令。
+
+help:
+  header: "將 X / Pixiv / Bluesky / Misskey / Bilibili 連結轉為媒體訊息"
+  footer: |-
+    參數說明
+      /language [語言碼|auto] — 查看或切換聊天語言
+      /set_forward_channel [名稱] <@頻道、ID 或主題連結> [主題 ID]
+      /remove_forward_channel [名稱|all]
+      /set_route [default|nsfw|site:<站點>] <目標名|->
+      /original_file [off|attach|replace]
+      /set_template <名稱> — 回覆一則包含 [] 的訊息即可儲存為範本
+      /remove_template <名稱> — 可透過 /settings 查看已儲存的範本名稱
+      /set_format <站點> <格式> — 傳入 '-' 恢復內建格式
+      /test <連結> / /debug <連結>
+
+    說明文字預留位置（用於 /set_format）
+      {url} {author} {author_url} {title} {content} {tags}
+      轉發時，範本中的 [] 會自動替換為貼文連結。
+
+    直接貼連結僅在私訊中處理；群組請使用行內模式。
+
+common:
+  or_conjunction: "%{head} 或 %{last}"
+  chat_state_read_error: "無法讀取聊天設定，請稍後再試。"
+  chat_state_save_error: "無法儲存聊天設定，請稍後再試。"
+  admin_only: "僅機器人管理員可使用。"
+  group_admin_only: "僅群組管理員可修改聊天設定。"
+  group_admin_verify_failed: "無法驗證您的群組管理員身分。"
+  not_authorized: "無權限使用。"
+  rate_limited: "請求過於頻繁，請稍候幾秒後再試。"
+
+hints:
+  group_link_only: "直接貼連結僅支援在私訊中處理——請私訊傳送連結，或在群組內使用行內模式。"
+
+settings:
+  forward_channel_set: "轉發頻道：%{id}"
+  forward_channel_unset: "轉發頻道：未設定（使用 /set_forward_channel <@頻道 或 ID>）"
+  forward_targets_header: "轉發目標："
+  default_badge: " [預設]"
+  routes_header: "自動路由："
+  edit_before_forward: "轉發前編輯：%{state}"
+  original_file_mode: "原圖檔案模式：%{mode}"
+  state_on: "開啟"
+  state_off: "關閉"
+  language_auto: "語言：自動偵測（預設回退：%{default}）"
+  language_set: "語言：%{lang}"
+  formats_default: "說明格式：所有站點皆使用內建預設"
+  formats_header: "說明格式："
+  templates_none: "範本：無"
+  templates_list: "範本（%{count}）：%{names}"
+  templates_more: "，另有 %{count} 個"
+
+language:
+  current_auto: |-
+    目前語言：自動偵測（跟隨您的 Telegram 用戶端語言；預設回退：%{default}）。
+    可選語言：%{available}
+    使用 /language <語言碼> 切換，或 /language auto 恢復自動偵測。
+  current_set: |-
+    目前語言：%{lang}。
+    可選語言：%{available}
+    使用 /language <語言碼> 切換，或 /language auto 恢復自動偵測。
+  updated: "語言已切換為 %{lang}。"
+  reset_auto: "已恢復為自動偵測語言。"
+  unknown: "未知語言 '%{input}'。可選：%{available}、auto。"
+
+forward_channel:
+  set_ok: "已設定轉發頻道。"
+  target_saved: "已將轉發目標「%{name}」設為 %{label}。"
+  usage: "用法：/set_forward_channel [名稱] <@頻道、ID 或 t.me 主題連結> [主題 ID]"
+  invalid_alias: "目標名稱無效（最多 %{max} 位元組，不可含空白或 '|'，不可為 all 或 -）。"
+  invalid_target: "無法識別的目標格式，請使用 @頻道、-100… ID、-100…/主題ID 或 t.me 連結。"
+  max_targets: "目前聊天已達轉發目標上限（最多 %{max} 個）。"
+  not_channel: "指定的 ID 或使用者名稱不是頻道或已開啟主題的超級群組。"
+  not_forum: "指定的群組尚未開啟主題（Forum Topics）功能。"
+  not_admin: "您不是該頻道或群組的管理員。"
+  not_bot_admin: |-
+    %{error}
+    請先將機器人加入為該頻道或群組的管理員。
+  not_bot_can_post: "機器人沒有在該頻道或群組發文的權限。"
+  removed: "已移除轉發頻道。"
+  removed_all: "已移除全部轉發目標。"
+  target_removed: "已移除轉發目標「%{name}」。"
+  remove_specify: "目前已設定多個轉發目標（%{names}），請指定要移除的名稱或輸入 all。"
+  target_not_found: "找不到名為「%{name}」的轉發目標。已儲存：%{names}"
+  none_to_remove: "目前未設定轉發頻道。"
+
+route:
+  no_targets: "尚未設定轉發目標，請先使用 /set_forward_channel 新增。"
+  current_header: "目前自動路由規則："
+  entry_default: "default => %{target}"
+  entry_nsfw: "nsfw => %{target}"
+  entry_site: "site:%{site} => %{target}"
+  usage: "用法：/set_route <default|nsfw|site:<站點>> <目標名|->"
+  unknown_rule: "未知路由規則。請使用 default、nsfw 或 site:<站點>（%{sites}）。"
+  default_cannot_clear: "預設目標無法清除，請使用 /set_route default <目標名> 切換。"
+  default_set: "已將預設轉發目標設為「%{target}」。"
+  nsfw_set: "敏感/NSFW 貼文將自動路由至「%{target}」。"
+  nsfw_cleared: "已清除 NSFW 路由規則（將依站點/預設規則轉發）。"
+  site_set: "%{site} 貼文將自動路由至「%{target}」。"
+  site_cleared: "已清除 %{site} 路由規則。"
+
+original_file:
+  mode_off: "關"
+  mode_attach: "附帶原圖"
+  mode_replace: "僅傳原圖"
+  current: |-
+    目前原圖檔案轉發模式：%{mode}。
+    可選模式：off（僅傳壓縮預覽圖）、attach（預覽圖 + 附帶原圖檔案）、replace（僅以原圖檔案取代相片）。
+    使用 /original_file <off|attach|replace> 切換。
+  updated: "原圖檔案轉發模式已切換為：%{mode}。"
+  unknown: "未知模式 '%{input}'。可選：off、attach、replace。"
+
+edit_before_forward:
+  need_channel: "請先透過 /set_forward_channel 設定轉發頻道。"
+  disabled: "已關閉轉發前編輯。"
+  enabled: "已開啟轉發前編輯。"
+  caption_update_failed: "無法更新說明文字（%{reason}），請重新傳送以重試。"
+  prompt: "回覆此訊息可修改說明文字，或點擊下方範本/選項按鈕，完成後點擊確認轉發。%{ttl} 後過期，確認前不會轉發。"
+  status_target: "• 目標：%{target}"
+  status_target_routed: "• 目標：%{target}（路由：%{route}）"
+  route_default: "預設"
+  route_nsfw: "NSFW"
+  route_site: "站點:%{site}"
+  status_caption_default: "• 說明：預設文字"
+  status_caption_custom: "• 說明：自訂文字"
+  status_caption_template: "• 說明：範本「%{name}」"
+  status_options: "• 選項：%{options}"
+  opt_spoiler: "劇透 %{state}"
+  opt_silent: "靜音 %{state}"
+  opt_original: "原圖 %{mode}"
+  expired: "⌛ 已過期 — 未轉發任何訊息。"
+  button_confirm: "↩️ 確認轉發"
+  button_confirm_target: "📤 確認轉發 → %{target}"
+  button_skip: "🛑 略過"
+  button_spoiler: "🙈 劇透:%{state}"
+  button_silent: "🔕 靜音:%{state}"
+  button_original: "📎 原圖:%{mode}"
+  button_restore: "↩️ 恢復原文"
+  persist_failed: "無法儲存轉發前編輯提示 — 未轉發任何訊息。"
+  open_failed: "無法傳送轉發前編輯提示 — 未轉發任何訊息。"
+
+template:
+  need_reply: "請回覆一則包含 [] 的訊息以儲存為範本。"
+  need_placeholder: "所回覆的訊息必須包含 [] 作為連結預留位置。"
+  need_name: "用法：/set_template <名稱>（回覆包含 [] 的訊息）"
+  name_too_long: "範本名稱過長（最多 %{max} 位元組）。"
+  body_too_long: "範本內容過長（最多 %{max} 字元）。"
+  saved: "已儲存範本 '%{name}'。"
+  max_reached: "目前聊天已達範本數量上限（最多 %{max} 個）。"
+  remove_usage: "用法：/remove_template <名稱>（可透過 /settings 查看已儲存的範本名稱）"
+  removed: "已刪除範本 '%{name}'。"
+  not_found_none: "找不到名為 '%{name}' 的範本，目前尚未儲存任何範本。"
+  not_found_saved: "找不到名為 '%{name}' 的範本。已儲存：%{names}"
+
+format:
+  usage: "用法：/set_format <站點> <格式>"
+  unknown_site: "未知站點。可選：%{sites}。"
+  reset_ok: "已恢復該站點的內建預設格式。"
+  unknown_placeholder: "未知預留位置 {%{token}}。可用預留位置：%{available}"
+  set_ok: "格式已設定。使用 /debug <連結> 可預覽渲染後的說明文字。"
+
+inspect:
+  test_private_only: "請在私訊中使用 /test。"
+  test_usage: "用法：/test <貼文連結>"
+  debug_usage: "用法：/debug <貼文連結>"
+  no_site_match: "沒有已啟用的站點符合此連結（支援：%{sites}）。"
+  fetch_failed: "擷取失敗：%{error}"
+
+admin:
+  pixiv_enabled: "Pixiv 憑證驗證成功，已重新啟用 Pixiv 支援。"
+  pixiv_failed: "Pixiv 驗證失敗：%{error}"
+  cache_cleared_one: "已清除 %{count} 筆連結快取。"
+  cache_cleared_other: "已清除 %{count} 筆連結快取。"
+  cache_entry_cleared_one: "已清除 %{url} 的快取（%{count} 筆）。"
+  cache_entry_cleared_other: "已清除 %{url} 的快取（%{count} 筆）。"
+  unrecognized_link: "無法識別此連結，請提供 %{sites} 貼文連結。"
+
+fetch_error:
+  not_found: "找不到該貼文（可能已刪除、設為私密或無法存取）。"
+  sensitive: "此貼文的媒體內容受限（年齡限制），需由機器人管理員設定 TWITTER_AUTH_TOKEN 才能擷取。"
+  blocked: "來源站點拒絕了請求（觸發風控），請稍後再試。"
+  disabled: "本機器人未啟用 %{site} 支援。"
+  unavailable: "來源站點目前無法使用（已重試 3 次），請稍後再試。"
+  media_prep: "無法處理此貼文的媒體（下載或轉碼失敗），請稍後再試。"
+  generic: "無法從此連結擷取媒體。"
+
+send:
+  retry_queued: "%{key} 傳送失敗 — 將於 %{seconds} 秒後重試。"
+  retry_queue_failed: "%{key} 傳送失敗，且無法加入重試佇列 — 請重新傳送連結。"
+  permanent_failed: "傳送失敗：%{reason}"
+  text_post_failed: "無法傳送此貼文的文字內容。"
+  dead_letter_post: "%{key} 永久傳送失敗：%{reason}"
+  dead_letter_forward: "永久轉發失敗：%{reason}"
+  retry_not_queued_reason: "無法加入重試佇列"
+  repair_lost_media: "%{key} — 重試暫存的媒體在機器人重啟時已遺失，且無法重新擷取此貼文。請重新傳送連結。"
+
+callback:
+  expired: "已過期"
+  no_channel: "尚未設定轉發頻道。"
+  skipped: "已略過 — 未轉發。"
+  forwarding: "轉發中…"
+  forwarded: "✅ 已轉發"
+  forward_retry_queued: "轉發已加入重試佇列。"
+  forward_retry_failed: "轉發失敗，且無法加入重試佇列。"
+  forward_failed: "轉發失敗：%{reason}"
+  forward_failed_partway: "轉發中途失敗：%{reason}"
+  template_apply_failed: "無法套用範本：%{reason}"
+  target_selected: "已切換目標至「%{target}」。"
+  already_original: "目前已是原始說明文字。"
+  caption_restored: "已恢復原始說明文字。"
+  restore_failed: "無法恢復說明文字：%{reason}"
+  spoiler_toggled: "劇透遮罩：%{state}。"
+  silent_toggled: "靜音轉發：%{state}。"
+  original_toggled: "原圖模式：%{mode}。"
+
+duration:
+  hours: "%{n} 小時"
+  minutes: "%{n} 分鐘"
+  seconds: "%{n} 秒"

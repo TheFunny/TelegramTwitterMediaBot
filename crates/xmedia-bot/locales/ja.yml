@@ -1,0 +1,256 @@
+# Japanese (ja) locale for xmedia-bot.
+
+bot:
+  description: >-
+    X/Twitter・Pixiv・Bluesky・Misskey (misskey.io)・Bilibili の投稿リンクを送ると、
+    画像・動画・GIF をタイトル・作者・タグ付きで取得して返します。
+    リンクの直接送信は個人チャット専用です（グループではインラインモードをご利用ください）。/help でコマンド一覧を表示します。
+  short_description: "X / Pixiv / Bluesky / Misskey / Bilibili の投稿リンクをメディアに変換"
+
+commands:
+  start: "使い方を表示"
+  help: "コマンド一覧を表示"
+  language: "チャット言語を設定（auto で自動判定）"
+  set_forward_channel: "転送先を設定・追加（@チャンネル、ID、トピックリンク）"
+  remove_forward_channel: "転送先を削除（名前指定または all）"
+  set_route: "自動振り分けルールを設定（default/nsfw/サイト）"
+  original_file: "原寸画像ファイル転送モードを設定（off/attach/replace）"
+  edit_before_forward: "転送前編集のオン／オフを切り替え"
+  set_template: "[] を含むメッセージに返信してテンプレートを保存"
+  remove_template: "保存済みテンプレートを削除"
+  settings: "このチャットの設定を表示"
+  bot_dict: "チャット状態の生データを表示（デバッグ・管理者専用）"
+  status: "ボットの稼働状況を表示（管理者専用）"
+  recheck_pixiv: "Pixiv トークンを再検証して再有効化（管理者専用）"
+  set_format: "サイト別のキャプション書式を設定（- で初期化）"
+  clear_cache: "リンクキャッシュを削除（管理者専用・URL 省略で全削除）"
+  test: "リンクのメディアをテスト送信（転送なし）"
+  debug: "リンクを解析してデバッグ情報を表示（送信なし）"
+
+start:
+  welcome: |-
+    投稿リンクを送ると、画像・動画・GIF をタイトル・作者・タグ付きでお返しします。
+
+    対応サイト：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili
+    個人チャットではリンクをそのまま送信してください。グループではインラインモード（@ を入力してこのボットを選び、リンクを貼り付け）をご利用ください。
+
+    コマンド一覧は /help で確認できます。
+
+help:
+  header: "X / Pixiv / Bluesky / Misskey / Bilibili のリンクをメディアメッセージに変換"
+  footer: |-
+    引数の指定方法
+      /language [言語コード|auto] — チャット言語の確認・切り替え
+      /set_forward_channel [名前] <@チャンネル、ID、またはトピックリンク> [トピック ID]
+      /remove_forward_channel [名前|all]
+      /set_route [default|nsfw|site:<サイト>] <転送先名|->
+      /original_file [off|attach|replace]
+      /set_template <名前> — [] を含むメッセージに返信してテンプレート保存
+      /remove_template <名前> — 保存済み一覧は /settings で確認
+      /set_format <サイト> <書式> — '-' で既定の書式に戻す
+      /test <リンク> / /debug <リンク>
+
+    キャプション用プレースホルダー（/set_format）
+      {url} {author} {author_url} {title} {content} {tags}
+      テンプレート内の [] は転送時に投稿リンクへ自動置換されます。
+
+    リンクの直接送信は個人チャットのみ対応しています。グループではインラインモードをご利用ください。
+
+common:
+  or_conjunction: "%{head} または %{last}"
+  chat_state_read_error: "チャット設定を読み込めませんでした。しばらくしてからもう一度お試しください。"
+  chat_state_save_error: "チャット設定を保存できませんでした。しばらくしてからもう一度お試しください。"
+  admin_only: "ボット管理者のみ利用できます。"
+  group_admin_only: "チャット設定を変更できるのはグループ管理者のみです。"
+  group_admin_verify_failed: "グループ管理者権限を確認できませんでした。"
+  not_authorized: "利用権限がありません。"
+  rate_limited: "リクエストが集中しています。数秒待ってからもう一度お試しください。"
+
+hints:
+  group_link_only: "リンクの直接送信は個人チャット専用です。個人チャットで送信するか、グループではインラインモードをご利用ください。"
+
+settings:
+  forward_channel_set: "転送チャンネル：%{id}"
+  forward_channel_unset: "転送チャンネル：未設定（/set_forward_channel <@チャンネル または ID> で設定）"
+  forward_targets_header: "転送先一覧："
+  default_badge: " [既定]"
+  routes_header: "自動振り分け："
+  edit_before_forward: "転送前編集：%{state}"
+  original_file_mode: "原寸画像ファイル：%{mode}"
+  state_on: "オン"
+  state_off: "オフ"
+  language_auto: "言語：自動判定（既定フォールバック：%{default}）"
+  language_set: "言語：%{lang}"
+  formats_default: "キャプション書式：全サイト既定を使用"
+  formats_header: "キャプション書式："
+  templates_none: "テンプレート：なし"
+  templates_list: "テンプレート（%{count}）：%{names}"
+  templates_more: "、他 %{count} 件"
+
+language:
+  current_auto: |-
+    現在の言語：自動判定（Telegram クライアント言語に追従、既定フォールバック：%{default}）。
+    利用可能な言語：%{available}
+    /language <言語コード> で切り替え、/language auto で自動判定に戻せます。
+  current_set: |-
+    現在の言語：%{lang}。
+    利用可能な言語：%{available}
+    /language <言語コード> で切り替え、/language auto で自動判定に戻せます。
+  updated: "言語を %{lang} に切り替えました。"
+  reset_auto: "言語を自動判定に戻しました。"
+  unknown: "未対応の言語 '%{input}' です。利用可能：%{available}、auto。"
+
+forward_channel:
+  set_ok: "転送チャンネルを設定しました。"
+  target_saved: "転送先「%{name}」を %{label} に設定しました。"
+  usage: "使い方：/set_forward_channel [名前] <@チャンネル、ID、または t.me トピックリンク> [トピック ID]"
+  invalid_alias: "転送先名が無効です（最大 %{max} バイト、空白や '|' 不可、all や - は使用不可）。"
+  invalid_target: "転送先を認識できませんでした。@チャンネル、-100… ID、-100…/トピックID、または t.me リンクを指定してください。"
+  max_targets: "このチャットで登録できる転送先の上限（最大 %{max} 件）に達しています。"
+  not_channel: "指定された ID またはユーザー名はチャンネルまたはトピック有効スーパーグループではありません。"
+  not_forum: "指定されたグループではトピック（Forum Topics）が有効になっていません。"
+  not_admin: "あなたはそのチャンネルまたはグループの管理者ではありません。"
+  not_bot_admin: |-
+    %{error}
+    先にこのボットをチャンネルまたはグループの管理者に追加してください。
+  not_bot_can_post: "ボットにそのチャンネルまたはグループへの投稿権限がありません。"
+  removed: "転送チャンネルを解除しました。"
+  removed_all: "すべての転送先を削除しました。"
+  target_removed: "転送先「%{name}」を削除しました。"
+  remove_specify: "複数の転送先が登録されています（%{names}）。削除する名前または all を指定してください。"
+  target_not_found: "転送先「%{name}」は見つかりません。登録済み：%{names}"
+  none_to_remove: "転送チャンネルは設定されていません。"
+
+route:
+  no_targets: "転送先がまだ登録されていません。先に /set_forward_channel で追加してください。"
+  current_header: "現在の自動振り分けルール："
+  entry_default: "default => %{target}"
+  entry_nsfw: "nsfw => %{target}"
+  entry_site: "site:%{site} => %{target}"
+  usage: "使い方：/set_route <default|nsfw|site:<サイト>> <転送先名|->"
+  unknown_rule: "不明なルールです。default、nsfw、または site:<サイト>（%{sites}）を指定してください。"
+  default_cannot_clear: "既定の転送先は解除できません。/set_route default <転送先名> で変更してください。"
+  default_set: "既定の転送先を「%{target}」に設定しました。"
+  nsfw_set: "NSFW／センシティブ投稿の転送先を「%{target}」に設定しました。"
+  nsfw_cleared: "NSFW 振り分けルールを解除しました（サイト別／既定ルールに従います）。"
+  site_set: "%{site} の投稿を「%{target}」へ振り分けるよう設定しました。"
+  site_cleared: "%{site} の振り分けルールを解除しました。"
+
+original_file:
+  mode_off: "オフ"
+  mode_attach: "原寸添付"
+  mode_replace: "原寸のみ"
+  current: |-
+    現在の原寸画像ファイル転送モード：%{mode}。
+    選択肢：off（圧縮プレビューのみ）、attach（プレビュー＋原寸ファイル添付）、replace（写真のかわりに原寸ファイルのみ送信）。
+    /original_file <off|attach|replace> で変更できます。
+  updated: "原寸画像ファイル転送モードを「%{mode}」に変更しました。"
+  unknown: "不明なモード '%{input}' です。off、attach、replace のいずれかを指定してください。"
+
+edit_before_forward:
+  need_channel: "先に /set_forward_channel で転送先を設定してください。"
+  disabled: "転送前編集をオフにしました。"
+  enabled: "転送前編集をオンにしました。"
+  caption_update_failed: "キャプションを更新できませんでした（%{reason}）。もう一度送信してお試しください。"
+  prompt: "このメッセージに返信してキャプションを編集するか、下のボタンで設定を調整し、確認を押して転送してください。有効期限：%{ttl}（確認するまで転送されません）。"
+  status_target: "• 転送先：%{target}"
+  status_target_routed: "• 転送先：%{target}（ルール：%{route}）"
+  route_default: "既定"
+  route_nsfw: "NSFW"
+  route_site: "サイト:%{site}"
+  status_caption_default: "• キャプション：既定"
+  status_caption_custom: "• キャプション：カスタム"
+  status_caption_template: "• キャプション：テンプレート「%{name}」"
+  status_options: "• オプション：%{options}"
+  opt_spoiler: "スポイラー %{state}"
+  opt_silent: "サイレント %{state}"
+  opt_original: "原寸 %{mode}"
+  expired: "⌛ 有効期限切れ — 転送はキャンセルされました。"
+  button_confirm: "↩️ 転送を確定"
+  button_confirm_target: "📤 転送 → %{target}"
+  button_skip: "🛑 スキップ"
+  button_spoiler: "🙈 スポイラー:%{state}"
+  button_silent: "🔕 サイレント:%{state}"
+  button_original: "📎 原寸:%{mode}"
+  button_restore: "↩️ 元に戻す"
+  persist_failed: "転送前編集プロンプトを保存できなかったため、転送は行われませんでした。"
+  open_failed: "転送前編集プロンプトを送信できなかったため、転送は行われませんでした。"
+
+template:
+  need_reply: "テンプレートとして保存するには、[] を含むメッセージに返信してください。"
+  need_placeholder: "返信先のメッセージにはリンク置換用の [] が必要です。"
+  need_name: "使い方：/set_template <名前>（[] を含むメッセージに返信）"
+  name_too_long: "テンプレート名が長すぎます（最大 %{max} バイト）。"
+  body_too_long: "テンプレート本文が長すぎます（最大 %{max} 文字）。"
+  saved: "テンプレート '%{name}' を保存しました。"
+  max_reached: "このチャットのテンプレート保存上限（最大 %{max} 件）に達しています。"
+  remove_usage: "使い方：/remove_template <名前>（保存済み一覧は /settings で確認）"
+  removed: "テンプレート '%{name}' を削除しました。"
+  not_found_none: "テンプレート '%{name}' は見つかりません（まだ保存されていません）。"
+  not_found_saved: "テンプレート '%{name}' は見つかりません。保存済み：%{names}"
+
+format:
+  usage: "使い方：/set_format <サイト> <書式>"
+  unknown_site: "不明なサイトです。%{sites} から指定してください。"
+  reset_ok: "書式を既定にリセットしました。"
+  unknown_placeholder: "不明なプレースホルダー {%{token}} です。利用可能：%{available}"
+  set_ok: "書式を設定しました。/debug <リンク> でプレビューできます。"
+
+inspect:
+  test_private_only: "/test は個人チャットで使用してください。"
+  test_usage: "使い方：/test <投稿URL>"
+  debug_usage: "使い方：/debug <投稿URL>"
+  no_site_match: "このリンクに一致する有効なサイトがありません（対応：%{sites}）。"
+  fetch_failed: "取得に失敗しました：%{error}"
+
+admin:
+  pixiv_enabled: "Pixiv トークンの検証に成功し、Pixiv 対応を再有効化しました。"
+  pixiv_failed: "Pixiv の再検証に失敗しました：%{error}"
+  cache_cleared_one: "リンクキャッシュを %{count} 件削除しました。"
+  cache_cleared_other: "リンクキャッシュを %{count} 件削除しました。"
+  cache_entry_cleared_one: "%{url} のキャッシュを削除しました（%{count} 件）。"
+  cache_entry_cleared_other: "%{url} のキャッシュを削除しました（%{count} 件）。"
+  unrecognized_link: "認識できないリンクです。%{sites} の投稿 URL を指定してください。"
+
+fetch_error:
+  not_found: "投稿が見つかりません（削除済み・非公開・または閲覧不可）。"
+  sensitive: "この投稿のメディアは年齢制限等で保護されています。取得するには管理者が TWITTER_AUTH_TOKEN を設定する必要があります。"
+  blocked: "取得元サイトからリクエストが拒否されました（アクセス制限）。しばらくしてからお試しください。"
+  disabled: "このボットでは %{site} 対応が無効になっています。"
+  unavailable: "取得元サイトが一時的に利用できません（3 回再試行済み）。しばらくしてからお試しください。"
+  media_prep: "メディアの処理（ダウンロードまたは変換）に失敗しました。しばらくしてからお試しください。"
+  generic: "このリンクからメディアを取得できませんでした。"
+
+send:
+  retry_queued: "%{key} の送信に失敗しました — %{seconds} 秒後に再試行します。"
+  retry_queue_failed: "%{key} の送信に失敗し、再試行キューにも登録できませんでした — もう一度リンクを送信してください。"
+  permanent_failed: "送信に失敗しました：%{reason}"
+  text_post_failed: "この投稿のテキストを送信できませんでした。"
+  dead_letter_post: "%{key} の送信が完全に失敗しました：%{reason}"
+  dead_letter_forward: "転送が完全に失敗しました：%{reason}"
+  retry_not_queued_reason: "再試行キューへの登録に失敗"
+  repair_lost_media: "%{key} — 再試行用の一時メディアがボット再起動時に失われ、投稿の再取得にも失敗しました。もう一度リンクを送信してください。"
+
+callback:
+  expired: "有効期限切れです"
+  no_channel: "転送先が設定されていません。"
+  skipped: "スキップしました — 転送されていません。"
+  forwarding: "転送中…"
+  forwarded: "✅ 転送しました"
+  forward_retry_queued: "転送を再試行キューに登録しました。"
+  forward_retry_failed: "転送に失敗し、再試行キューにも登録できませんでした。"
+  forward_failed: "転送に失敗しました：%{reason}"
+  forward_failed_partway: "転送が途中で失敗しました：%{reason}"
+  template_apply_failed: "テンプレートを適用できませんでした：%{reason}"
+  target_selected: "転送先を「%{target}」に切り替えました。"
+  already_original: "すでに元のキャプションです。"
+  caption_restored: "元のキャプションに戻しました。"
+  restore_failed: "キャプションを戻せませんでした：%{reason}"
+  spoiler_toggled: "スポイラー：%{state}。"
+  silent_toggled: "サイレント転送：%{state}。"
+  original_toggled: "原寸画像ファイル：%{mode}。"
+
+duration:
+  hours: "%{n} 時間"
+  minutes: "%{n} 分"
+  seconds: "%{n} 秒"

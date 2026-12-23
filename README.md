@@ -11,7 +11,7 @@
 - **内联模式与缓存**：支持 `@bot <链接>` 内联发送（需 Referer 或本地转码的媒体在未缓存时跳过）；发送成功后缓存 Telegram `file_id`，重复链接直接本地重发
 - **多目标转发、路由与交互编辑**：支持绑定多个命名转发频道或超级群组 Forum Topic 话题、按敏感度（NSFW）/站点自动路由；转发前编辑卡片支持原地切换目标、剧透遮罩、静默转发、三态原图文件模式（关闭/附带原图/仅发原图）、一键恢复原案、分页模板套用，以及按站点自定义 caption 格式
 - **失败重试**：发送失败自动持久化重试，耗尽后通知失败原因
-- **多语言支持**：内置英文与简体中文，默认跟随用户 Telegram 客户端语言自动切换，也支持通过 `/language` 按聊天覆盖或 `DEFAULT_LANGUAGE` 设置全局回退语言
+- **多语言支持**：内置英文、简体中文、繁体中文与日语，默认跟随用户 Telegram 客户端语言自动切换，也支持通过 `/language` 按聊天覆盖或 `DEFAULT_LANGUAGE` 设置全局回退语言
 
 ## 快速开始
 
@@ -89,7 +89,7 @@ cargo run -p xmedia-bot
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | 转发前编辑提示的过期时间（秒） |
 | `LINK_CACHE_TTL_SECONDS` | `604800` | 链接缓存过期时间（秒，默认 7 天） |
 | `CAPTION_QUOTE_TEXT_CHARS` | `200` | 正文达到该字符数时用可折叠引用块展示，`0` 关闭 |
-| `DEFAULT_LANGUAGE` | `en` | 未显式设置聊天语言且用户 Telegram 语言不支持时的默认回退语言（可选 `en`、`zh-CN`） |
+| `DEFAULT_LANGUAGE` | `en` | 未显式设置聊天语言且用户 Telegram 语言不支持时的默认回退语言（可选 `en`、`zh-CN`、`zh-TW`、`ja`） |
 | `DATA_DIR` | `data` | SQLite 数据文件 `task_queue.db` 目录 |
 | `RUST_LOG` | `info,hyper_util=warn,reqwest=warn,h2=warn,rustls=warn` | 日志级别（排障可直接用 `debug`，底层 HTTP/TLS 库仍默认保持 `warn`，或显式写 `debug,reqwest=debug`） |
 | `TELOXIDE_PROXY` | — | HTTP 代理（如 `http://127.0.0.1:10808`）；**不可留空值**，不用请删除该行；容器内需手动加入 `docker-compose.yml` 并改用 `host.docker.internal` |
@@ -111,7 +111,7 @@ cargo run -p xmedia-bot
 |---|---|
 | `/start` | 显示简介与支持的站点 |
 | `/help` | 显示全部命令及用法 |
-| `/language [语言码\|auto]` | 查看或切换聊天语言（可选 `en`、`zh-CN`；`auto` 恢复自动跟随客户端语言） |
+| `/language [语言码\|auto]` | 查看或切换聊天语言（可选 `en`、`zh-CN`、`zh-TW`、`ja`；`auto` 恢复自动跟随客户端语言） |
 | `/set_forward_channel [名称] <目标> [话题ID]` | 设置或添加命名转发目标（支持 `@频道`、频道/群 ID、`-100…/话题ID` 或 `t.me` 话题链接） |
 | `/remove_forward_channel [名称\|all]` | 移除指定转发目标（仅 1 个目标时可省略名称；传 `all` 清除全部） |
 | `/set_route [规则] [目标\|-]` | 查看或配置自动路由规则（`default`/`nsfw`/`site:<站点>`，优先级：NSFW > 站点 > 默认；`-` 清除规则） |

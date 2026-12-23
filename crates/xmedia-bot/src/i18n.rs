@@ -13,10 +13,27 @@ pub enum Locale {
     En,
     #[serde(rename = "zh-CN")]
     ZhCn,
+    #[serde(rename = "zh-TW")]
+    ZhTw,
+    #[serde(rename = "ja")]
+    Ja,
+}
+
+/// How a [`Locale`] registers its `/` commands and profile texts with Telegram
+/// (`setMyCommands` / `setMyDescription` / `setMyShortDescription`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelegramCommandScope {
+    /// Unscoped default fallback (`en`).
+    Default,
+    /// Two-letter ISO 639-1 language code accepted by Telegram Bot API.
+    Language(&'static str),
+    /// Shares an ISO 639-1 slot already registered by another variant (e.g.
+    /// `zh-TW` shares Telegram's single `"zh"` slot with `zh-CN`).
+    Skip,
 }
 
 impl Locale {
-    pub const ALL: &'static [Locale] = &[Locale::En, Locale::ZhCn];
+    pub const ALL: &'static [Locale] = &[Locale::En, Locale::ZhCn, Locale::ZhTw, Locale::Ja];
 
     /// Locale identifier matching the `locales/<code>.yml` filename and
     /// `rust-i18n` locale string.
@@ -24,16 +41,20 @@ impl Locale {
         match self {
             Locale::En => "en",
             Locale::ZhCn => "zh-CN",
+            Locale::ZhTw => "zh-TW",
+            Locale::Ja => "ja",
         }
     }
 
-    /// ISO 639-1 language code passed to Telegram's `setMyCommands` /
-    /// `setMyDescription` / `setMyShortDescription`. `None` registers the
-    /// unscoped default fallback.
-    pub const fn telegram_lang_code(self) -> Option<&'static str> {
+    /// Registration scope for Telegram's `setMyCommands` / `setMyDescription` /
+    /// `setMyShortDescription`. Telegram only accepts 2-letter ISO 639-1 codes
+    /// (so `zh-TW` cannot register separately from `zh-CN`'s `"zh"` slot).
+    pub const fn telegram_command_scope(self) -> TelegramCommandScope {
         match self {
-            Locale::En => None,
-            Locale::ZhCn => Some("zh"),
+            Locale::En => TelegramCommandScope::Default,
+            Locale::ZhCn => TelegramCommandScope::Language("zh"),
+            Locale::ZhTw => TelegramCommandScope::Skip,
+            Locale::Ja => TelegramCommandScope::Language("ja"),
         }
     }
 
@@ -41,6 +62,8 @@ impl Locale {
         match self {
             Locale::En => "English",
             Locale::ZhCn => "简体中文",
+            Locale::ZhTw => "繁體中文",
+            Locale::Ja => "日本語",
         }
     }
 
@@ -63,6 +86,8 @@ impl Locale {
         match normalized.as_str() {
             "en" | "en-us" | "en-gb" => Some(Locale::En),
             "zh" | "zh-cn" | "zh-hans" | "zh-sg" => Some(Locale::ZhCn),
+            "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" | "tw" => Some(Locale::ZhTw),
+            "ja" | "ja-jp" | "jp" => Some(Locale::Ja),
             _ => None,
         }
     }
@@ -79,8 +104,19 @@ impl Locale {
         if lower == "en" || lower.starts_with("en-") {
             return Some(Locale::En);
         }
+        if lower == "zh-hant"
+            || lower.starts_with("zh-hant-")
+            || lower == "zh-tw"
+            || lower == "zh-hk"
+            || lower == "zh-mo"
+        {
+            return Some(Locale::ZhTw);
+        }
         if lower == "zh" || lower.starts_with("zh-") {
             return Some(Locale::ZhCn);
+        }
+        if lower == "ja" || lower.starts_with("ja-") {
+            return Some(Locale::Ja);
         }
         None
     }
@@ -351,7 +387,13 @@ mod tests {
         assert_eq!(Locale::parse_code("zh"), Some(Locale::ZhCn));
         assert_eq!(Locale::parse_code("zh-CN"), Some(Locale::ZhCn));
         assert_eq!(Locale::parse_code("zh_Hans"), Some(Locale::ZhCn));
-        assert_eq!(Locale::parse_code("ja"), None);
+        assert_eq!(Locale::parse_code("zh-TW"), Some(Locale::ZhTw));
+        assert_eq!(Locale::parse_code("zh_Hant"), Some(Locale::ZhTw));
+        assert_eq!(Locale::parse_code("zh-HK"), Some(Locale::ZhTw));
+        assert_eq!(Locale::parse_code("ja"), Some(Locale::Ja));
+        assert_eq!(Locale::parse_code("ja-JP"), Some(Locale::Ja));
+        assert_eq!(Locale::parse_code("jp"), Some(Locale::Ja));
+        assert_eq!(Locale::parse_code("fr"), None);
 
         assert_eq!(
             Locale::from_telegram_code(Some("zh-hans")),
@@ -359,11 +401,46 @@ mod tests {
         );
         assert_eq!(
             Locale::from_telegram_code(Some("zh-hant")),
-            Some(Locale::ZhCn)
+            Some(Locale::ZhTw)
         );
+        assert_eq!(
+            Locale::from_telegram_code(Some("zh-TW")),
+            Some(Locale::ZhTw)
+        );
+        assert_eq!(
+            Locale::from_telegram_code(Some("zh-hk")),
+            Some(Locale::ZhTw)
+        );
+        assert_eq!(Locale::from_telegram_code(Some("ja")), Some(Locale::Ja));
+        assert_eq!(Locale::from_telegram_code(Some("ja-JP")), Some(Locale::Ja));
         assert_eq!(Locale::from_telegram_code(Some("en-GB")), Some(Locale::En));
         assert_eq!(Locale::from_telegram_code(Some("fr")), None);
         assert_eq!(Locale::from_telegram_code(None), None);
+
+        // Telegram command scopes must never duplicate an ISO 639-1 slot or Default.
+        let mut defaults = 0usize;
+        let mut langs = BTreeSet::new();
+        for &locale in Locale::ALL {
+            match locale.telegram_command_scope() {
+                TelegramCommandScope::Default => defaults += 1,
+                TelegramCommandScope::Language(code) => {
+                    assert_eq!(
+                        code.len(),
+                        2,
+                        "Telegram requires 2-letter ISO 639-1: {code}"
+                    );
+                    assert!(
+                        langs.insert(code),
+                        "duplicate Telegram language_code: {code}"
+                    );
+                }
+                TelegramCommandScope::Skip => {}
+            }
+        }
+        assert_eq!(
+            defaults, 1,
+            "exactly one default locale must register unscoped commands"
+        );
 
         // Chat override wins over user language and config default.
         assert_eq!(
@@ -374,6 +451,14 @@ mod tests {
         assert_eq!(
             resolve_locale_from(None, Some("zh-hans"), Locale::En),
             Locale::ZhCn
+        );
+        assert_eq!(
+            resolve_locale_from(None, Some("zh-hant"), Locale::En),
+            Locale::ZhTw
+        );
+        assert_eq!(
+            resolve_locale_from(None, Some("ja"), Locale::En),
+            Locale::Ja
         );
         // Unsupported user language falls back to config default.
         assert_eq!(

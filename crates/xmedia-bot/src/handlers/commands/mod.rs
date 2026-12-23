@@ -11,7 +11,7 @@ mod inspect;
 
 use super::reply;
 use crate::ctx::AppContext;
-use crate::i18n::{Locale, resolve_locale};
+use crate::i18n::{Locale, TelegramCommandScope, resolve_locale};
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand, Message, MessageId};
@@ -386,14 +386,18 @@ pub(super) async fn reply_to_cmd(
 pub async fn register_commands(bot: &Bot) -> Result<(), RequestError> {
     let mut set = tokio::task::JoinSet::new();
     for &locale in Locale::ALL {
+        let scope = locale.telegram_command_scope();
+        if scope == TelegramCommandScope::Skip {
+            continue;
+        }
         let bot = bot.clone();
         set.spawn(async move {
             let commands = localized_bot_commands(locale);
             let cmd_count = commands.len();
             let description = crate::tr!(locale, "bot.description");
             let short_description = crate::tr!(locale, "bot.short_description");
-            match locale.telegram_lang_code() {
-                None => {
+            match scope {
+                TelegramCommandScope::Default => {
                     let (cmd_res, desc_res, short_res) = tokio::join!(
                         bot.set_my_commands(commands),
                         bot.set_my_description().description(description),
@@ -410,7 +414,7 @@ pub async fn register_commands(bot: &Bot) -> Result<(), RequestError> {
                     log::info!("registered {cmd_count} default commands");
                     Ok(())
                 }
-                Some(lang) => {
+                TelegramCommandScope::Language(lang) => {
                     let (cmd_res, desc_res, short_res) = tokio::join!(
                         bot.set_my_commands(commands).language_code(lang),
                         bot.set_my_description()
@@ -434,6 +438,7 @@ pub async fn register_commands(bot: &Bot) -> Result<(), RequestError> {
                     }
                     Ok(())
                 }
+                TelegramCommandScope::Skip => unreachable!(),
             }
         });
     }
@@ -713,6 +718,10 @@ mod tests {
         assert!(desc.contains("/language"), "{desc}");
         let zh = help_text(Locale::ZhCn);
         assert!(zh.contains("参数说明"), "{zh}");
+        let tw = help_text(Locale::ZhTw);
+        assert!(tw.contains("參數說明"), "{tw}");
+        let ja = help_text(Locale::Ja);
+        assert!(ja.contains("引数の指定方法"), "{ja}");
         assert!(matches!(
             Command::parse("/help@test_bot", "test_bot"),
             Ok(Command::Help)

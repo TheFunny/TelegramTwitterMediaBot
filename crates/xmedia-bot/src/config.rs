@@ -317,6 +317,14 @@ mod tests {
             Locale::ZhCn
         );
         assert_eq!(
+            config_from(&[("DEFAULT_LANGUAGE", "zh-TW")]).default_language,
+            Locale::ZhTw
+        );
+        assert_eq!(
+            config_from(&[("DEFAULT_LANGUAGE", "ja")]).default_language,
+            Locale::Ja
+        );
+        assert_eq!(
             config_from(&[("DEFAULT_LANGUAGE", "unknown-lang")]).default_language,
             Locale::En
         );
