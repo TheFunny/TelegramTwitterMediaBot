@@ -1,0 +1,111 @@
+name: Prepare Release
+
+# Semi-automated release preparation: bumps `[workspace.package].version` in
+# `Cargo.toml`, refreshes `Cargo.lock` offline (`cargo update --workspace
+# --offline`), previews categorized Conventional Commit release notes via
+# `git-cliff`, and opens a `release/v<version>` PR for review.
+#
+# After merging the PR (and ensuring docs are in sync), create and push the
+# annotated tag `v<version>` to trigger multi-arch Docker publishing and
+# GitHub Release creation in `docker.yml`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SemVer target version without leading 'v' (e.g. 1.12.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Validate requested version
+        id: version
+        shell: bash
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ver="${RAW_VERSION#v}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid semver version '$RAW_VERSION' (expected e.g. 1.12.0)"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v${ver}" >/dev/null; then
+            echo "::error::tag v${ver} already exists"
+            exit 1
+          fi
+          echo "value=${ver}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: git-cliff
+      - name: Bump workspace version and refresh Cargo.lock
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          ver = os.environ["NEW_VERSION"]
+          with open("Cargo.toml", "r", encoding="utf-8") as fh:
+              text = fh.read()
+          pattern = re.compile(r'(\[workspace\.package\]\n(?:[^\[]*?\n)?version = ")[^"]+(")')
+          updated, count = pattern.subn(rf'\g<1>{ver}\g<2>', text, count=1)
+          if count != 1:
+              raise RuntimeError("failed to locate [workspace.package] version in Cargo.toml")
+          with open("Cargo.toml", "w", encoding="utf-8") as fh:
+              fh.write(updated)
+          PY
+          cargo update --workspace --offline
+      - name: Generate changelog preview
+        id: notes
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          changelog="$(git cliff --unreleased --tag "v${NEW_VERSION}" --strip header)"
+          {
+            echo "body<<EOF_RELEASE_NOTES"
+            echo "Automated release preparation for **v${NEW_VERSION}**."
+            echo ""
+            echo "## Changelog Preview"
+            echo ""
+            echo "${changelog:-_No unreleased commits found._}"
+            echo ""
+            echo "## Next Steps"
+            echo "- Review docs (\`README.md\`, \`README.en.md\`, \`AGENTS.md\`) if any user-facing behavior changed."
+            echo "- Merge this PR, then publish the release tag:"
+            echo '```bash'
+            echo "git checkout master && git pull --ff-only"
+            echo "git tag -a v${NEW_VERSION} -m \"v${NEW_VERSION}\""
+            echo "git push origin v${NEW_VERSION}"
+            echo '```'
+            echo "EOF_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+      - name: Open release PR
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          branch: release/v${{ steps.version.outputs.value }}
+          delete-branch: true
+          commit-message: "chore: bump version to ${{ steps.version.outputs.value }}"
+          title: "chore: bump version to ${{ steps.version.outputs.value }}"
+          body: ${{ steps.notes.outputs.body }}

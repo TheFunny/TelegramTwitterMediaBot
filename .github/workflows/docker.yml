@@ -440,6 +440,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: git-cliff
+      - name: Generate categorized release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cliff --latest --strip header -o release-notes.md
       - name: Create or update GitHub Release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -449,16 +460,21 @@ jobs:
           MANIFEST_DIGEST: ${{ needs.merge.outputs.digest }}
         with:
           script: |
+            const fs = require('fs');
             const tag = process.env.TAG;
             const version = tag.replace(/^v/, '');
             const hubRepo = process.env.DOCKERHUB_REPO;
             const ghcrRepo = process.env.GHCR_REPO;
             const digest = process.env.MANIFEST_DIGEST;
 
-            const { data: notes } = await github.rest.repos.generateReleaseNotes({
-              ...context.repo,
-              tag_name: tag,
-            });
+            let changelog = fs.readFileSync('release-notes.md', 'utf8').trim();
+            if (!changelog) {
+              const { data: notes } = await github.rest.repos.generateReleaseNotes({
+                ...context.repo,
+                tag_name: tag,
+              });
+              changelog = notes.body.trim();
+            }
 
             const dockerSection = [
               '',
@@ -472,7 +488,7 @@ jobs:
               `- **Manifest Digest**: \`${digest}\``,
             ].join('\n');
 
-            const body = `${notes.body.trim()}\n${dockerSection}\n`;
+            const body = `${changelog}\n${dockerSection}\n`;
             const prerelease = version.includes('-');
 
             try {
