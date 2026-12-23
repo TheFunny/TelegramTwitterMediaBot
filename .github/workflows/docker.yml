@@ -54,24 +54,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      # A release tag is the version claim: the manifests are bumped by hand,
-      # so `v1.5.1` with `Cargo.toml` still at 1.5.0 would publish an image
+      # A release tag is the version claim: the workspace manifest is bumped by
+      # hand, so `v1.5.1` with `Cargo.toml` still at 1.5.0 would publish an image
       # whose tag disagrees with the version baked into the binary.
-      - name: Verify the tag matches both crate versions
+      - name: Verify the tag matches workspace and crate versions
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
+          set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
           status=0
+          # tr -d '\r': a CRLF checkout (core.autocrlf on Windows) would
+          # otherwise yield "1.5.0\r" and false-fail every tag.
+          ws_version="$(awk '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version = "/{sub(/^version = "/,""); sub(/".*/,""); print; exit}' Cargo.toml | tr -d '\r')"
+          if [ "$ws_version" != "$tag" ]; then
+            echo "::error file=Cargo.toml::Cargo.toml [workspace.package] is at ${ws_version:-<unset>} but the tag is v$tag"
+            status=1
+          else
+            echo "Cargo.toml: $ws_version matches v$tag"
+          fi
           for manifest in crates/x-media/Cargo.toml crates/xmedia-bot/Cargo.toml; do
-            # tr -d '\r': a CRLF checkout (core.autocrlf on Windows) would
-            # otherwise yield "1.5.0\r" and false-fail every tag.
-            version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1 | tr -d '\r')"
-            if [ "$version" != "$tag" ]; then
-              echo "::error file=$manifest::$manifest is at $version but the tag is v$tag"
-              status=1
+            if grep -Eq '^version\.workspace[[:space:]]*=[[:space:]]*true\r?$' "$manifest"; then
+              echo "$manifest: inherits workspace version ($ws_version)"
             else
-              echo "$manifest: $version matches v$tag"
+              version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1 | tr -d '\r')"
+              if [ "$version" != "$tag" ]; then
+                echo "::error file=$manifest::$manifest is at ${version:-<unset>} but the tag is v$tag"
+                status=1
+              else
+                echo "$manifest: $version matches v$tag"
+              fi
             fi
           done
           exit "$status"
