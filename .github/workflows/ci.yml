@@ -8,14 +8,16 @@ name: CI
 # never delay image builds.
 #
 # Layering:
-#   changes — decides whether anything but documentation changed on PRs; a
-#             docs-only diff skips downstream jobs (reported as skipped, not
-#             missing).
-#   test    — fmt + clippy + the full offline unit suite + a release-profile
-#             build. Runs on PRs, and for a master/tag push under the docker
-#             gate; no secrets needed.
-#   deny    — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
-#             crate bans, registry sources) running in parallel with `test`.
+#   changes  — decides whether anything but documentation changed on PRs; a
+#              docs-only diff skips downstream jobs (reported as skipped, not
+#              missing).
+#   lint     — fmt + clippy (deny warnings), running in parallel with `test`.
+#   test     — offline unit suite (cargo-nextest) + doc tests (plus host
+#              release-profile build on manual dispatch; PRs touching crates
+#              and master/tag pushes already compile the release binary in
+#              docker.yml).
+#   deny     — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
+#              crate bans, registry sources) running in parallel.
 #   infra    — static lint for workflows (actionlint), Dockerfile (hadolint),
 #              entrypoint script (shellcheck), compose syntax, and .env.example
 #              parity.
@@ -108,42 +110,50 @@ jobs:
           echo "changed: ${changed:-<no diff>}"
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-  test:
+  lint:
     needs: changes
     if: always() && !cancelled() && needs.changes.result != 'failure' && (inputs.gate || github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
-    # Generous on purpose: the release-profile build below is cold on the very
-    # first run (thin LTO + codegen-units = 1 across every dependency), and a
-    # timeout there would kill the job *before* rust-cache saves its cache —
-    # leaving every later run cold again.
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest
-      # `--locked` on every cargo invocation: the version bump edits
-      # Cargo.lock by hand (AGENTS.md), so a stale lock must fail here instead
-      # of being silently re-resolved — otherwise CI tests a different
-      # dependency set than the one committed, and than the one the released
-      # image is built from.
+          key: lint
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint (deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    needs: changes
+    if: always() && !cancelled() && needs.changes.result != 'failure' && (inputs.gate || github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
+      # `--locked` on every cargo invocation: a stale Cargo.lock must fail here
+      # instead of being silently re-resolved — otherwise CI tests a different
+      # dependency set than the one committed and shipped in the Docker image.
       - name: Run offline tests
         run: cargo nextest run --workspace --locked
       - name: Run doc tests
         run: cargo test --doc --workspace --locked
-      # The release profile (lto/strip/codegen-units=1, overflow checks off)
-      # was otherwise only exercised by the Docker build on master/tag. Same
-      # package the Dockerfile builds; the cache keeps it cheap after the
-      # first run.
+      # PRs touching crates/manifests and master/tag pushes already compile the
+      # release profile inside docker.yml; run it on the host only for manual
+      # workflow_dispatch runs to avoid duplicating thin-LTO compilation.
       - name: Build release profile
+        if: github.event_name == 'workflow_dispatch'
         run: cargo build --release --locked -p xmedia-bot
 
   # Fast parallel dependency policy gate: checks RustSec advisories, SPDX
