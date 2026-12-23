@@ -170,9 +170,16 @@ jobs:
       # skipped test are what the summary step below greps, so a skip stays
       # distinguishable from a pass.
       - name: Run live-network tests (x-media)
-        run: cargo test -p x-media --locked -- --ignored live --show-output 2>&1 | tee live-x-media.log
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p x-media --locked -- --ignored live --show-output 2>&1 | tee live-x-media.log
       - name: Run live-network tests (xmedia-bot)
-        run: cargo test -p xmedia-bot --locked -- --ignored live --show-output 2>&1 | tee live-bot.log
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p xmedia-bot --locked -- --ignored live --show-output 2>&1 | tee live-bot.log
       # A green live run must not be able to mean "nothing actually ran"
       # (pixiv without its secret, bilibili risk-controlling the runner IP):
       # collect every SKIP line into the run summary.

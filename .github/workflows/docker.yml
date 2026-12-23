@@ -123,6 +123,7 @@ jobs:
     # tagged), so only the tag run gates.
     if: needs.should-build.outputs.build == 'true' && github.event_name != 'pull_request'
     uses: ./.github/workflows/ci.yml
+    secrets: inherit
     with:
       gate: true
       # A release tag also runs the live-network suite: a tag push is trusted,
