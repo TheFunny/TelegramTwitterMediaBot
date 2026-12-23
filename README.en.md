@@ -9,7 +9,7 @@ A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misske
 - **Multi-site media fetching**: Images, videos, and GIFs; automatically transcodes Pixiv ugoira, Bluesky HLS, and Misskey WebM videos to MP4; sends Bilibili dynamic images/GIFs (cover image for embedded videos)
 - **Smart formatting & handling**: Splits media into batches of 10 and auto-compresses oversized photos; delivers text-only posts as HTML messages and collapses long post bodies into expandable blockquotes
 - **Inline mode & caching**: Supports `@bot <link>` inline queries (skips uncached media requiring a Referer or local transcoding); caches Telegram `file_id`s locally to re-send repeat links without re-fetching
-- **Forwarding & templates**: Bind a forward channel, edit captions before forwarding with reusable templates, and customize per-site caption formats
+- **Multi-target forwarding, routing & interactive editing**: Bind multiple named channels or supergroup Forum Topics with automatic NSFW/per-site routing; the edit-before-forward status card supports target switching, spoiler & silent toggles, 3-state lossless original file mode (`off`/`attach`/`replace`), caption restore, paginated templates, and per-site caption formats
 - **Persistent retries**: Automatically retries failed sends with persistence and notifies on permanent failure
 - **Multi-language UI**: Ships with English (`en`) and Simplified Chinese (`zh-CN`); auto-detects each user's Telegram client language with per-chat `/language` override and `DEFAULT_LANGUAGE` fallback
 
@@ -112,9 +112,11 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `/start` | Show introduction and supported sites |
 | `/help` | List all commands and usage |
 | `/language [code\|auto]` | View or switch chat language (`en`, `zh-CN`, or `auto` to follow client language) |
-| `/set_forward_channel <channel>` | Bind a forward channel (`@channel` or channel ID) |
-| `/remove_forward_channel` | Remove the forward channel |
-| `/edit_before_forward` | Toggle edit-before-forward: reply to the prompt or tap a template button to edit the caption, then `Confirm` to forward or `Skip` to cancel |
+| `/set_forward_channel [name] <target> [topic_id]` | Set or add a named forward target (`@channel`, ID, `-100…/topic_id`, or `t.me` topic link) |
+| `/remove_forward_channel [name\|all]` | Remove a forward target (omit name when only one is set; `all` removes every target) |
+| `/set_route [rule] [target\|-]` | View or set auto-routing rules (`default`/`nsfw`/`site:<site>`, priority: NSFW > site > default; `-` clears a rule) |
+| `/original_file [off\|attach\|replace]` | View or set default lossless original image file forwarding mode (`off`, `attach` preview + originals, `replace` originals only) |
+| `/edit_before_forward` | Toggle edit-before-forward: opens a live status card to edit/restore caption, apply paginated templates, switch targets, toggle spoiler/silent/3-state original file mode, then Confirm or Skip |
 | `/set_template <name>` | Reply to a message containing `[]` to save a template (`[]` is replaced with the post URL) |
 | `/remove_template <name>` | Delete a saved template |
 | `/settings` | Show this chat's forwarding, format, and template settings |
