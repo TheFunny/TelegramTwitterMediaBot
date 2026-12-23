@@ -219,10 +219,9 @@ mod tests {
     #[test]
     fn idle_states_are_pruned_and_live_ones_kept() {
         let mut states = DebounceStates::default();
-        assert!(states.note(1, URL_A).0);
-        let first = states.entries[&1].last_seen;
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(states.note(2, URL_B).0);
+        let first = Instant::now();
+        assert!(states.note_at(1, URL_A, first).0);
+        assert!(states.note_at(2, URL_B, first + Duration::from_secs(1)).0);
 
         assert_eq!(
             states.prune_idle_at(first + INLINE_STATE_TTL, INLINE_STATE_TTL),
@@ -230,7 +229,7 @@ mod tests {
         );
         assert!(!states.entries.contains_key(&1));
         assert!(states.entries.contains_key(&2));
-        assert!(states.note(1, URL_A).0);
+        assert!(states.note_at(1, URL_A, first + INLINE_STATE_TTL).0);
     }
 
     #[test]

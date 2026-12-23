@@ -123,7 +123,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_callers_share_one_fetch() {
         let map = parking_lot::Mutex::new(HashMap::new());
         let calls = AtomicUsize::new(0);
@@ -167,7 +167,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cancelled_fetch_does_not_strand_waiters() {
         let map = parking_lot::Mutex::new(HashMap::new());
         let calls = AtomicUsize::new(0);
@@ -193,7 +193,7 @@ mod tests {
         assert!(map.lock().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_leader_elects_single_replacement_without_thundering_herd() {
         let map: Arc<parking_lot::Mutex<HashMap<String, SharedFetch<u32>>>> =
             Arc::new(parking_lot::Mutex::new(HashMap::new()));

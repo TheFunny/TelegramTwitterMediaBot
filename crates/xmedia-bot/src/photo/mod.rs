@@ -813,7 +813,7 @@ mod tests {
     /// The budget is a *process-wide* memory bound: `PREP_SLOTS` (6) caps how
     /// many photos are prepared at once, but six max-size photos would still
     /// hold six peaks of the whole budget each.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn huge_decodes_cannot_overlap_but_do_run_alone() {
         let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(MEMORY_UNITS as usize));
         let max_photo = processing_peak_bytes(MAX_PHOTO_DOWNLOAD_BYTES, MAX_DECODE_BYTES);
@@ -850,7 +850,7 @@ mod tests {
 
     /// A 10-image album of ordinary photos must not serialize: the conservative
     /// peak still allows several small/medium photos to run together.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ordinary_photos_share_the_budget() {
         let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(MEMORY_UNITS as usize));
         // A 4 MiB photo that decodes to ~36 MiB (4000x3000 RGB): its peak
@@ -931,6 +931,24 @@ mod tests {
     /// What the reservation is charged is decided by the header, and it has to
     /// agree with what the pipeline does: a photo uploaded as-is costs only
     /// its buffered bytes, while a processed one costs its conservative peak.
+    /// Minimal valid-header JPEG with arbitrary dimensions: encodes a 1x1 JPEG
+    /// and patches the SOF0 height/width bytes so header-only inspection
+    /// (`jpeg_dims`) succeeds without encoding millions of pixels.
+    fn jpeg_header(w: u16, h: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 80)
+            .encode(&[0u8; 3], 1, 1, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let sof0 = out
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xC0])
+            .expect("1x1 baseline JPEG contains SOF0");
+        // SOF0 layout: FF C0 <len:2> <precision:1> <height:2> <width:2>
+        out[sof0 + 5..sof0 + 7].copy_from_slice(&h.to_be_bytes());
+        out[sof0 + 7..sof0 + 9].copy_from_slice(&w.to_be_bytes());
+        out
+    }
+
     #[test]
     fn prepare_budget_follows_the_processing_decision() {
         // 9500x501 (sum 10001, ratio < 20:1) is over the dimension cap → processed → charged.
@@ -947,12 +965,7 @@ mod tests {
         assert_eq!(prepare_budget_bytes(unsupported), unsupported.len() as u64);
 
         // JPEG: 9500x501 is over the cap, so its RGB decode buffer is charged.
-        let (w, h) = (9500u16, 501u16);
-        let rgb = vec![90u8; w as usize * h as usize * 3];
-        let mut bytes = Vec::new();
-        jpeg_encoder::Encoder::new(&mut bytes, 90)
-            .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
-            .unwrap();
+        let bytes = jpeg_header(9500, 501);
         assert_eq!(
             prepare_budget_bytes(&bytes),
             processing_peak_bytes(bytes.len() as u64, 9500 * 501 * 3)
@@ -1314,8 +1327,9 @@ mod tests {
         assert_eq!((w3, h3), (2, 3));
         assert_eq!(px(&rot3, 2, 0, 0), 5);
 
-        // End-to-end: 6000x5000 JPEG (>10000 dim sum) with Orientation=6 swaps stored orientation
-        let (w, h) = (6000u16, 4500u16);
+        // End-to-end: 9500x501 JPEG (>10000 dim sum, <20:1 aspect ratio) with
+        // Orientation=6 swaps stored orientation from landscape to portrait.
+        let (w, h) = (9500u16, 501u16);
         let mut jpeg = Vec::new();
         jpeg_encoder::Encoder::new(&mut jpeg, 90)
             .encode(
@@ -1329,17 +1343,13 @@ mod tests {
         match prepare_photo(&rotated_jpeg).unwrap() {
             PhotoPrep::Upload(out_file) => {
                 let out = std::fs::read(out_file.path()).unwrap();
-                let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(out.as_slice()));
-                dec.decode_headers().unwrap();
-                let info = dec.info().unwrap();
-                // After 90 deg rotation, height > width (approx 4500:6000 scaled to sum<=9900).
+                let (out_w, out_h) = jpeg_dims(&out).unwrap();
+                // After 90 deg rotation, height > width (approx 501:9500 scaled to sum<=9900).
                 assert!(
-                    info.height > info.width,
-                    "expected portrait after rot6, got {}x{}",
-                    info.width,
-                    info.height
+                    out_h > out_w,
+                    "expected portrait after rot6, got {out_w}x{out_h}"
                 );
-                assert!((info.width as u32) + (info.height as u32) <= PHOTO_MAX_DIMENSION_SUM);
+                assert!(out_w + out_h <= PHOTO_MAX_DIMENSION_SUM);
             }
             other => panic!("expected Upload, got {other:?}"),
         }

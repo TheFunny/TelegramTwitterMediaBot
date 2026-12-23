@@ -480,6 +480,14 @@ impl std::fmt::Display for RowFields {
     }
 }
 
+/// Base delay (in seconds) before retrying a task whose worker panicked.
+/// Shortened in unit tests so panic-retry coverage runs without waiting seconds
+/// of wall-clock time.
+#[cfg(not(test))]
+const PANIC_RETRY_BASE_DELAY_SECS: f64 = 1.0;
+#[cfg(test)]
+const PANIC_RETRY_BASE_DELAY_SECS: f64 = 0.001;
+
 impl QueueWorker {
     /// Supervised worker: the inner loop runs in its own task so a panic
     /// (e.g. inside a handler or a DB closure) kills only that task; the
@@ -561,7 +569,7 @@ impl QueueWorker {
                 id,
                 lease_token,
                 payload,
-                scaled_retry_delay(1.0, attempts),
+                scaled_retry_delay(PANIC_RETRY_BASE_DELAY_SECS, attempts),
                 attempts + 1,
             )
             .await;
@@ -1023,6 +1031,12 @@ mod tests {
         assert!(heartbeat_failure_is_fatal(90.0));
     }
 
+    async fn wait_notify(notify: &Notify, context: &str) {
+        tokio::time::timeout(Duration::from_secs(5), notify.notified())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
+    }
+
     /// The lease handle a handler sees is a live view of the row: once the row
     /// is re-leased — what a stalled attempt hits — `lease_still_held` says so,
     /// which is what gates the duplicate-able side effects (forward, prompt).
@@ -1031,13 +1045,16 @@ mod tests {
         let (queue, _dir) = new_queue().await;
         let pool = Arc::clone(&queue.pool);
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
         let seen_handler = Arc::clone(&seen);
         let pool_handler = Arc::clone(&pool);
+        let done_handler = Arc::clone(&done);
         queue
             .start(
                 move |_payload| {
                     let seen = Arc::clone(&seen_handler);
                     let pool = Arc::clone(&pool_handler);
+                    let done = Arc::clone(&done_handler);
                     async move {
                         let held_before = lease_still_held().await;
                         seen.lock().push(held_before);
@@ -1053,6 +1070,7 @@ mod tests {
                         .unwrap();
                         let held_after = lease_still_held().await;
                         seen.lock().push(held_after);
+                        done.notify_one();
                         Ok(())
                     }
                 },
@@ -1063,7 +1081,7 @@ mod tests {
             .enqueue(serde_json::json!({"n": 1}), now_f64())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_notify(&done, "lease_still_held handler").await;
         assert_eq!(&*seen.lock(), &[true, false]);
         queue.stop().await;
     }
@@ -1080,12 +1098,15 @@ mod tests {
     async fn enqueue_runs_handler_once() {
         let (queue, _dir) = new_queue().await;
         let calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
         let calls_worker = calls.clone();
+        let done_worker = done.clone();
         queue
             .start(
                 move |payload| {
                     assert_eq!(payload["n"], 42);
                     calls_worker.fetch_add(1, AtomicOrdering::SeqCst);
+                    done_worker.notify_one();
                     async { Ok(()) }
                 },
                 |_payload, _message| async {},
@@ -1095,7 +1116,7 @@ mod tests {
             .enqueue(serde_json::json!({"n": 42}), now_f64())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_notify(&done, "enqueued task").await;
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         queue.stop().await;
     }
@@ -1152,16 +1173,28 @@ mod tests {
             "a done row is not pending work"
         );
         let runs_worker = runs.clone();
+        let sentinel_done = Arc::new(Notify::new());
+        let sentinel_worker = sentinel_done.clone();
         queue
             .start(
-                move |_payload| {
-                    runs_worker.fetch_add(1, AtomicOrdering::SeqCst);
+                move |payload| {
+                    if payload["sentinel"] == true {
+                        sentinel_worker.notify_one();
+                    } else {
+                        runs_worker.fetch_add(1, AtomicOrdering::SeqCst);
+                    }
                     async { Ok(()) }
                 },
                 |_payload, _message| async {},
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Enqueue a sentinel task so we know workers actively polled the table
+        // while the `done` row was present and skipped it.
+        queue
+            .enqueue(serde_json::json!({"sentinel": true}), now_f64())
+            .await
+            .unwrap();
+        wait_notify(&sentinel_done, "sentinel task").await;
         assert_eq!(
             runs.load(AtomicOrdering::SeqCst),
             0,
@@ -1232,13 +1265,17 @@ mod tests {
             .enqueue(serde_json::json!({"chat_id": 2}), due + 600.0)
             .await
             .unwrap();
-        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_worker = started.clone();
         let held = release.clone();
         queue
             .start(
                 move |_payload| {
+                    let started = started_worker.clone();
                     let held = held.clone();
                     async move {
+                        started.notify_one();
                         held.notified().await;
                         Ok(())
                     }
@@ -1246,7 +1283,7 @@ mod tests {
                 |_payload, _message| async {},
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_notify(&started, "worker lease").await;
         assert_eq!(
             queue.pending_backlog().await.map(|(n, _)| n),
             Some(1),
@@ -1266,17 +1303,26 @@ mod tests {
         let (queue, _dir) = new_queue().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let dead_calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
         let c = Arc::clone(&calls);
+        let d_handler = Arc::clone(&dead_calls);
         let d = Arc::clone(&dead_calls);
+        let done_dead = Arc::clone(&done);
         queue
             .start(
                 move |_payload| {
+                    assert_eq!(
+                        d_handler.load(AtomicOrdering::SeqCst),
+                        0,
+                        "must not dead-letter before retry budget is exhausted"
+                    );
                     c.fetch_add(1, AtomicOrdering::SeqCst);
                     Box::pin(async { panic!("handler panic") })
                 },
                 move |_payload, message| {
                     assert!(message.contains("panicked"), "{message}");
                     d.fetch_add(1, AtomicOrdering::SeqCst);
+                    done_dead.notify_one();
                     Box::pin(async {})
                 },
             )
@@ -1286,9 +1332,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(dead_calls.load(AtomicOrdering::SeqCst), 0);
-        tokio::time::sleep(Duration::from_millis(3_200)).await;
+        wait_notify(&done, "panic dead-letter").await;
         assert_eq!(calls.load(AtomicOrdering::SeqCst), MAX_RETRIES as usize + 1);
         assert_eq!(dead_calls.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(queue.pending_backlog().await, None);
@@ -1300,8 +1344,10 @@ mod tests {
         let (queue, _dir) = new_queue().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let dead_calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
         let c = calls.clone();
         let d = dead_calls.clone();
+        let done_dead = done.clone();
         queue
             .start(
                 move |payload| {
@@ -1316,6 +1362,7 @@ mod tests {
                 },
                 move |_payload, _message| {
                     d.fetch_add(1, AtomicOrdering::SeqCst);
+                    done_dead.notify_one();
                     async {}
                 },
             )
@@ -1324,7 +1371,7 @@ mod tests {
             .enqueue(serde_json::json!({"a": 1}), now_f64())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        wait_notify(&done, "retryable dead-letter").await;
         assert_eq!(
             calls.load(AtomicOrdering::SeqCst),
             MAX_RETRIES as usize + 1,
@@ -1385,8 +1432,10 @@ mod tests {
         let (queue, _dir) = new_queue().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let dead_calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
         let c = calls.clone();
         let d = dead_calls.clone();
+        let done_dead = done.clone();
         queue
             .start(
                 move |payload| {
@@ -1402,6 +1451,7 @@ mod tests {
                 move |_payload, message| {
                     assert_eq!(message, "nope");
                     d.fetch_add(1, AtomicOrdering::SeqCst);
+                    done_dead.notify_one();
                     async {}
                 },
             )
@@ -1410,7 +1460,7 @@ mod tests {
             .enqueue(serde_json::json!({"a": 1}), now_f64())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_notify(&done, "permanent dead-letter").await;
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(dead_calls.load(AtomicOrdering::SeqCst), 1);
         queue.stop().await;
@@ -1434,18 +1484,21 @@ mod tests {
         }
         let queue = PersistentTaskQueue::new(pool);
         let calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
         let c = calls.clone();
+        let done_worker = done.clone();
         queue
             .start(
                 move |payload| {
                     assert_eq!(payload["s"], 1);
                     c.fetch_add(1, AtomicOrdering::SeqCst);
+                    done_worker.notify_one();
                     async { Ok(()) }
                 },
                 |_payload, _message| async {},
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_notify(&done, "recovered stale row").await;
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         queue.stop().await;
     }
