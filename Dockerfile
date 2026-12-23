@@ -63,12 +63,17 @@ RUN set -eu; \
 #    recompiling from scratch.
 #    - The rustc version marker wipes /build/target when rust:1-bookworm
 #      upgrades the compiler so stale artifacts never accumulate unboundedly.
-#    - `touch` ensures our own workspace .rs files are always newer than
-#      cached dep-info/artifacts in /build/target (Cargo's mtime check).
+#    - `touch` ensures our own workspace .rs and compile-time embedded locale
+#      .yml files are always newer than cached dep-info/artifacts in
+#      /build/target (Cargo's mtime check).
+#    - GIT_SHA is declared after COPY so commit changes never invalidate the
+#      ffmpeg download layer; build.rs embeds it into the startup banner since
+#      .git is excluded by .dockerignore.
 #    - The finished binary is installed out of the ephemeral cache mount to
 #      /usr/local/bin/xmedia-bot so the runtime stage can COPY it.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+ARG GIT_SHA=
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/build/target \
     set -eu; \
@@ -78,8 +83,8 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
         cp /tmp/rustc-version /build/target/.rustc-version; \
     fi; \
     rm -f /tmp/rustc-version; \
-    find crates -type f -name '*.rs' -exec touch {} +; \
-    cargo build --release --locked -p xmedia-bot; \
+    find crates -type f \( -name '*.rs' -o -name '*.yml' \) -exec touch {} +; \
+    GIT_SHA="$GIT_SHA" cargo build --release --locked -p xmedia-bot; \
     install -m 0755 /build/target/release/xmedia-bot /usr/local/bin/xmedia-bot
 
 # ---------- runtime stage ----------

@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=locales");
     println!("cargo:rerun-if-env-changed=GIT_SHA");
 
     // Watch git HEAD when building from a checkout so switching commits refreshes the hash.
@@ -25,8 +26,7 @@ fn main() {
     let rustc = rustc_short_version().unwrap_or_else(|| "unknown".to_string());
     let git_sha = env::var("GIT_SHA")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(|s| normalize_git_sha(&s))
         .or_else(git_short_sha)
         .unwrap_or_default();
 
@@ -34,6 +34,20 @@ fn main() {
     println!("cargo:rustc-env=BUILD_PROFILE={profile}");
     println!("cargo:rustc-env=BUILD_RUSTC={rustc}");
     println!("cargo:rustc-env=BUILD_GIT_SHA={git_sha}");
+}
+
+fn normalize_git_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Match `git rev-parse --short HEAD` (7 hex chars) when CI passes a full 40-char SHA.
+    let short = if trimmed.len() > 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &trimmed[..7]
+    } else {
+        trimmed
+    };
+    Some(short.to_string())
 }
 
 fn rustc_short_version() -> Option<String> {
