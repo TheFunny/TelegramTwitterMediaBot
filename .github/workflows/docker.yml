@@ -411,3 +411,71 @@ jobs:
           docker buildx imagetools inspect "${ghcr_tag_args[1]}"
           manifest_digest="sha256:$(docker buildx imagetools inspect --raw "${hub_tag_args[1]}" | sha256sum | awk '{print $1}')"
           echo "digest=${manifest_digest}" >> "$GITHUB_OUTPUT"
+
+  # Auto-publish a GitHub Release on `v*` tags after the multi-arch manifests
+  # are live on both registries. Idempotent on re-runs (updates if it exists).
+  release:
+    needs: [should-build, merge]
+    if: needs.should-build.outputs.build == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create or update GitHub Release
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ github.ref_name }}
+          DOCKERHUB_REPO: ${{ env.DOCKERHUB_REPO }}
+          GHCR_REPO: ${{ env.GHCR_REPO }}
+          MANIFEST_DIGEST: ${{ needs.merge.outputs.digest }}
+        with:
+          script: |
+            const tag = process.env.TAG;
+            const version = tag.replace(/^v/, '');
+            const hubRepo = process.env.DOCKERHUB_REPO;
+            const ghcrRepo = process.env.GHCR_REPO;
+            const digest = process.env.MANIFEST_DIGEST;
+
+            const { data: notes } = await github.rest.repos.generateReleaseNotes({
+              ...context.repo,
+              tag_name: tag,
+            });
+
+            const dockerSection = [
+              '',
+              '### Docker Images (`linux/amd64`, `linux/arm64`)',
+              '',
+              '```bash',
+              `docker pull ${hubRepo}:${version}`,
+              `docker pull ${ghcrRepo}:${version}`,
+              '```',
+              '',
+              `- **Manifest Digest**: \`${digest}\``,
+            ].join('\n');
+
+            const body = `${notes.body.trim()}\n${dockerSection}\n`;
+            const prerelease = version.includes('-');
+
+            try {
+              const { data: existing } = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag,
+              });
+              await github.rest.repos.updateRelease({
+                ...context.repo,
+                release_id: existing.id,
+                name: tag,
+                body,
+                prerelease,
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+              await github.rest.repos.createRelease({
+                ...context.repo,
+                tag_name: tag,
+                name: tag,
+                body,
+                prerelease,
+              });
+            }

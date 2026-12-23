@@ -1,0 +1,29 @@
+changelog:
+  categories:
+    - title: Features
+      labels:
+        - feat
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - fix
+        - bug
+    - title: Refactoring & Performance
+      labels:
+        - refactor
+        - perf
+    - title: CI & Build
+      labels:
+        - ci
+        - build
+        - docker
+    - title: Dependencies
+      labels:
+        - dependencies
+    - title: Documentation
+      labels:
+        - docs
+        - documentation
+    - title: Other Changes
+      labels:
+        - '*'
