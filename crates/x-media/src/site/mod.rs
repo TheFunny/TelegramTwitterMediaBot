@@ -680,6 +680,56 @@ mod tests {
             ),
             Duration::from_secs(60)
         );
+        // Large attempt indices clamp the bit shift instead of overflowing.
+        assert_eq!(
+            retry_wait(100, 0, &FetchError::Transient("x".into())),
+            Duration::from_secs(1 << 16)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retry_gate_stops_on_permanent_error_and_exhaustion() {
+        let gate = tokio::sync::Semaphore::new(1);
+
+        // Permanent error exits on first attempt without sleeping or retrying.
+        let mut perm_calls = 0u32;
+        let err = run_with_retry_gate(
+            &gate,
+            3,
+            |e| matches!(e, FetchError::Transient(_)),
+            |_, _| Duration::from_secs(10),
+            |_, _, _| panic!("permanent error must not trigger on_retry"),
+            |_| {
+                perm_calls += 1;
+                async { Err::<(), _>(FetchError::NotFound) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FetchError::NotFound));
+        assert_eq!(perm_calls, 1);
+
+        // Retryable errors exhaust all attempts and return the final error.
+        let mut transient_calls = 0u32;
+        let retries_logged = std::sync::atomic::AtomicU32::new(0);
+        let err = run_with_retry_gate(
+            &gate,
+            3,
+            |e| matches!(e, FetchError::Transient(_)),
+            |_, _| Duration::from_secs(1),
+            |_, _, _| {
+                retries_logged.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+            |attempt| {
+                transient_calls += 1;
+                async move { Err::<(), _>(FetchError::Transient(format!("attempt {attempt}"))) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FetchError::Transient(msg) if msg == "attempt 2"));
+        assert_eq!(transient_calls, 3);
+        assert_eq!(retries_logged.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

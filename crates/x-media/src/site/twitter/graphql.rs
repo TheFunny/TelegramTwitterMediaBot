@@ -380,6 +380,84 @@ pub(super) mod tests {
             normalize_tweet_result(&mut rt_tombstone, TombstonePolicy::Auth),
             Err(FetchError::NotFound)
         ));
+
+        // Auth policy maps TweetUnavailable (even NsfwLoggedOut) to final NotFound,
+        // while Guest policy treats it as Sensitive to trigger auth fallback.
+        for (policy, expect_sensitive) in [
+            (TombstonePolicy::Guest, true),
+            (TombstonePolicy::Auth, false),
+        ] {
+            let mut unavailable = json!({
+                "__typename": "TweetUnavailable",
+                "reason": "NsfwLoggedOut"
+            });
+            let err = normalize_tweet_result(&mut unavailable, policy).unwrap_err();
+            if expect_sensitive {
+                assert!(matches!(err, FetchError::Sensitive), "got {err:?}");
+            } else {
+                assert!(matches!(err, FetchError::NotFound), "got {err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn extract_tweet_fallbacks_and_missing_fields() {
+        // 1. Missing `legacy.id_str` falls back to `rest_id`.
+        let mut no_id_str = sample_tweet_result();
+        no_id_str["legacy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id_str");
+        let fetched: crate::site::Fetched = extract_tweet(no_id_str).unwrap().into();
+        assert_eq!(
+            fetched.source_url,
+            "https://x.com/nsfw_author/status/2083868672721039569"
+        );
+
+        // 2. Empty `note_tweet.text` falls back to `legacy.full_text` and legacy entities.
+        let mut empty_note = sample_tweet_result();
+        empty_note["legacy"]["full_text"] = json!("legacy https://t.co/leg");
+        empty_note["legacy"]["entities"] = json!({
+            "urls": [{ "url": "https://t.co/leg", "expanded_url": "https://example.com/leg" }]
+        });
+        empty_note["note_tweet"] = json!({
+            "note_tweet_results": {
+                "result": {
+                    "text": "",
+                    "entity_set": { "urls": [] }
+                }
+            }
+        });
+        let fetched: crate::site::Fetched = extract_tweet(empty_note).unwrap().into();
+        assert_eq!(fetched.content, "legacy https://example.com/leg");
+
+        // 3. `note_tweet` without `entity_set` falls back to `legacy.entities`.
+        let mut note_no_entities = sample_tweet_result();
+        note_no_entities["legacy"]["entities"] = json!({
+            "urls": [{ "url": "https://t.co/n1", "expanded_url": "https://example.com/n1" }]
+        });
+        note_no_entities["note_tweet"] = json!({
+            "note_tweet_results": {
+                "result": { "text": "note https://t.co/n1" }
+            }
+        });
+        let fetched: crate::site::Fetched = extract_tweet(note_no_entities).unwrap().into();
+        assert_eq!(fetched.content, "note https://example.com/n1");
+
+        // 4. Missing required fields return FetchError::Json.
+        for bad in [
+            json!({}),
+            json!({ "legacy": { "id_str": "1", "full_text": "hi" } }),
+            json!({
+                "core": { "user_results": { "result": { "legacy": { "name": "A", "screen_name": "a" } } } },
+                "legacy": { "id_str": "1" }
+            }),
+        ] {
+            assert!(
+                matches!(extract_tweet(bad), Err(FetchError::Json(_))),
+                "expected Json error for malformed tweet"
+            );
+        }
     }
 
     #[test]
@@ -446,32 +524,56 @@ pub(super) mod tests {
 
     #[test]
     fn classify_graphql_errors_maps_by_meaning() {
-        assert!(matches!(
-            classify_graphql_errors(&[json!({ "message": "NsfwLoggedOut" })]),
-            FetchError::Blocked
-        ));
-        assert!(matches!(
-            classify_graphql_errors(&[json!({ "code": 88, "message": "Rate limit exceeded" })]),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_graphql_errors(&[
-                json!({ "code": 32, "message": "Could not authenticate you" })
-            ]),
-            FetchError::Blocked
-        ));
-        assert!(matches!(
-            classify_graphql_errors(&[
-                json!({ "code": 144, "message": "No status found with that ID." })
-            ]),
-            FetchError::NotFound
-        ));
+        for err_obj in [
+            json!({ "code": 88, "message": "Rate limit exceeded" }),
+            json!({ "code": 130, "message": "Over capacity" }),
+            json!({ "code": 131, "message": "Internal error" }),
+            json!({ "message": "Service over capacity" }),
+        ] {
+            assert!(
+                matches!(
+                    classify_graphql_errors(&[err_obj]),
+                    FetchError::Transient(_)
+                ),
+                "expected Transient"
+            );
+        }
+        for err_obj in [
+            json!({ "message": "NsfwLoggedOut" }),
+            json!({ "code": 32, "message": "Could not authenticate you" }),
+            json!({ "code": 64, "message": "Account suspended" }),
+            json!({ "code": 326, "message": "Locked" }),
+            json!({ "code": 353, "message": "CSRF" }),
+            json!({ "message": "User has been suspended" }),
+        ] {
+            assert!(
+                matches!(classify_graphql_errors(&[err_obj]), FetchError::Blocked),
+                "expected Blocked"
+            );
+        }
+        for err_obj in [
+            json!({ "code": 34, "message": "Sorry, that page does not exist" }),
+            json!({ "code": 144, "message": "No status found with that ID." }),
+            json!({ "message": "Tweet does not exist" }),
+        ] {
+            assert!(
+                matches!(classify_graphql_errors(&[err_obj]), FetchError::NotFound),
+                "expected NotFound"
+            );
+        }
         assert!(matches!(
             classify_graphql_errors(&[json!({ "code": 999, "message": "Query: Unspecified" })]),
             FetchError::Site {
                 site: "twitter",
                 ..
             }
+        ));
+        assert!(matches!(
+            classify_graphql_errors(&[]),
+            FetchError::Site {
+                site: "twitter",
+                error
+            } if error.to_string() == "unknown GraphQL error"
         ));
     }
 }

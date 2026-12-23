@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn caption_from_fields_substitutes_in_single_pass() {
         let out = caption_from_fields(
-            "{author}: {title} | {content} | {tags}",
+            "{author}: {title} | {content} | {tags} | {unknown} | {unclosed",
             "",
             "https://x.com/u/status/1",
             CaptionFields {
@@ -401,6 +401,33 @@ mod tests {
                 tags: "#tag",
             },
         );
-        assert_eq!(out, "literal {title}: literal {content} | body | #tag");
+        assert_eq!(
+            out,
+            "literal {title}: literal {content} | body | #tag | {unknown} | {unclosed"
+        );
+    }
+
+    #[test]
+    fn truncate_html_handles_zero_nested_self_closing_and_bare_symbols() {
+        assert_eq!(truncate_html("<b>hello</b>", 0), "");
+
+        // Nested open tags close in strict reverse order.
+        let nested = "<b><a href=\"https://x.com\">0123456789abcdef</a></b>";
+        let cut = truncate_html(nested, 40);
+        assert!(cut.ends_with("…</a></b>"), "{cut}");
+        assert!(cut.encode_utf16().count() <= 40, "{cut}");
+
+        // Self-closing `<br/>` and `<br>` are never pushed onto the open-tag stack.
+        let with_br = "ab<br/>cd<br>efghij";
+        let cut = truncate_html(with_br, 15);
+        assert!(cut.contains("<br/>"), "{cut}");
+        assert!(!cut.contains("</br>"), "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
+
+        // Bare `<`, bare `&`, and overlong pseudo-entities degrade to normal characters.
+        assert_eq!(truncate_html("1 < 2 & 3 > 0", 8), "1 < 2 &…");
+        let overlong_entity = "&verylongnotanentity;xyz";
+        let cut = truncate_html(overlong_entity, 10);
+        assert_eq!(cut, "&verylong…");
     }
 }

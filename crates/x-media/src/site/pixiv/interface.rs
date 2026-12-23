@@ -386,8 +386,10 @@ mod tests {
         // writing it as one newline would flatten the author's paragraphs.
         assert_eq!(flatten_html("<p>one</p><p>two</p>"), "one\n\ntwo");
         assert_eq!(flatten_html("a &amp; b &lt;c&gt;"), "a & b <c>");
-        // Nothing to strip: angle brackets that are not a tag survive.
+        // Nothing to strip: angle brackets that are not a tag survive, and an
+        // unclosed tag keeps its tail intact.
         assert_eq!(flatten_html("2 < 3"), "2 < 3");
+        assert_eq!(flatten_html("prefix <b unclosed"), "prefix <b unclosed");
     }
 
     #[test]
@@ -489,9 +491,29 @@ mod tests {
             media_headers("https://pximg.net/img-original/img/1.png"),
             Some(vec![("Referer", "https://www.pixiv.net/".to_string())])
         );
+        assert_eq!(
+            media_headers("https://i.pximg.net./img-original/img/1.png"),
+            Some(vec![("Referer", "https://www.pixiv.net/".to_string())])
+        );
+        assert_eq!(media_headers("https://evilpximg.net/1.png"), None);
         assert_eq!(media_headers("https://www.pixiv.net/artworks/1"), None);
         assert_eq!(media_headers("https://x.com/u/status/1"), None);
         assert_eq!(media_headers("https://evil.example/pximg.net/1.jpg"), None);
+    }
+
+    #[test]
+    fn sanity_level_at_or_below_five_is_not_nsfw() {
+        let mut v = illust_json(
+            "illust",
+            1,
+            Some("https://i.pximg.net/o.jpg"),
+            None,
+            vec![],
+            0,
+        );
+        v["illust"]["sanity_level"] = serde_json::json!(5);
+        let fetched: Fetched = parse(v).into();
+        assert!(!fetched.sensitive);
     }
 
     #[test]

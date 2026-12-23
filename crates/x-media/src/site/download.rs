@@ -638,4 +638,224 @@ mod tests {
             MAX_PREALLOC_BYTES
         );
     }
+
+    #[test]
+    fn media_request_attaches_site_headers_only_for_matching_cdns() {
+        let pximg = media_request("https://i.pximg.net/img-original/img/1.jpg")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            pximg.headers().get("referer").and_then(|v| v.to_str().ok()),
+            Some("https://www.pixiv.net/")
+        );
+
+        let twimg = media_request("https://pbs.twimg.com/media/1.jpg")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(twimg.headers().get("referer").is_none());
+    }
+
+    #[test]
+    fn map_media_download_error_preserves_retryable_and_folds_permanent() {
+        assert!(matches!(
+            map_media_download_error(
+                "ctx",
+                FetchError::RateLimited {
+                    site: "media",
+                    retry_after_secs: 15,
+                }
+            ),
+            FetchError::RateLimited {
+                site: "media",
+                retry_after_secs: 15,
+            }
+        ));
+        assert!(matches!(
+            map_media_download_error("ctx", FetchError::Transient("stalled".into())),
+            FetchError::Transient(msg) if msg == "ctx: stalled"
+        ));
+        assert!(matches!(
+            map_media_download_error("ctx", FetchError::Io(std::io::Error::other("disk full"))),
+            FetchError::Transient(msg) if msg.contains("ctx:") && msg.contains("disk full")
+        ));
+        for perm in [
+            FetchError::Blocked,
+            FetchError::TooLarge,
+            FetchError::NotFound,
+        ] {
+            assert!(
+                matches!(map_media_download_error("ctx", perm), FetchError::MediaPrep(msg) if msg.starts_with("ctx: "))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_sink_file_captures_first_16_bytes_across_chunks() {
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = tokio::fs::File::from_std(tmp.as_file().try_clone().unwrap());
+        let mut sink = ChunkSink::File {
+            writer: tokio::io::BufWriter::new(&mut file),
+            head: [0u8; 16],
+            head_len: 0,
+        };
+        sink.push(b"012345").await.unwrap();
+        sink.push(b"6789ABCDEF").await.unwrap();
+        sink.push(b"GHIJ").await.unwrap();
+        let ChunkSink::File {
+            mut writer,
+            head,
+            head_len,
+        } = sink
+        else {
+            unreachable!();
+        };
+        writer.flush().await.unwrap();
+        let streamed = StreamedDownload {
+            bytes_written: 20,
+            head,
+            head_len,
+        };
+        assert_eq!(streamed.head_bytes(), b"0123456789ABCDEF");
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), b"0123456789ABCDEFGHIJ");
+    }
+
+    /// Spawns a single-request raw HTTP responder on loopback for offline
+    /// response-streaming and redirect tests.
+    fn spawn_raw_http_once(raw_response: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(&raw_response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn send_json_response_enforces_size_cap_and_reads_valid_body() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Valid body passes through intact.
+        let url = spawn_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\": 1}"
+                .to_vec(),
+        );
+        let resp = client.get(&url).send().await.unwrap();
+        let bytes = send_json_response(resp, "test").await.unwrap();
+        assert_eq!(&bytes[..], b"{\"ok\": 1}");
+
+        // 2. Declared Content-Length above MAX_SITE_JSON_BYTES fails immediately.
+        let over_cl = crate::site::MAX_SITE_JSON_BYTES + 1;
+        let url = spawn_raw_http_once(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {over_cl}\r\nConnection: close\r\n\r\n")
+                .into_bytes(),
+        );
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(matches!(
+            send_json_response(resp, "test").await,
+            Err(FetchError::Site { site: "test", .. })
+        ));
+
+        // 3. Undeclared length exceeding cap aborts while streaming.
+        let mut streamed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        streamed.resize(streamed.len() + crate::site::MAX_SITE_JSON_BYTES + 64, b'a');
+        let url = spawn_raw_http_once(streamed);
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(matches!(
+            send_json_response(resp, "test").await,
+            Err(FetchError::Site { site: "test", .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_response_chunks_enforces_size_and_total_timeout() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Exceeding max_bytes aborts with TooLarge.
+        let url = spawn_raw_http_once(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789abcdef".to_vec(),
+        );
+        let resp = client.get(&url).send().await.unwrap();
+        let mut buf = Vec::new();
+        let mut sink = ChunkSink::Memory(&mut buf);
+        assert!(matches!(
+            stream_response_chunks(resp, 8, Duration::from_secs(5), &mut sink).await,
+            Err(FetchError::TooLarge)
+        ));
+
+        // 2. Zero total_timeout trips download_too_slow once a chunk arrives.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = stream.write_all(b"late-chunk");
+                let _ = stream.flush();
+            }
+        });
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let mut buf = Vec::new();
+        let mut sink = ChunkSink::Memory(&mut buf);
+        let err = stream_response_chunks(resp, 1024, Duration::from_millis(1), &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Transient(msg) if msg.contains("exceeded")));
+    }
+
+    #[tokio::test]
+    async fn blocked_redirect_unwraps_into_permanent_fetch_error_blocked() {
+        let url = spawn_raw_http_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let client = build_client(Some(Duration::from_secs(5)), false);
+        let reqwest_err = client.get(&url).send().await.unwrap_err();
+        let fetch_err = FetchError::from(reqwest_err);
+        assert!(
+            matches!(fetch_err, FetchError::Blocked),
+            "expected FetchError::Blocked, got {fetch_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_error_parses_retry_after_header() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let url_secs = spawn_raw_http_once(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After:  25 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let resp = client.get(&url_secs).send().await.unwrap();
+        assert!(matches!(
+            crate::site::status_error("x", &resp),
+            FetchError::RateLimited {
+                site: "x",
+                retry_after_secs: 25
+            }
+        ));
+
+        // HTTP-date Retry-After is ignored and falls back to plain Transient.
+        let url_date = spawn_raw_http_once(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let resp = client.get(&url_date).send().await.unwrap();
+        assert!(matches!(
+            crate::site::status_error("x", &resp),
+            FetchError::Transient(_)
+        ));
+    }
 }

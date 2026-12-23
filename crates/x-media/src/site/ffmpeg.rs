@@ -280,11 +280,14 @@ fn parse_ffmpeg_duration_secs(stderr: &str) -> Option<f64> {
         .trim_start()
         .split(|c: char| c == ',' || c.is_whitespace())
         .next()?;
+    if token.starts_with('-') {
+        return None;
+    }
     let mut parts = token.split(':');
     let hours: f64 = parts.next()?.parse().ok()?;
     let mins: f64 = parts.next()?.parse().ok()?;
     let secs: f64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
+    if parts.next().is_some() || hours < 0.0 || mins < 0.0 || secs < 0.0 {
         return None;
     }
     let total = hours * 3600.0 + mins * 60.0 + secs;
@@ -325,6 +328,139 @@ mod tests {
 
         assert_eq!(parse_ffmpeg_duration_secs("  Duration: N/A"), None);
         assert_eq!(parse_ffmpeg_duration_secs("  Duration: 00:00:00.00"), None);
+        assert_eq!(parse_ffmpeg_duration_secs("no duration field"), None);
+        assert_eq!(parse_ffmpeg_duration_secs("Duration: 00:01:02:03"), None);
+        assert_eq!(parse_ffmpeg_duration_secs("Duration: xx:01:02"), None);
+        assert_eq!(parse_ffmpeg_duration_secs("Duration: -00:00:05.00"), None);
+    }
+
+    #[tokio::test]
+    async fn create_and_cleanup_tempdir_uses_prefix_and_removes_dir() {
+        let dir = create_tempdir("unit test").unwrap();
+        let path = dir.path().to_path_buf();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(crate::TEMP_FILE_PREFIX), "{name}");
+        assert!(path.exists());
+        cleanup_tempdir(dir).await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn transcode_videos_in_place_handles_passthrough_partial_and_total_failure() {
+        use crate::site::PostMeta;
+
+        let make_fetched = || {
+            Fetched::from_meta(
+                "misskey",
+                "https://misskey.io/notes/1".into(),
+                String::new(),
+                PostMeta::default(),
+                vec![
+                    Media::Illustration {
+                        source: MediaSource::remote("https://m/img.jpg"),
+                        thumbnail_url: None,
+                        fallback_url: None,
+                    },
+                    Media::Video {
+                        source: MediaSource::remote("https://m/v1.webm"),
+                        thumbnail_url: Some("https://m/t1.jpg".into()),
+                        fallback_url: None,
+                    },
+                    Media::Video {
+                        source: MediaSource::remote("https://m/v2.webm"),
+                        thumbnail_url: Some("https://m/t2.jpg".into()),
+                        fallback_url: None,
+                    },
+                ],
+                false,
+            )
+        };
+
+        // 1. Passthrough + two transcoded items share one Arc<TempDir> and preserve thumbnails.
+        let mut fetched = make_fetched();
+        transcode_videos_in_place(
+            &mut fetched,
+            &[false, true, true],
+            "test",
+            "k1",
+            |idx, _url, dir| async move { Ok(Some(dir.path().join(format!("out_{idx}.mp4")))) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.media.len(), 3);
+        assert_eq!(fetched.media[0].url(), "https://m/img.jpg");
+        assert_eq!(fetched.media[1].thumbnail_url(), Some("https://m/t1.jpg"));
+        assert_eq!(fetched.media[2].thumbnail_url(), Some("https://m/t2.jpg"));
+        assert!(fetched.media[1].source().local_path().is_some());
+        assert_eq!(fetched.keep_alive_dirs().len(), 1);
+
+        // 2. Partial failure (Err + Ok(None)) keeps surviving items and returns Ok.
+        let mut partial = make_fetched();
+        transcode_videos_in_place(
+            &mut partial,
+            &[false, true, true],
+            "test",
+            "k2",
+            |idx, _url, _dir| async move {
+                if idx == 1 {
+                    Err(FetchError::MediaPrep("boom".into()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.media.len(), 1);
+        assert_eq!(partial.media[0].url(), "https://m/img.jpg");
+
+        // 3. Total failure surfaces the error when no media survives.
+        let mut total_fail = Fetched::from_meta(
+            "misskey",
+            "https://misskey.io/notes/2".into(),
+            String::new(),
+            PostMeta::default(),
+            vec![Media::Video {
+                source: MediaSource::remote("https://m/only.webm"),
+                thumbnail_url: None,
+                fallback_url: None,
+            }],
+            false,
+        );
+        let err = transcode_videos_in_place(
+            &mut total_fail,
+            &[true],
+            "test",
+            "k3",
+            |_idx, _url, _dir| async move { Err(FetchError::MediaPrep("all failed".into())) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FetchError::MediaPrep(msg) if msg == "all failed"));
+
+        // 4. All Ok(None) (e.g. missing ffmpeg) returns Ok with empty media.
+        let mut unavailable = Fetched::from_meta(
+            "misskey",
+            "https://misskey.io/notes/3".into(),
+            String::new(),
+            PostMeta::default(),
+            vec![Media::Video {
+                source: MediaSource::remote("https://m/only.webm"),
+                thumbnail_url: None,
+                fallback_url: None,
+            }],
+            false,
+        );
+        transcode_videos_in_place(
+            &mut unavailable,
+            &[true],
+            "test",
+            "k4",
+            |_idx, _url, _dir| async move { Ok(None) },
+        )
+        .await
+        .unwrap();
+        assert!(unavailable.media.is_empty());
     }
 
     #[test]

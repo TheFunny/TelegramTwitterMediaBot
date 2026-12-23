@@ -183,12 +183,22 @@ pub async fn fetch(note_id: &str) -> Result<model::Note, FetchError> {
     crate::site::response_json(response, "misskey").await
 }
 
+fn classify_400_body(body: &[u8]) -> FetchError {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(v) if v["error"]["code"] == "NO_SUCH_NOTE" => FetchError::NotFound,
+        _ => FetchError::Site {
+            site: "misskey",
+            error: "note rejected (invalid param or private note)".into(),
+        },
+    }
+}
+
 /// Maps a 400 response: NO_SUCH_NOTE is permanent NotFound, any other 400 is
 /// a site error (permanent — retrying a rejected request cannot succeed).
 async fn not_found_or_invalid(response: reqwest::Response) -> FetchError {
-    match crate::site::response_json::<serde_json::Value>(response, "misskey").await {
-        Ok(v) if v["error"]["code"] == "NO_SUCH_NOTE" => FetchError::NotFound,
-        _ => FetchError::Site {
+    match crate::site::download::send_json_response(response, "misskey").await {
+        Ok(body) => classify_400_body(&body),
+        Err(_) => FetchError::Site {
             site: "misskey",
             error: "note rejected (invalid param or private note)".into(),
         },
@@ -511,6 +521,38 @@ mod tests {
             "{}",
             local_fetched.caption
         );
+
+        // Malformed host (containing whitespace or `/`) is rejected and falls back to local handle.
+        for bad_host in ["evil.com/path", "evil host", "   "] {
+            let mut note = base_note();
+            note["user"] = serde_json::json!({
+                "name": "Bad",
+                "username": "alice",
+                "host": bad_host
+            });
+            let fetched: Fetched = note_json(note).into();
+            assert_eq!(fetched.author_url, "https://misskey.io/@alice");
+        }
+    }
+
+    #[test]
+    fn classify_400_body_distinguishes_no_such_note_from_other_rejections() {
+        assert!(matches!(
+            classify_400_body(br#"{"error":{"code":"NO_SUCH_NOTE"}}"#),
+            FetchError::NotFound
+        ));
+        for body in [
+            &br#"{"error":{"code":"INTERNAL_ERROR"}}"#[..],
+            &br#"not json"#[..],
+        ] {
+            assert!(matches!(
+                classify_400_body(body),
+                FetchError::Site {
+                    site: "misskey",
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

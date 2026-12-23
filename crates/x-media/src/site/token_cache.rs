@@ -154,6 +154,10 @@ mod tests {
 
         cache.invalidate_if_eq("tok-1");
         assert!(cache.read_at(now).is_none());
+
+        cache.store_at("tok-2".into(), now + Duration::from_secs(60));
+        cache.clear();
+        assert!(cache.read_at(now).is_none());
     }
 
     #[tokio::test(start_paused = true)]

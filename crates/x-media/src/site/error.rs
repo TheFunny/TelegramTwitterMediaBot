@@ -158,25 +158,36 @@ mod tests {
             FetchError::NotFound
         ));
         assert!(matches!(
-            classify_status("x", StatusCode::BAD_REQUEST, None),
-            FetchError::Blocked
+            classify_status("x", StatusCode::GONE, None),
+            FetchError::NotFound
         ));
-        assert!(matches!(
-            classify_status("x", StatusCode::PAYLOAD_TOO_LARGE, None),
-            FetchError::Blocked
-        ));
-        assert!(matches!(
-            classify_status("x", StatusCode::REQUEST_TIMEOUT, None),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_status("x", StatusCode::TOO_MANY_REQUESTS, None),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_status("x", StatusCode::INTERNAL_SERVER_ERROR, None),
-            FetchError::Transient(_)
-        ));
+        for blocked in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ] {
+            assert!(
+                matches!(classify_status("x", blocked, None), FetchError::Blocked),
+                "expected Blocked for {blocked}"
+            );
+        }
+        for transient in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                matches!(
+                    classify_status("x", transient, None),
+                    FetchError::Transient(_)
+                ),
+                "expected Transient for {transient}"
+            );
+        }
         assert!(matches!(
             classify_status("media", StatusCode::BAD_REQUEST, None),
             FetchError::Blocked

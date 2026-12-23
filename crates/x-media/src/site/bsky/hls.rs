@@ -120,8 +120,25 @@ fn remux_prep_error(msg: impl std::fmt::Display) -> FetchError {
 /// One HLS fetch (a playlist or a segment) with an in-place retry for short
 /// transient errors. Long 429 backoff windows propagate [`FetchError::RateLimited`]
 /// so the outer fetch gate releases its concurrency slot before sleeping.
-async fn fetch_hls(url: &str, cap: u64, context: &str) -> Result<bytes::Bytes, FetchError> {
-    match crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT).await {
+async fn fetch_hls_with<F, Fut>(
+    context: &str,
+    mut fetch_once: F,
+) -> Result<bytes::Bytes, FetchError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bytes::Bytes, FetchError>>,
+{
+    let map_retry_err = |e: FetchError| match e {
+        FetchError::RateLimited {
+            site,
+            retry_after_secs,
+        } if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => FetchError::RateLimited {
+            site,
+            retry_after_secs,
+        },
+        other => remux_prep_error(format!("{context}: {other}")),
+    };
+    match fetch_once().await {
         Err(FetchError::RateLimited {
             site,
             retry_after_secs,
@@ -133,37 +150,22 @@ async fn fetch_hls(url: &str, cap: u64, context: &str) -> Result<bytes::Bytes, F
             retry_after_secs, ..
         }) => {
             tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
-            crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT)
-                .await
-                .map_err(|e| match e {
-                    FetchError::RateLimited {
-                        site,
-                        retry_after_secs,
-                    } if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => FetchError::RateLimited {
-                        site,
-                        retry_after_secs,
-                    },
-                    other => remux_prep_error(format!("{context}: {other}")),
-                })
+            fetch_once().await.map_err(map_retry_err)
         }
         Err(FetchError::Http(_) | FetchError::Transient(_)) => {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT)
-                .await
-                .map_err(|e| match e {
-                    FetchError::RateLimited {
-                        site,
-                        retry_after_secs,
-                    } if retry_after_secs > MAX_HLS_INPLACE_RETRY_SECS => FetchError::RateLimited {
-                        site,
-                        retry_after_secs,
-                    },
-                    other => remux_prep_error(format!("{context}: {other}")),
-                })
+            fetch_once().await.map_err(map_retry_err)
         }
         Ok(bytes) => Ok(bytes),
         Err(other) => Err(remux_prep_error(format!("{context}: {other}"))),
     }
+}
+
+async fn fetch_hls(url: &str, cap: u64, context: &str) -> Result<bytes::Bytes, FetchError> {
+    fetch_hls_with(context, || {
+        crate::site::download_media_limited(url, cap, crate::site::DOWNLOAD_TOTAL_TIMEOUT)
+    })
+    .await
 }
 
 enum VariantRemuxOutcome {
@@ -355,13 +357,155 @@ mod tests {
     fn concat_list_is_in_segment_order() {
         let mut files = vec![
             (2, PathBuf::from("/t/seg_0002.ts")),
-            (0, PathBuf::from("/t/seg_0000.ts")),
+            (0, PathBuf::from("/t/dir's/seg_0000.ts")),
             (1, PathBuf::from("/t/seg_0001.ts")),
         ];
         assert_eq!(
             concat_list(&mut files),
-            "file '/t/seg_0000.ts'\nfile '/t/seg_0001.ts'\nfile '/t/seg_0002.ts'\n"
+            "file '/t/dir'\\''s/seg_0000.ts'\nfile '/t/seg_0001.ts'\nfile '/t/seg_0002.ts'\n"
         );
+    }
+
+    #[test]
+    fn is_hls_media_matches_only_remote_hls_videos() {
+        use crate::media::MediaSource;
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        assert!(is_hls_media(&Media::Video {
+            source: MediaSource::remote("https://video.bsky.app/watch/x/playlist.m3u8"),
+            thumbnail_url: None,
+            fallback_url: None,
+        }));
+        assert!(is_hls_media(&Media::Video {
+            source: MediaSource::remote("https://video.bsky.app/watch/x/playlist"),
+            thumbnail_url: None,
+            fallback_url: None,
+        }));
+        assert!(!is_hls_media(&Media::Video {
+            source: MediaSource::remote("https://video.bsky.app/watch/x/video.mp4"),
+            thumbnail_url: None,
+            fallback_url: None,
+        }));
+        assert!(!is_hls_media(&Media::Video {
+            source: MediaSource::local(dir.path().join("playlist.m3u8"), dir),
+            thumbnail_url: None,
+            fallback_url: None,
+        }));
+        assert!(!is_hls_media(&Media::Illustration {
+            source: MediaSource::remote("https://cdn.bsky.app/playlist.m3u8"),
+            thumbnail_url: None,
+            fallback_url: None,
+        }));
+    }
+
+    #[test]
+    fn parse_master_variants_and_duration_handle_edge_cases() {
+        assert!(
+            parse_master_variants("#EXTM3U\n", "https://video.bsky.app/p.m3u8")
+                .unwrap_err()
+                .contains("no variants")
+        );
+        assert!(
+            parse_master_variants("#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8", "not a url").is_err()
+        );
+
+        // Missing BANDWIDTH defaults to 0; comment line after STREAM-INF is skipped.
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=500\n#comment\n";
+        let variants = parse_master_variants(master, "https://video.bsky.app/a/p.m3u8").unwrap();
+        assert_eq!(
+            variants,
+            vec![(0, "https://video.bsky.app/a/low.m3u8".to_string())]
+        );
+
+        let noisy = "#EXTINF:-1.0,\n#EXTINF:NaN,\n#EXTINF:bad,\n#EXTINF:0,\n#EXTINF:2.5,title\n";
+        assert!((parse_playlist_duration_secs(noisy) - 2.5).abs() < 1e-6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_hls_with_handles_retry_and_rate_limit_branches() {
+        use std::collections::VecDeque;
+
+        let run = |outcomes: Vec<Result<&'static [u8], FetchError>>| async move {
+            let mut queue = VecDeque::from(outcomes);
+            let mut calls = 0usize;
+            let res = fetch_hls_with("seg 0", || {
+                calls += 1;
+                let next = queue.pop_front().expect("scripted outcome");
+                async move { next.map(bytes::Bytes::from_static) }
+            })
+            .await;
+            (res, calls)
+        };
+
+        // 1. Immediate success.
+        let (res, calls) = run(vec![Ok(b"ok")]).await;
+        assert_eq!(res.unwrap().as_ref(), b"ok");
+        assert_eq!(calls, 1);
+
+        // 2. Long 429 propagates RateLimited without in-place retry.
+        let (res, calls) = run(vec![Err(FetchError::RateLimited {
+            site: "media",
+            retry_after_secs: MAX_HLS_INPLACE_RETRY_SECS + 1,
+        })])
+        .await;
+        assert!(matches!(
+            res,
+            Err(FetchError::RateLimited {
+                retry_after_secs: 6,
+                ..
+            })
+        ));
+        assert_eq!(calls, 1);
+
+        // 3. Short 429 sleeps in-place and succeeds on retry.
+        let (res, calls) = run(vec![
+            Err(FetchError::RateLimited {
+                site: "media",
+                retry_after_secs: MAX_HLS_INPLACE_RETRY_SECS,
+            }),
+            Ok(b"recovered"),
+        ])
+        .await;
+        assert_eq!(res.unwrap().as_ref(), b"recovered");
+        assert_eq!(calls, 2);
+
+        // 4. Short 429 retry hitting long 429 propagates RateLimited.
+        let (res, calls) = run(vec![
+            Err(FetchError::RateLimited {
+                site: "media",
+                retry_after_secs: 2,
+            }),
+            Err(FetchError::RateLimited {
+                site: "media",
+                retry_after_secs: 30,
+            }),
+        ])
+        .await;
+        assert!(matches!(
+            res,
+            Err(FetchError::RateLimited {
+                retry_after_secs: 30,
+                ..
+            })
+        ));
+        assert_eq!(calls, 2);
+
+        // 5. Transient sleeps 1s and succeeds on retry; failing retry wraps as MediaPrep.
+        let (res, calls) = run(vec![Err(FetchError::Transient("502".into())), Ok(b"ok2")]).await;
+        assert_eq!(res.unwrap().as_ref(), b"ok2");
+        assert_eq!(calls, 2);
+
+        let (res, calls) = run(vec![
+            Err(FetchError::Transient("502".into())),
+            Err(FetchError::Transient("503".into())),
+        ])
+        .await;
+        assert!(matches!(res, Err(FetchError::MediaPrep(msg)) if msg.contains("seg 0")));
+        assert_eq!(calls, 2);
+
+        // 6. Permanent error does not retry and wraps as MediaPrep.
+        let (res, calls) = run(vec![Err(FetchError::NotFound)]).await;
+        assert!(matches!(res, Err(FetchError::MediaPrep(msg)) if msg.contains("seg 0")));
+        assert_eq!(calls, 1);
     }
 
     #[test]

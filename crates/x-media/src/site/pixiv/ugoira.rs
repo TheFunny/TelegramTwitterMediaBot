@@ -99,6 +99,84 @@ fn build_ugoira_concat_list(
     Ok(out)
 }
 
+fn unpack_ugoira_zip(
+    zip_path: &Path,
+    frames: &[UgoiraFrameModel],
+) -> Result<(tempfile::TempDir, tempfile::TempDir, PathBuf), String> {
+    let frames_dir = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let out_dir = tempfile::Builder::new()
+        .prefix(crate::TEMP_FILE_PREFIX)
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let mut archive =
+        zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("unzip: {e}"))?;
+    if archive.is_empty() {
+        return Err("empty frame zip".to_string());
+    }
+    check_ugoira_archive_size(archive.len(), 0)?;
+
+    let mut unpacked = 0u64;
+    let mut extracted: HashMap<String, PathBuf> = HashMap::new();
+    let mut fallback_order: Vec<PathBuf> = Vec::with_capacity(archive.len());
+    // Reuse one frame buffer across the whole archive so a
+    // multi-hundred-frame ugoira does not allocate/free per frame.
+    let mut frame_buf = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > 64 * 1024 * 1024 {
+            return Err(format!("frame {i} exceeds size cap"));
+        }
+        let sanitized_name = entry.name().ok().and_then(|name| {
+            Path::new(name.as_ref())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+        });
+        frame_buf.clear();
+        entry
+            .take(64 * 1024 * 1024 + 1)
+            .read_to_end(&mut frame_buf)
+            .map_err(|e| e.to_string())?;
+        if frame_buf.len() > 64 * 1024 * 1024 {
+            return Err(format!("frame {i} exceeds size cap"));
+        }
+        unpacked = unpacked
+            .checked_add(frame_buf.len() as u64)
+            .ok_or_else(|| "ugoira unpacked size overflow".to_string())?;
+        check_ugoira_archive_size(archive.len(), unpacked)?;
+        let extension = if frame_buf.starts_with(b"\x89PNG") {
+            "png"
+        } else if frame_buf.starts_with(b"GIF8") {
+            "gif"
+        } else {
+            "jpg"
+        };
+        let path = frames_dir
+            .path()
+            .join(format!("img_{:05}.{extension}", fallback_order.len()));
+        std::fs::write(&path, &frame_buf).map_err(|e| e.to_string())?;
+        if let Some(file_name) = sanitized_name {
+            extracted.insert(file_name, path.clone());
+        }
+        fallback_order.push(path);
+    }
+    if fallback_order.is_empty() {
+        return Err("empty frame zip".to_string());
+    }
+    let list = build_ugoira_concat_list(frames, &extracted, &fallback_order)?;
+    let list_path = frames_dir.path().join("list.txt");
+    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
+    Ok((frames_dir, out_dir, list_path))
+}
+
 /// Downloads the ugoira frame zip described by `metadata` and encodes one MP4
 /// within Telegram's 50 MiB upload limit. Returns the MP4 path plus the temp
 /// directory that must stay alive until upload finishes.
@@ -125,88 +203,12 @@ pub(super) async fn encode_ugoira(
         .map_err(|e| crate::site::map_media_download_error("frame zip download failed", e))?;
     let frames = metadata.frames;
     let duration_secs = ugoira_duration_secs(&frames);
-    let unpacked = tokio::task::spawn_blocking(
-        move || -> Result<(tempfile::TempDir, tempfile::TempDir, PathBuf), String> {
-            let frames_dir = tempfile::Builder::new()
-                .prefix(crate::TEMP_FILE_PREFIX)
-                .tempdir()
-                .map_err(|e| e.to_string())?;
-            let out_dir = tempfile::Builder::new()
-                .prefix(crate::TEMP_FILE_PREFIX)
-                .tempdir()
-                .map_err(|e| e.to_string())?;
-            let mut archive = zip::ZipArchive::new(
-                std::fs::File::open(zip_file.path()).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| format!("unzip: {e}"))?;
-            if archive.is_empty() {
-                return Err("empty frame zip".to_string());
-            }
-            check_ugoira_archive_size(archive.len(), 0)?;
-
-            let mut unpacked = 0u64;
-            let mut extracted: HashMap<String, PathBuf> = HashMap::new();
-            let mut fallback_order: Vec<PathBuf> = Vec::with_capacity(archive.len());
-            // Reuse one frame buffer across the whole archive so a
-            // multi-hundred-frame ugoira does not allocate/free per frame.
-            let mut frame_buf = Vec::new();
-            for i in 0..archive.len() {
-                let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                if entry.is_dir() {
-                    continue;
-                }
-                if entry.size() > 64 * 1024 * 1024 {
-                    return Err(format!("frame {i} exceeds size cap"));
-                }
-                let sanitized_name = entry.name().ok().and_then(|name| {
-                    Path::new(name.as_ref())
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string)
-                });
-                frame_buf.clear();
-                entry
-                    .take(64 * 1024 * 1024 + 1)
-                    .read_to_end(&mut frame_buf)
-                    .map_err(|e| e.to_string())?;
-                if frame_buf.len() > 64 * 1024 * 1024 {
-                    return Err(format!("frame {i} exceeds size cap"));
-                }
-                unpacked = unpacked
-                    .checked_add(frame_buf.len() as u64)
-                    .ok_or_else(|| "ugoira unpacked size overflow".to_string())?;
-                check_ugoira_archive_size(archive.len(), unpacked)?;
-                let extension = if frame_buf.starts_with(b"\x89PNG") {
-                    "png"
-                } else if frame_buf.starts_with(b"GIF8") {
-                    "gif"
-                } else {
-                    "jpg"
-                };
-                let path = frames_dir
-                    .path()
-                    .join(format!("img_{:05}.{extension}", fallback_order.len()));
-                std::fs::write(&path, &frame_buf).map_err(|e| e.to_string())?;
-                if let Some(file_name) = sanitized_name {
-                    extracted.insert(file_name, path.clone());
-                }
-                fallback_order.push(path);
-            }
-            if fallback_order.is_empty() {
-                return Err("empty frame zip".to_string());
-            }
-            let list = build_ugoira_concat_list(&frames, &extracted, &fallback_order)?;
-            let list_path = frames_dir.path().join("list.txt");
-            std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
-            Ok((frames_dir, out_dir, list_path))
-        },
-    )
-    .await
-    .map_err(|e| {
-        log::error!("ugoira unzip worker panicked for [key=pixiv:{illust_id}]: {e}");
-        FetchError::MediaPrep(format!("ugoira worker failed: {e}"))
-    })?;
+    let unpacked = tokio::task::spawn_blocking(move || unpack_ugoira_zip(zip_file.path(), &frames))
+        .await
+        .map_err(|e| {
+            log::error!("ugoira unzip worker panicked for [key=pixiv:{illust_id}]: {e}");
+            FetchError::MediaPrep(format!("ugoira worker failed: {e}"))
+        })?;
     let (frames_dir, out_dir, list_path) = match unpacked {
         Ok(tuple) => tuple,
         Err(message) => {
@@ -409,5 +411,104 @@ mod tests {
             target_ugoira_bitrate_kbps(10_000.0, TARGET_UGOIRA_BYTES),
             200
         );
+    }
+
+    #[test]
+    fn build_ugoira_concat_list_handles_empty_prefixes_fallback_and_zero_delay() {
+        assert_eq!(
+            build_ugoira_concat_list(&[], &HashMap::new(), &[]).unwrap_err(),
+            "empty frame metadata"
+        );
+
+        let mut extracted = HashMap::new();
+        extracted.insert("000000.jpg".into(), PathBuf::from("/tmp/img_00000.jpg"));
+        let fallback = vec![
+            PathBuf::from("/tmp/img_00000.jpg"),
+            PathBuf::from("/tmp/img_00001.png"),
+        ];
+        let frames = vec![
+            // Nested path matches basename in `extracted`; zero delay clamps to 1ms.
+            UgoiraFrameModel {
+                file: "nested/dir/000000.jpg".into(),
+                delay: 0,
+            },
+            // Empty filename falls back to positional order.
+            UgoiraFrameModel {
+                file: String::new(),
+                delay: 50,
+            },
+        ];
+        let list = build_ugoira_concat_list(&frames, &extracted, &fallback).unwrap();
+        assert_eq!(
+            list,
+            "file '/tmp/img_00000.jpg'\nduration 0.001000\n\
+             file '/tmp/img_00001.png'\nduration 0.050000\n\
+             file '/tmp/img_00001.png'\n"
+        );
+
+        // Missing both name and fallback errors cleanly.
+        let err = build_ugoira_concat_list(
+            &[UgoiraFrameModel {
+                file: "missing.jpg".into(),
+                delay: 100,
+            }],
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("missing ugoira frame 0"), "{err}");
+    }
+
+    #[test]
+    fn unpack_ugoira_zip_sanitizes_traversal_detects_magic_ext_and_rejects_empty() {
+        // 1. Empty zip fails cleanly.
+        let empty_zip = tempfile::NamedTempFile::new().unwrap();
+        zip::ZipWriter::new(std::fs::File::create(empty_zip.path()).unwrap())
+            .finish()
+            .unwrap();
+        let err = unpack_ugoira_zip(empty_zip.path(), &[]).unwrap_err();
+        assert_eq!(err, "empty frame zip");
+
+        // 2. Directory entries are skipped, traversal paths are sanitized to
+        //    basenames inside `frames_dir`, and PNG/GIF/JPG magic bytes drive
+        //    the extracted file extensions.
+        let zip_file = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(zip_file.path()).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.add_directory("nested/", opts).unwrap();
+        for (name, bytes) in [
+            ("../../000000.png", &b"\x89PNG\r\n\x1a\npngdata"[..]),
+            ("sub/000001.gif", &b"GIF89agifdata"[..]),
+            ("000002.jpg", &b"\xFF\xD8\xFFjpgdata"[..]),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut writer, bytes).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let frames = vec![
+            UgoiraFrameModel {
+                file: "000001.gif".into(),
+                delay: 100,
+            },
+            UgoiraFrameModel {
+                file: "000000.png".into(),
+                delay: 200,
+            },
+            UgoiraFrameModel {
+                file: "000002.jpg".into(),
+                delay: 300,
+            },
+        ];
+        let (frames_dir, _out_dir, list_path) =
+            unpack_ugoira_zip(zip_file.path(), &frames).unwrap();
+        assert!(frames_dir.path().join("img_00000.png").exists());
+        assert!(frames_dir.path().join("img_00001.gif").exists());
+        assert!(frames_dir.path().join("img_00002.jpg").exists());
+        let list = std::fs::read_to_string(list_path).unwrap();
+        assert!(list.contains("img_00001.gif'\nduration 0.100000"), "{list}");
+        assert!(list.contains("img_00000.png'\nduration 0.200000"), "{list}");
+        assert!(list.contains("img_00002.jpg'\nduration 0.300000"), "{list}");
     }
 }

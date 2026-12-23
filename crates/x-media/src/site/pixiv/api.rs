@@ -104,24 +104,44 @@ impl PixivAPI {
             .await
     }
 
-    async fn authed_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
-        let send_once = |token: &str| {
-            crate::site::CLIENT
-                .get(url)
-                .header("app-os", "ios")
-                .header("app-os-version", "14.6")
-                .header("User-Agent", APP_USER_AGENT)
-                .bearer_auth(token)
-                .send()
-        };
-        let token = self.get_access_token().await?;
-        let response = send_once(&token).await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    async fn authed_request_with<GetToken, GetTokenFut, SendReq, SendReqFut, R>(
+        &self,
+        mut get_token: GetToken,
+        mut send_once: SendReq,
+        is_unauthorized: impl Fn(&R) -> bool,
+    ) -> Result<R, FetchError>
+    where
+        GetToken: FnMut() -> GetTokenFut,
+        GetTokenFut: std::future::Future<Output = Result<String, FetchError>>,
+        SendReq: FnMut(String) -> SendReqFut,
+        SendReqFut: std::future::Future<Output = Result<R, FetchError>>,
+    {
+        let token = get_token().await?;
+        let response = send_once(token.clone()).await?;
+        if is_unauthorized(&response) {
             self.invalidate_access_token(&token);
-            let refreshed = self.get_access_token().await?;
-            return Ok(send_once(&refreshed).await?);
+            let refreshed = get_token().await?;
+            return send_once(refreshed).await;
         }
         Ok(response)
+    }
+
+    async fn authed_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
+        self.authed_request_with(
+            || self.get_access_token(),
+            |token| async move {
+                Ok(crate::site::CLIENT
+                    .get(url)
+                    .header("app-os", "ios")
+                    .header("app-os-version", "14.6")
+                    .header("User-Agent", APP_USER_AGENT)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?)
+            },
+            |response| response.status() == reqwest::StatusCode::UNAUTHORIZED,
+        )
+        .await
     }
 
     /// Fetches illust detail from the app API.
@@ -335,5 +355,84 @@ mod tests {
 
         let empty = serde_json::json!({});
         assert_eq!(extract_api_error(&empty, "fallback"), "fallback");
+    }
+
+    #[tokio::test]
+    async fn authed_request_invalidates_and_retries_once_on_401() {
+        use std::sync::atomic::AtomicUsize;
+
+        let api = PixivAPI::new("refresh".into());
+        api.access_token.store_at(
+            "stale-token".into(),
+            std::time::Instant::now() + Duration::from_secs(600),
+        );
+        let refresh_calls = AtomicUsize::new(0);
+        let seen_tokens = std::sync::Mutex::new(Vec::new());
+
+        let status = api
+            .authed_request_with(
+                || {
+                    let api = &api;
+                    let refresh_calls = &refresh_calls;
+                    async move {
+                        api.access_token
+                            .get_or_refresh(|| async {
+                                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, FetchError>((
+                                    "fresh-token".into(),
+                                    Duration::from_secs(600),
+                                ))
+                            })
+                            .await
+                    }
+                },
+                |token| {
+                    let seen_tokens = &seen_tokens;
+                    async move {
+                        seen_tokens.lock().unwrap().push(token.clone());
+                        Ok(if token == "stale-token" {
+                            401u16
+                        } else {
+                            200u16
+                        })
+                    }
+                },
+                |&status| status == 401,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_tokens.lock().unwrap(),
+            vec!["stale-token".to_string(), "fresh-token".to_string()]
+        );
+
+        // Subsequent non-401 call reuses the refreshed cached token without refreshing.
+        let status = api
+            .authed_request_with(
+                || {
+                    let api = &api;
+                    let refresh_calls = &refresh_calls;
+                    async move {
+                        api.access_token
+                            .get_or_refresh(|| async {
+                                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, FetchError>(("unused".into(), Duration::from_secs(600)))
+                            })
+                            .await
+                    }
+                },
+                |token| async move {
+                    assert_eq!(token, "fresh-token");
+                    Ok(200u16)
+                },
+                |&status| status == 401,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     }
 }
