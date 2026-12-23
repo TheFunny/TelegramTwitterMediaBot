@@ -52,7 +52,9 @@ RUN set -eu; \
         esac; \
     fi; \
     wget -q -O /tmp/ffmpeg.zip "$url"; \
-    echo "$sha256  /tmp/ffmpeg.zip" | sha256sum -c -; \
+    printf '%s  /tmp/ffmpeg.zip\n' "$sha256" > /tmp/ffmpeg.zip.sha256; \
+    sha256sum -c /tmp/ffmpeg.zip.sha256; \
+    rm -f /tmp/ffmpeg.zip.sha256; \
     unzip -tq /tmp/ffmpeg.zip; \
     unzip -q /tmp/ffmpeg.zip -d /usr/local/bin; \
     chmod +x /usr/local/bin/ffmpeg; \

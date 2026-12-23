@@ -13,6 +13,9 @@ name: CI
 #           gate; no secrets needed.
 #   deny  — cargo-deny gate (RustSec advisories, SPDX licenses, rustls-only
 #           crate bans, registry sources) running in parallel with `test`.
+#   infra — static lint for workflows (actionlint), Dockerfile (hadolint),
+#           entrypoint script (shellcheck), compose syntax, and .env.example
+#           parity.
 #   live  — the #[ignore]d live-network tests plus the pixiv tests that are
 #           gated on PIXIV_REFRESH_TOKEN. Runs on schedule / manual dispatch,
 #           and on a release tag (through the docker gate), because pull
@@ -74,6 +77,10 @@ jobs:
   # at all, and a required status check then waits for something that will
   # never be reported, while a *skipped* job reports as neutral.
   changes:
+    # Only needed on pull requests to skip docs-only diffs; gate calls (already
+    # filtered by docker.yml's should-build), schedule, and manual dispatch
+    # always run the suite directly without an extra full-history checkout.
+    if: ${{ !inputs.gate && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -114,7 +121,7 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: always() && !cancelled() && needs.changes.result != 'failure' && (inputs.gate || github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
     # Generous on purpose: the release-profile build below is cold on the very
     # first run (thin LTO + codegen-units = 1 across every dependency), and a
@@ -149,7 +156,7 @@ jobs:
   # licenses, registry sources, and bans openssl/native-tls (see deny.toml).
   deny:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: always() && !cancelled() && needs.changes.result != 'failure' && (inputs.gate || github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -158,6 +165,43 @@ jobs:
         with:
           command: check
           arguments: --locked
+
+  # Fast static checks for workflows, Dockerfile, shell scripts, and compose/env parity.
+  infra:
+    needs: changes
+    if: always() && !cancelled() && needs.changes.result != 'failure' && (inputs.gate || github.event_name != 'pull_request' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Lint GitHub workflows
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      - name: Lint entrypoint script
+        shell: bash
+        run: shellcheck docker-entrypoint.sh
+      - name: Validate docker-compose.yml
+        shell: bash
+        run: docker compose config --quiet
+      - name: Verify compose env vars are documented in .env.example
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import re, sys
+          compose_lines = [line for line in open("docker-compose.yml") if not line.lstrip().startswith("#")]
+          compose_vars = sorted(set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(compose_lines))))
+          env_example = open(".env.example").read()
+          missing = [v for v in compose_vars if not re.search(rf"^#?\s*{re.escape(v)}=", env_example, re.M)]
+          if missing:
+              print(f"::error file=.env.example::Variables referenced in docker-compose.yml missing from .env.example: {missing}")
+              sys.exit(1)
+          print(f"Verified {len(compose_vars)} compose env vars in .env.example")
+          '
 
   live:
     needs: test
