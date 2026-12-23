@@ -71,7 +71,12 @@ jobs:
           skips=$(grep -h '^SKIP ' live-*.log 2>/dev/null || true)
           if [ -n "$skips" ]; then
             echo "::warning::live job skipped tests, see the job summary"
-            { echo "### Live tests skipped"; sed 's/^/- /' <<< "$skips"; } >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "### Live tests skipped"
+              while IFS= read -r line; do
+                printf -- '- %s\n' "$line"
+              done <<< "$skips"
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # Heavy offline tests (e.g. >10 MiB PNG generation in photo/mod.rs) that are

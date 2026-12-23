@@ -3,6 +3,7 @@ name = "x-media"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 reqwest = { workspace = true, features = ["json", "rustls-tls", "gzip", "http2"] }
