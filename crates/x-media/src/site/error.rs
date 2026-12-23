@@ -6,7 +6,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum FetchError {
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     /// A site-specific error (permanent by default; retryable errors use
@@ -71,6 +71,25 @@ pub enum FetchError {
 /// a source that asked for air, bounded so the same untrusted header cannot
 /// park a fetch slot for an hour.
 pub const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+impl From<reqwest::Error> for FetchError {
+    fn from(err: reqwest::Error) -> Self {
+        // Custom redirect policies reject unsafe targets with
+        // `attempt.error(FetchError::Blocked)`, which reqwest wraps in a
+        // redirect error. Unwrap it so blocked redirects stay permanent
+        // instead of retrying as transient HTTP errors.
+        if err.is_redirect() {
+            let mut source = std::error::Error::source(&err);
+            while let Some(s) = source {
+                if matches!(s.downcast_ref::<FetchError>(), Some(FetchError::Blocked)) {
+                    return FetchError::Blocked;
+                }
+                source = s.source();
+            }
+        }
+        FetchError::Http(err)
+    }
+}
 
 /// The error class for a non-success HTTP status, shared by the site
 /// adapters, the media downloads and twitter's auth fallback: 404/410 mean

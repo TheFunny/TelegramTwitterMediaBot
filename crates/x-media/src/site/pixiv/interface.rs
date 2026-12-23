@@ -595,9 +595,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(thumbnail_url.as_deref(), Some("m1.jpg"));
-                // `large` is the item itself here, so it is not also a
-                // smaller variant of itself.
+                // `large` is the item itself here, so smaller_url skips it and
+                // falls back to `medium`.
                 assert_eq!(fallback_url.as_deref(), Some("l1.jpg"));
+                assert_eq!(fetched.media[0].smaller_url(), Some("m1.jpg"));
             }
             other => panic!("expected Illustration, got {other:?}"),
         }

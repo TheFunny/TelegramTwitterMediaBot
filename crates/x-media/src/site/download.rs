@@ -54,12 +54,45 @@ fn download_too_slow(total: Duration) -> FetchError {
     FetchError::Transient(format!("download exceeded {}s", total.as_secs()))
 }
 
+fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // Shared address space (CGNAT, RFC 6598: 100.64.0.0/10)
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 fn redirect_url_allowed(url: &url::Url, restrict_to_media_cdns: bool) -> bool {
     if restrict_to_media_cdns {
         media_url_allowed(url)
     } else {
-        matches!(url.scheme(), "http" | "https")
-            && !matches!(url.host(), Some(url::Host::Domain(name)) if is_local_name(name))
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        match url.host() {
+            Some(url::Host::Domain(name)) => !is_local_name(name),
+            Some(url::Host::Ipv4(ip)) => !is_local_ip(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => !is_local_ip(std::net::IpAddr::V6(ip)),
+            None => false,
+        }
     }
 }
 
@@ -577,6 +610,16 @@ mod tests {
         for unsafe_url in [
             "http://localhost/secret",
             "http://sub.localhost/secret",
+            "http://service.local/secret",
+            "http://127.0.0.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://100.64.0.1/cgnat",
+            "http://[::1]/secret",
+            "http://[fe80::1]/secret",
+            "http://[fc00::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
             "file:///etc/passwd",
         ] {
             let parsed = url::Url::parse(unsafe_url).unwrap();
@@ -594,7 +637,5 @@ mod tests {
             prealloc_capacity(Some(50 * 1024 * 1024), u64::MAX),
             MAX_PREALLOC_BYTES
         );
-        let _site = build_client(Some(Duration::from_secs(5)), false);
-        let _media = build_client(None, true);
     }
 }

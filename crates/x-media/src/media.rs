@@ -94,8 +94,12 @@ impl Media {
                 ..
             } => fallback_url
                 .as_deref()
-                .or(thumbnail_url.as_deref())
-                .filter(|smaller| !smaller.is_empty() && *smaller != primary),
+                .filter(|smaller| !smaller.is_empty() && *smaller != primary)
+                .or_else(|| {
+                    thumbnail_url
+                        .as_deref()
+                        .filter(|smaller| !smaller.is_empty() && *smaller != primary)
+                }),
             Media::Video { fallback_url, .. } => fallback_url
                 .as_deref()
                 .filter(|smaller| !smaller.is_empty() && *smaller != primary),
@@ -120,4 +124,85 @@ pub enum Media {
         source: MediaSource,
         thumbnail_url: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smaller_url_falls_back_to_thumbnail_when_fallback_matches_primary_or_is_empty() {
+        let same_as_primary = Media::Illustration {
+            source: MediaSource::Remote("https://i.pximg.net/large.jpg".into()),
+            fallback_url: Some("https://i.pximg.net/large.jpg".into()),
+            thumbnail_url: Some("https://i.pximg.net/medium.jpg".into()),
+        };
+        assert_eq!(
+            same_as_primary.smaller_url(),
+            Some("https://i.pximg.net/medium.jpg")
+        );
+
+        let empty_fallback = Media::Illustration {
+            source: MediaSource::Remote("https://i.pximg.net/large.jpg".into()),
+            fallback_url: Some(String::new()),
+            thumbnail_url: Some("https://i.pximg.net/medium.jpg".into()),
+        };
+        assert_eq!(
+            empty_fallback.smaller_url(),
+            Some("https://i.pximg.net/medium.jpg")
+        );
+
+        let distinct_fallback = Media::Illustration {
+            source: MediaSource::Remote("https://i.pximg.net/orig.jpg".into()),
+            fallback_url: Some("https://i.pximg.net/large.jpg".into()),
+            thumbnail_url: Some("https://i.pximg.net/medium.jpg".into()),
+        };
+        assert_eq!(
+            distinct_fallback.smaller_url(),
+            Some("https://i.pximg.net/large.jpg")
+        );
+
+        let both_match_primary = Media::Illustration {
+            source: MediaSource::Remote("https://i.pximg.net/large.jpg".into()),
+            fallback_url: Some("https://i.pximg.net/large.jpg".into()),
+            thumbnail_url: Some("https://i.pximg.net/large.jpg".into()),
+        };
+        assert_eq!(both_match_primary.smaller_url(), None);
+    }
+
+    #[test]
+    fn video_animated_and_media_source_accessors() {
+        let video = Media::Video {
+            source: MediaSource::Remote("https://video.twimg.com/hd.mp4".into()),
+            thumbnail_url: Some(String::new()),
+            fallback_url: Some("https://video.twimg.com/sd.mp4".into()),
+        };
+        assert_eq!(video.thumbnail_url(), None);
+        assert_eq!(video.smaller_url(), Some("https://video.twimg.com/sd.mp4"));
+
+        let same_video = Media::Video {
+            source: MediaSource::Remote("https://video.twimg.com/hd.mp4".into()),
+            thumbnail_url: Some("https://pbs.twimg.com/poster.jpg".into()),
+            fallback_url: Some("https://video.twimg.com/hd.mp4".into()),
+        };
+        assert_eq!(
+            same_video.thumbnail_url(),
+            Some("https://pbs.twimg.com/poster.jpg")
+        );
+        assert_eq!(same_video.smaller_url(), None);
+
+        let anim = Media::Animated {
+            source: MediaSource::Remote("https://video.twimg.com/gif.mp4".into()),
+            thumbnail_url: Some("https://pbs.twimg.com/poster.jpg".into()),
+        };
+        assert_eq!(anim.smaller_url(), None);
+
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let path = dir.path().join("clip.mp4");
+        let src = MediaSource::local(path.clone(), Arc::clone(&dir));
+        assert_eq!(src.as_str(), path.to_string_lossy());
+        assert_eq!(src.remote_url(), None);
+        assert_eq!(src.local_path(), Some(path.as_path()));
+        assert!(src.keep_alive().is_some_and(|d| Arc::ptr_eq(&d, &dir)));
+    }
 }
