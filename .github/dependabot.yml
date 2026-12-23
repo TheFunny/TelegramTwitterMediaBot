@@ -17,16 +17,30 @@ updates:
         update-types: ['patch']
 
   # The workflow actions are pinned to commit SHAs; that pin is what makes
-  # bumping them a manual chore, so let the bot do it.
+  # bumping them a manual chore, so let the bot do it. Batched into one weekly
+  # PR so multiple action updates do not kick off separate CI/Docker runs.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ['*']
 
-  # The Dockerfile's base images (rust:1-bookworm, debian:bookworm-slim).
+  # The Dockerfile's base images (pinned rust:<version>-bookworm, debian:bookworm-slim).
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
+
+  # Compose companion images (nginx-proxy, acme-companion); the `docker`
+  # ecosystem only inspects Dockerfiles.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: yoursfunny/telegram-twitter-media-bot
