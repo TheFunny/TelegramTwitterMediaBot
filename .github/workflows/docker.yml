@@ -244,9 +244,57 @@ jobs:
             APP_NAME=${{ env.APP_NAME }}
             GIT_SHA=${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ github.event_name == 'pull_request' && 'tgxmb:pr-smoke' || '' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
+          provenance: ${{ github.event_name != 'pull_request' && 'mode=max' || 'false' }}
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name=docker.io/{0},push-by-digest=true,name-canonical=true,push=true', env.DOCKERHUB_REPO) || '' }}
           cache-from: type=gha,scope=tgxmb-build-${{ matrix.arch }}
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=tgxmb-build-{0}', matrix.arch) || '' }}
+      - name: Smoke test built image (PR)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 1. Bundled static ffmpeg executes cleanly on the slim runtime base.
+          docker run --rm --entrypoint /usr/local/bin/ffmpeg tgxmb:pr-smoke -version | head -n 1
+
+          # 2. Entrypoint rejects root (uid 0) and non-numeric LOCAL_USER_ID.
+          if docker run --rm -e LOCAL_USER_ID=0 tgxmb:pr-smoke true 2>/dev/null; then
+            echo "::error::entrypoint accepted LOCAL_USER_ID=0"
+            exit 1
+          fi
+          if docker run --rm -e LOCAL_USER_ID=notanumber tgxmb:pr-smoke true 2>/dev/null; then
+            echo "::error::entrypoint accepted non-numeric LOCAL_USER_ID"
+            exit 1
+          fi
+
+          # 3. Privilege drop + dynamic linking + embedded GIT_SHA: without
+          #    TELOXIDE_TOKEN the binary logs its startup banner and exits non-zero.
+          set +e
+          output="$(docker run --rm tgxmb:pr-smoke 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::expected xmedia-bot to exit non-zero without TELOXIDE_TOKEN"
+            exit 1
+          fi
+          short_sha="${GITHUB_SHA:0:7}"
+          if ! grep -Eq "starting xmedia-bot v[^ ]+ \(${short_sha}\)" <<<"$output"; then
+            echo "::error::xmedia-bot startup banner missing expected version/git sha (${short_sha})"
+            exit 1
+          fi
+      - name: Scan built image for vulnerabilities (PR)
+        if: github.event_name == 'pull_request'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: tgxmb:pr-smoke
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
       - name: Export digest
         if: github.event_name != 'pull_request'
         shell: bash
