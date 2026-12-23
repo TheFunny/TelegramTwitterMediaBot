@@ -212,13 +212,16 @@ mod tests {
         })
     }
 
-    /// The ids an operator's `BOT_ADMIN` yields: blanks dropped, non-numeric
-    /// entries warned about and skipped, the rest kept in order. Parsed once —
-    /// the split used to parse every entry twice.
+    /// Numeric id lists (`BOT_ADMIN`, `ALLOWED_CHATS`, etc.): blanks dropped,
+    /// non-numeric entries skipped, negative chat ids and order preserved.
     #[test]
-    fn bot_admin_keeps_the_numeric_ids_in_order() {
-        let ids = config_from(&[("BOT_ADMIN", " 7 ,abc,42, ,")]).admin_ids;
-        assert_eq!(ids, vec![7, 42]);
+    fn numeric_id_lists_keep_valid_ids_including_negative_chat_ids_in_order() {
+        let cfg = config_from(&[
+            ("BOT_ADMIN", " 7 ,abc,42, ,"),
+            ("ALLOWED_CHATS", " 7 , -100123, bad , 42 "),
+        ]);
+        assert_eq!(cfg.admin_ids, vec![7, 42]);
+        assert_eq!(cfg.allowed_chats, vec![7, -100123, 42]);
     }
 
     /// The webhook truth table: `Config::from_lookup` enables webhook mode only
@@ -279,14 +282,6 @@ mod tests {
         assert_eq!(blank.webhook_secret_token, None, "blank must read as unset");
         assert_eq!(present.webhook_cert.as_deref(), Some("/x/cert.pem"));
         assert_eq!(present.webhook_secret_token.as_deref(), Some("s3cret"));
-    }
-
-    #[test]
-    fn parse_i64_list_handles_negative_chat_ids_and_garbage() {
-        assert_eq!(
-            parse_i64_list_str(" 7 , -100123, bad , 42 ", "ALLOWED_CHATS"),
-            vec![7, -100123, 42]
-        );
     }
 
     #[test]

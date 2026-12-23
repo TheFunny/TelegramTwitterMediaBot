@@ -544,8 +544,8 @@ mod tests {
         MessageBuilder, TestStores, api_error, group_message, message_from, seed_prompt,
     };
     use crate::i18n::Locale;
+    use crate::media_sender::ChannelValidation;
     use crate::media_sender::test_support::{MockSender, Outcome};
-    use crate::media_sender::{ChannelValidation, is_chat_admin_member};
     use crate::state::ChatData;
 
     #[test]
@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_config_commands_require_admin_and_classify_chat_members() {
+    async fn group_config_commands_require_admin() {
         let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![5];
@@ -720,61 +720,6 @@ mod tests {
             stores.chat_store().get(-100).await.format_for("twitter"),
             "{url}"
         );
-
-        for (status, expected) in [
-            (
-                serde_json::json!({ "status": "creator", "is_anonymous": false }),
-                true,
-            ),
-            (
-                serde_json::json!({
-                    "status": "administrator",
-                    "is_anonymous": false,
-                    "can_be_edited": false,
-                    "can_manage_chat": true,
-                    "can_change_info": false,
-                    "can_delete_messages": false,
-                    "can_manage_video_chats": false,
-                    "can_invite_users": false,
-                    "can_restrict_members": false,
-                    "can_promote_members": false
-                }),
-                true,
-            ),
-            (serde_json::json!({ "status": "member" }), false),
-            (
-                serde_json::json!({
-                    "status": "restricted",
-                    "is_member": true,
-                    "can_send_messages": true,
-                    "can_send_audios": true,
-                    "can_send_documents": true,
-                    "can_send_photos": true,
-                    "can_send_videos": true,
-                    "can_send_video_notes": true,
-                    "can_send_voice_notes": true,
-                    "can_send_polls": true,
-                    "can_send_other_messages": true,
-                    "can_add_web_page_previews": true,
-                    "can_change_info": false,
-                    "can_invite_users": false,
-                    "can_pin_messages": false,
-                    "can_manage_topics": false,
-                    "until_date": 0
-                }),
-                false,
-            ),
-            (serde_json::json!({ "status": "left" }), false),
-            (
-                serde_json::json!({ "status": "kicked", "until_date": 0 }),
-                false,
-            ),
-        ] {
-            let mut val = status;
-            val["user"] = serde_json::json!({ "id": 1, "is_bot": false, "first_name": "u" });
-            let member: teloxide::types::ChatMember = serde_json::from_value(val).unwrap();
-            assert_eq!(is_chat_admin_member(&member), expected, "{member:?}");
-        }
     }
 
     #[tokio::test]

@@ -32,11 +32,6 @@ pub(super) fn cached_snapshot(fetched: &x_media::site::Fetched) -> CachedPost {
     }
 }
 
-#[cfg(test)]
-fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
-    media_to_payload_with_key(media, sensitive, None)
-}
-
 pub(super) fn media_to_payload_with_key(
     media: &Media,
     sensitive: bool,
@@ -798,14 +793,28 @@ mod tests {
         }
     }
 
+    fn media_to_payload(media: &Media, sensitive: bool) -> Option<MediaItemPayload> {
+        media_to_payload_with_key(media, sensitive, None)
+    }
+
     #[test]
-    fn media_to_payload_rejects_an_upstream_local_path() {
-        let media = Media::Illustration {
-            source: x_media::media::MediaSource::remote("/etc/passwd"),
-            thumbnail_url: Some("/etc/passwd".into()),
-            fallback_url: Some("https://safe.example/fallback.jpg".into()),
-        };
-        assert!(media_to_payload(&media, false).is_none());
+    fn media_to_payload_rejects_non_http_remote_paths() {
+        for media in [
+            Media::Illustration {
+                source: x_media::media::MediaSource::remote("/etc/passwd"),
+                thumbnail_url: Some("/etc/passwd".into()),
+                fallback_url: Some("https://safe.example/fallback.jpg".into()),
+            },
+            // Even a path naming `tgxmb-` arrives as `MediaSource::Remote` when
+            // coming from upstream JSON and must be rejected.
+            Media::Video {
+                source: x_media::media::MediaSource::remote("/tmp/tgxmb-fake/video.mp4"),
+                thumbnail_url: None,
+                fallback_url: None,
+            },
+        ] {
+            assert!(media_to_payload(&media, false).is_none(), "{media:?}");
+        }
     }
 
     /// Adapter output (bsky remux, pixiv ugoira, misskey transcode) arrives as
@@ -831,18 +840,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    /// An upstream string naming a `tgxmb-` path still arrives as
-    /// `MediaSource::Remote` and is rejected because it is not an HTTP(S) URL.
-    #[test]
-    fn media_to_payload_rejects_a_tgxmb_dir_outside_the_temp_root() {
-        let media = Media::Video {
-            source: x_media::media::MediaSource::remote("/tmp/tgxmb-fake/video.mp4"),
-            thumbnail_url: None,
-            fallback_url: None,
-        };
-        assert!(media_to_payload(&media, false).is_none());
     }
 
     /// The caption-quote threshold matches the post's text inside the caption,
@@ -1140,42 +1137,6 @@ mod tests {
         assert!(
             matches!(task, Task::SendAnimation { .. }),
             "single animated item must build Task::SendAnimation, got {task:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn repeated_auth_or_risk_control_alerts_are_delivered_to_admins() {
-        let mut stores = TestStores::new();
-        stores.config_mut().admin_ids = vec![1001, 1002];
-        let sender = MockSender::scripted(
-            vec![Outcome::MessageOk, Outcome::MessageOk],
-            permanent_error,
-        );
-        let ctx = stores.ctx(&sender);
-
-        let mut tracker = crate::telemetry::AlertTracker::default();
-        let err = x_media::site::FetchError::RiskControl {
-            site: "bilibili",
-            code: "-352".into(),
-        };
-        for i in 0..2 {
-            assert!(
-                tracker
-                    .note_failure("bilibili", &err, 1_000 + i, false, false)
-                    .is_none()
-            );
-        }
-        let alert = tracker
-            .note_failure("bilibili", &err, 1_003, false, false)
-            .expect("3rd failure produces admin alert");
-        ctx.notify_admins(&alert).await;
-
-        assert_eq!(sender.messages().len(), 2);
-        assert!(
-            sender
-                .messages()
-                .iter()
-                .all(|text| text.contains("Bilibili risk control"))
         );
     }
 

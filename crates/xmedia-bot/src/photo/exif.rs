@@ -192,8 +192,98 @@ pub(super) fn apply_exif_orientation_rgb(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in super::super) fn build_exif_app1(little_endian: bool, orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        if little_endian {
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42u16.to_le_bytes());
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+            tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+            tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+            tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+            tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+            tiff.extend_from_slice(&orientation.to_le_bytes());
+            tiff.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            tiff.extend_from_slice(b"MM");
+            tiff.extend_from_slice(&42u16.to_be_bytes());
+            tiff.extend_from_slice(&8u32.to_be_bytes());
+            tiff.extend_from_slice(&1u16.to_be_bytes());
+            tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+            tiff.extend_from_slice(&3u16.to_be_bytes());
+            tiff.extend_from_slice(&1u32.to_be_bytes());
+            tiff.extend_from_slice(&orientation.to_be_bytes());
+            tiff.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]);
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&seg_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        app1
+    }
+
+    pub(in super::super) fn inject_app1_into_jpeg(jpeg: &[u8], app1: &[u8]) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn parses_jpeg_exif_orientation_le_be_and_malformed() {
+        let rgb = vec![128u8; 8 * 8 * 3];
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(&rgb, 8, 8, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        assert_eq!(parse_jpeg_exif_orientation(&jpeg), 1);
+
+        let le6 = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 6));
+        assert_eq!(parse_jpeg_exif_orientation(&le6), 6);
+
+        let be8 = inject_app1_into_jpeg(&jpeg, &build_exif_app1(false, 8));
+        assert_eq!(parse_jpeg_exif_orientation(&be8), 8);
+
+        assert_eq!(parse_jpeg_exif_orientation(b"\xFF\xD8\xFF\xE1\x00\x04"), 1);
+        assert_eq!(parse_jpeg_exif_orientation(b"not a jpeg"), 1);
+    }
+
+    #[test]
+    fn apply_exif_orientation_moves_expected_pixels() {
+        // 2x3 RGB grid with distinct pixel markers (0..6):
+        // row 0: p0, p1
+        // row 1: p2, p3
+        // row 2: p4, p5
+        let src: Vec<u8> = (0..6u8)
+            .flat_map(|i| [i * 10, i * 10 + 1, i * 10 + 2])
+            .collect();
+        let px = |buf: &[u8], w: usize, x: usize, y: usize| -> u8 { buf[(y * w + x) * 3] / 10 };
+
+        // Orientation 6 (rotate 90 CW): 2x3 -> 3x2, old bottom-left (0,2)=p4 -> (0,0), old (0,0)=p0 -> (2,0)
+        let (rot6, w6, h6) = apply_exif_orientation_rgb(src.clone(), 2, 3, 6);
+        assert_eq!((w6, h6), (3, 2));
+        assert_eq!(px(&rot6, 3, 0, 0), 4);
+        assert_eq!(px(&rot6, 3, 2, 0), 0);
+        assert_eq!(px(&rot6, 3, 2, 1), 1);
+
+        // Orientation 8 (rotate 270 CW): 2x3 -> 3x2, old (1,0)=p1 -> (0,0)
+        let (rot8, w8, h8) = apply_exif_orientation_rgb(src.clone(), 2, 3, 8);
+        assert_eq!((w8, h8), (3, 2));
+        assert_eq!(px(&rot8, 3, 0, 0), 1);
+        assert_eq!(px(&rot8, 3, 2, 1), 4);
+
+        // Orientation 3 (180 deg): 2x3 -> 2x3, old (1,2)=p5 -> (0,0)
+        let (rot3, w3, h3) = apply_exif_orientation_rgb(src.clone(), 2, 3, 3);
+        assert_eq!((w3, h3), (2, 3));
+        assert_eq!(px(&rot3, 2, 0, 0), 5);
+    }
 
     fn reference_orient(pixels: &[u8], w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
         if !(2..=8).contains(&orientation) {

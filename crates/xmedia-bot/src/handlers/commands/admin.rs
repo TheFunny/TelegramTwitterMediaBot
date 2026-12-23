@@ -189,6 +189,8 @@ mod tests {
 
         for command in [
             Command::BotDict,
+            Command::Status,
+            Command::RecheckPixiv,
             Command::ClearCache(String::new()),
             Command::ClearCache("https://x.com/u/status/1".into()),
         ] {
@@ -196,7 +198,7 @@ mod tests {
         }
         assert_eq!(
             sender.messages(),
-            vec!["Admin only."; 3],
+            vec!["Admin only."; 5],
             "every admin-only command answers the refusal"
         );
         assert!(
@@ -254,20 +256,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_and_recheck_pixiv_are_admin_only_and_report_state() {
+    async fn status_reports_subsystem_state_for_admin() {
         let mut stores = TestStores::new();
         stores.config_mut().admin_ids = vec![42];
-
-        let non_admin = message_from(1, "/status");
-        let sender = MockSender::ok(vec![Outcome::MessageOk]);
-        let ctx = stores.ctx(&sender);
-        execute_command(&ctx, &non_admin, Command::Status)
-            .await
-            .unwrap();
-        execute_command(&ctx, &non_admin, Command::RecheckPixiv)
-            .await
-            .unwrap();
-        assert_eq!(sender.messages(), vec!["Admin only.", "Admin only."]);
 
         let admin = message_from(42, "/status");
         let admin_sender = MockSender::ok(vec![Outcome::MessageOk]);

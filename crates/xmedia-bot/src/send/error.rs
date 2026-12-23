@@ -231,6 +231,7 @@ mod tests {
             "Bad Request: webpage_curl_failed",
             "Bad Request: request timeout",
             "Bad Request: PHOTO_INVALID_DIMENSIONS: width and height must be <= 10000",
+            "Bad Request: failed to get HTTP URL content",
         ] {
             let api = ApiError::Unknown(description.to_string());
             assert!(is_media_fetch_failure(&api), "{description}");
@@ -242,12 +243,6 @@ mod tests {
             let api = ApiError::Unknown(description.to_string());
             assert!(!is_media_fetch_failure(&api), "{description}");
         }
-    }
-
-    #[test]
-    fn is_media_fetch_failure_matches_the_single_media_url_description() {
-        let api = ApiError::Unknown("Bad Request: failed to get HTTP URL content".into());
-        assert!(is_media_fetch_failure(&api));
     }
 
     #[test]

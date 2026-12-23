@@ -793,6 +793,16 @@ mod tests {
     use crate::media_sender::test_support::{MockSender, Outcome};
 
     #[test]
+    fn sniff_ext_detects_formats() {
+        assert_eq!(sniff_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
+        assert_eq!(sniff_ext(b"\x89PNG\r\n\x1a\n"), "png");
+        assert_eq!(sniff_ext(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp");
+        assert_eq!(sniff_ext(b"GIF89a"), "gif");
+        assert_eq!(sniff_ext(b"\x00\x00\x00\x18ftypisom"), "mp4");
+        assert_eq!(sniff_ext(b"something else"), "bin");
+    }
+
+    #[test]
     fn download_errors_split_by_whether_a_retry_can_help() {
         // Transport failure, disk write failure, and a server-side hiccup: try again.
         assert!(matches!(

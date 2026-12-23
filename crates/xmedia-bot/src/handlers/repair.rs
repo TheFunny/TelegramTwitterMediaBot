@@ -471,51 +471,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unrepairable_task_is_deleted_and_notified_once() {
-        let stores = TestStores::new();
-        let sender = MockSender::ok(vec![Outcome::MessageOk]);
-        let ctx = stores.ctx(&sender);
-        enqueue_lost_task(
-            &stores,
-            "/nonexistent-ugoira.mp4",
-            "https://example.invalid/post/1",
-            None,
-        )
-        .await;
+    async fn unrepairable_task_is_deleted_and_notified_in_captured_locale() {
+        for (locale, expected_substr) in [
+            (None, "Please send the link again"),
+            (Some(crate::i18n::Locale::ZhCn), "请重新发送链接"),
+        ] {
+            let stores = TestStores::new();
+            let sender = MockSender::ok(vec![Outcome::MessageOk]);
+            let ctx = stores.ctx(&sender);
+            enqueue_lost_task(
+                &stores,
+                "/nonexistent-ugoira.mp4",
+                "https://example.invalid/post/1",
+                locale,
+            )
+            .await;
 
-        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
-        assert_eq!(sender.messages().len(), 1);
-        assert!(
-            stores
-                .task_queue()
-                .runnable_rows()
-                .await
-                .unwrap()
-                .is_empty(),
-            "unrepairable row must be removed from queue after notifying user"
-        );
-    }
-
-    #[tokio::test]
-    async fn unrepairable_task_notifies_in_captured_locale() {
-        let stores = TestStores::new();
-        let sender = MockSender::ok(vec![Outcome::MessageOk]);
-        let ctx = stores.ctx(&sender);
-        enqueue_lost_task(
-            &stores,
-            "/nonexistent-ugoira.mp4",
-            "https://example.invalid/post/1",
-            Some(crate::i18n::Locale::ZhCn),
-        )
-        .await;
-
-        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
-        assert_eq!(sender.messages().len(), 1);
-        assert!(
-            sender.messages()[0].contains("请重新发送链接"),
-            "expected zh-CN notice, got: {:?}",
-            sender.messages()
-        );
+            assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+            assert_eq!(sender.messages().len(), 1);
+            assert!(
+                sender.messages()[0].contains(expected_substr),
+                "locale={locale:?}: got {:?}",
+                sender.messages()
+            );
+            assert!(
+                stores
+                    .task_queue()
+                    .runnable_rows()
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "unrepairable row must be removed from queue after notifying user"
+            );
+        }
     }
 
     #[tokio::test]

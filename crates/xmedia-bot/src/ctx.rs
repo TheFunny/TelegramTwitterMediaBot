@@ -405,3 +405,21 @@ pub(crate) mod test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestStores;
+    use crate::media_sender::test_support::{MockSender, Outcome};
+
+    #[tokio::test]
+    async fn notify_admins_broadcasts_to_every_configured_admin() {
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![1001, 1002];
+        let sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
+        let ctx = stores.ctx(&sender);
+
+        ctx.notify_admins("alert message").await;
+
+        assert_eq!(sender.messages(), vec!["alert message", "alert message"]);
+    }
+}

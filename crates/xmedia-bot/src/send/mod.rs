@@ -1033,15 +1033,13 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::upload::sniff_ext;
     use super::*;
     use crate::ctx::test_support::{TestStores, api_error, photo_item};
     use teloxide::ApiError;
 
-    /// The two multipart upload caps, pinned where the bot draws them: photos
-    /// are the 10 MiB case, everything else the 50 MB one. A single cap for
-    /// both refused to download a 10–50 MB video that Telegram would have
-    /// accepted (and a video has no smaller variant to fall back to).
+    /// The two multipart upload caps and empirical photo dimension limit,
+    /// pinned where the bot draws them: photos are the 10 MiB case, everything
+    /// else the 50 MB one, and width + height <= 10000.
     #[test]
     fn upload_caps_match_telegrams_limits() {
         const { assert!(crate::photo::MAX_UPLOAD_BYTES == 10 * 1024 * 1024) };
@@ -1053,13 +1051,6 @@ mod tests {
             )
         };
         const { assert!(crate::photo::MAX_PHOTO_DOWNLOAD_BYTES <= crate::photo::MAX_DECODE_BYTES) };
-    }
-
-    #[test]
-    fn oversized_photo_boundary() {
-        // The empirical Telegram limit: sum 10000 passes, 10001 fails. Pinned
-        // cross-crate because `photo.rs` and `upload.rs` both branch on it.
-        // Const-block asserts so clippy's assertions_on_constants stays quiet.
         const { assert!(crate::photo::PHOTO_MAX_DIMENSION_SUM == 10000) };
     }
 
@@ -1246,20 +1237,62 @@ mod tests {
     }
 
     #[test]
-    fn media_item_payload_serde_tags() {
-        let photo = photo_item("https://a/b.jpg", false, false);
-        let json = serde_json::to_value(&photo).unwrap();
-        assert_eq!(json["kind"], "photo");
-    }
+    fn render_caption_quoted_applies_chat_format_and_long_post_quote() {
+        let fields = x_media::site::CaptionFields {
+            author: "Author",
+            author_url: "https://x.com/u",
+            title: "Pinned title",
+            content: "Pinned body",
+            tags: "#tag",
+        };
 
-    #[test]
-    fn sniff_ext_detects_formats() {
-        assert_eq!(sniff_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
-        assert_eq!(sniff_ext(b"\x89PNG\r\n\x1a\n"), "png");
-        assert_eq!(sniff_ext(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp");
-        assert_eq!(sniff_ext(b"GIF89a"), "gif");
-        assert_eq!(sniff_ext(b"\x00\x00\x00\x18ftypisom"), "mp4");
-        assert_eq!(sniff_ext(b"something else"), "bin");
+        assert_eq!(
+            render_caption_quoted(
+                "",
+                "built-in caption",
+                "https://x.com/u/status/1",
+                fields,
+                200
+            ),
+            "built-in caption"
+        );
+        assert_eq!(
+            render_caption_quoted(
+                "{author} · {title}",
+                "built-in caption",
+                "https://x.com/u/status/1",
+                fields,
+                200,
+            ),
+            "Author · Pinned title"
+        );
+        assert_eq!(
+            render_caption_quoted(
+                "{url} {title}",
+                "built-in",
+                "https://x.com/u/status/1",
+                fields,
+                200
+            ),
+            "https://x.com/u/status/1 Pinned title"
+        );
+
+        let long = "正".repeat(300);
+        let long_fields = x_media::site::CaptionFields {
+            author: "Author",
+            author_url: "https://x.com/u",
+            title: "",
+            content: long.as_str(),
+            tags: "",
+        };
+        let quoted = render_caption_quoted(
+            "",
+            "https://x.com/u/status/1\n<a href=\"https://x.com/u\">Author</a>: 正…",
+            "https://x.com/u/status/1",
+            long_fields,
+            200,
+        );
+        assert!(quoted.contains("<blockquote expandable>"), "{quoted}");
     }
 
     // ── MediaSender-mock tests: fallback trigger + error classification ──

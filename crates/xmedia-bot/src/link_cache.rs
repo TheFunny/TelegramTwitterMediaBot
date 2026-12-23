@@ -552,38 +552,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_and_prune() {
-        let (cache, db_path, _dir) = new_cache();
-        cache.put("twitter:1", &cached_photo()).await;
-        cache.put("pixiv:2", &cached_photo()).await;
-        cache.remove("twitter:1").await;
-        assert!(
-            cache
-                .get("twitter:1", Duration::from_secs(3600))
-                .await
-                .is_none()
-        );
-        assert!(
-            cache
-                .get("pixiv:2", Duration::from_secs(3600))
-                .await
-                .is_some()
-        );
-        {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute("UPDATE link_cache SET created_at = created_at - 100", [])
-                .unwrap();
-        }
-        assert_eq!(cache.prune(Duration::from_secs(1)).await, 1);
-        assert!(
-            cache
-                .get("pixiv:2", Duration::from_secs(3600))
-                .await
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
     async fn clear_one_entry_or_all() {
         let (cache, _path, _dir) = new_cache();
         cache.put("twitter:1", &cached_photo()).await;

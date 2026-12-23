@@ -253,7 +253,6 @@ mod tests {
     use super::{DebugReportInput, MAX_DEBUG_REPORT_CHARS, debug_report};
     use crate::ctx::test_support::{TestStores, group_message, message_from};
     use crate::media_sender::test_support::{MockSender, Outcome};
-    use crate::send::render_caption_quoted as preview_caption;
     use x_media::media::Media;
     use x_media::site::CaptionFields;
 
@@ -433,65 +432,6 @@ mod tests {
             report.matches("</blockquote>").count(),
             "truncated report lost closing blockquote: {report}"
         );
-    }
-
-    #[test]
-    fn preview_caption_applies_the_chat_format_and_the_long_post_quote() {
-        let fields = CaptionFields {
-            author: "Author",
-            author_url: "https://x.com/u",
-            title: "Pinned title",
-            content: "Pinned body",
-            tags: "#tag",
-        };
-
-        assert_eq!(
-            preview_caption(
-                "",
-                "built-in caption",
-                "https://x.com/u/status/1",
-                fields,
-                200
-            ),
-            "built-in caption"
-        );
-
-        let formatted = preview_caption(
-            "{author} · {title}",
-            "built-in caption",
-            "https://x.com/u/status/1",
-            fields,
-            200,
-        );
-        assert_eq!(formatted, "Author · Pinned title");
-
-        assert_eq!(
-            preview_caption(
-                "{url} {title}",
-                "built-in",
-                "https://x.com/u/status/1",
-                fields,
-                200
-            ),
-            "https://x.com/u/status/1 Pinned title"
-        );
-
-        let long = "正".repeat(300);
-        let fields = CaptionFields {
-            author: "Author",
-            author_url: "https://x.com/u",
-            title: "",
-            content: long.as_str(),
-            tags: "",
-        };
-        let quoted = preview_caption(
-            "",
-            "https://x.com/u/status/1\n<a href=\"https://x.com/u\">Author</a>: 正…",
-            "https://x.com/u/status/1",
-            fields,
-            200,
-        );
-        assert!(quoted.contains("<blockquote expandable>"), "{quoted}");
     }
 
     #[tokio::test]
