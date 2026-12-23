@@ -1388,4 +1388,124 @@ mod tests {
         .expect("concurrent reservation upgrades must not deadlock");
         assert_eq!(budget.available_permits(), 4);
     }
+
+    #[test]
+    fn photo_pipeline_passthrough_fallback_and_corrupted_inputs() {
+        // 1. Small JPEG and PNG pass through untouched (PhotoPlan::AsIs).
+        let small_jpg = encode_solid_rgb_jpeg(64, 48, 120);
+        match prepare_photo(&small_jpg).unwrap() {
+            PhotoPrep::Upload(file) => assert_eq!(std::fs::read(file.path()).unwrap(), small_jpg),
+            other => panic!("expected AsIs Upload for small JPEG, got {other:?}"),
+        }
+        let mut small_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut small_png, 32, 32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&vec![80u8; 32 * 32 * 3])
+                .unwrap();
+        }
+        match prepare_photo(&small_png).unwrap() {
+            PhotoPrep::Upload(file) => assert_eq!(std::fs::read(file.path()).unwrap(), small_png),
+            other => panic!("expected AsIs Upload for small PNG, got {other:?}"),
+        }
+
+        // 2. Unsupported format (GIF) and TooLarge PNG degrade to UseFallback.
+        assert!(matches!(
+            prepare_photo(b"GIF89a not a photo").unwrap(),
+            PhotoPrep::UseFallback
+        ));
+        let giant_png = png_header(100_000, 100_000, 8, 2);
+        assert!(matches!(
+            prepare_photo(&giant_png).unwrap(),
+            PhotoPrep::UseFallback
+        ));
+
+        // 3. Impossible JPEG byte cap returns Ok(None).
+        let pix = PixBuf::Rgb(vec![100u8; 64 * 64 * 3]);
+        assert!(encode_jpeg_under_cap(pix, 64, 64, 10).unwrap().is_none());
+
+        // 4. Corrupted oversized PNG/JPEG fail cleanly with Err instead of panicking.
+        let broken_png = png_header(9500, 501, 8, 2);
+        assert!(prepare_photo(&broken_png).is_err());
+        let mut broken_jpg = jpeg_header(9500, 501);
+        let sos = broken_jpg
+            .windows(2)
+            .position(|pair| pair == [0xFF, 0xDA])
+            .expect("jpeg contains SOS");
+        broken_jpg.truncate(sos + 2);
+        broken_jpg.extend_from_slice(&[0xFF, 0x00]); // malformed SOS length
+        assert!(prepare_photo(&broken_jpg).is_err());
+    }
+
+    #[test]
+    fn pipeline_handles_16bit_rgba_and_grayscale_alpha_pngs() {
+        let (w, h) = (9500u32, 501u32);
+
+        // 1. 16-bit RGB PNG downscales to 8-bit RGB PNG.
+        let mut png16 = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png16, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Sixteen);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&vec![0x80u8; (w * h * 6) as usize])
+                .unwrap();
+        }
+        match prepare_photo(&png16).unwrap() {
+            PhotoPrep::Upload(file) => {
+                let out = std::fs::read(file.path()).unwrap();
+                let (nw, nh, depth, color) = parse_png_header(&out).unwrap();
+                assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM);
+                assert_eq!(depth, png::BitDepth::Eight);
+                assert_eq!(color, png::ColorType::Rgb);
+            }
+            other => panic!("expected Upload for 16-bit PNG, got {other:?}"),
+        }
+
+        // 2. 8-bit RGBA PNG flattens transparency over white and outputs RGB PNG.
+        let mut rgba_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgba_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&vec![128u8; (w * h * 4) as usize])
+                .unwrap();
+        }
+        match prepare_photo(&rgba_png).unwrap() {
+            PhotoPrep::Upload(file) => {
+                let out = std::fs::read(file.path()).unwrap();
+                let (nw, nh, _, color) = parse_png_header(&out).unwrap();
+                assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM);
+                assert_eq!(color, png::ColorType::Rgb);
+            }
+            other => panic!("expected Upload for RGBA PNG, got {other:?}"),
+        }
+
+        // 3. GrayscaleAlpha PNG resizes cleanly while preserving grayscale+alpha.
+        let mut ga_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut ga_png, w, h);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&vec![100u8; (w * h * 2) as usize])
+                .unwrap();
+        }
+        match prepare_photo(&ga_png).unwrap() {
+            PhotoPrep::Upload(file) => {
+                let out = std::fs::read(file.path()).unwrap();
+                let (nw, nh, _, color) = parse_png_header(&out).unwrap();
+                assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM);
+                assert_eq!(color, png::ColorType::GrayscaleAlpha);
+            }
+            other => panic!("expected Upload for GrayscaleAlpha PNG, got {other:?}"),
+        }
+    }
 }

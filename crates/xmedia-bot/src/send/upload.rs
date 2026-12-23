@@ -867,6 +867,22 @@ mod tests {
             prepare_upload_item(item, 0, None, "test:1").await,
             Err(FallbackError::Permanent { .. })
         ));
+
+        let missing = MediaItemPayload::Video {
+            media: MediaRef::Source(
+                dir.path()
+                    .join("missing.mp4")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            has_spoiler: false,
+            thumbnail: None,
+            fallback_url: None,
+        };
+        assert!(matches!(
+            prepare_upload_item(missing, 0, None, "test:1").await,
+            Err(FallbackError::Permanent { message }) if message.contains("local media unavailable")
+        ));
     }
 
     #[tokio::test]
@@ -1240,5 +1256,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sender.group_sizes(), vec![3]);
+    }
+
+    #[tokio::test]
+    async fn deliver_prepared_batch_handles_trailing_and_multiple_documents_and_full_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let d1 = dir.path().join("doc1.png");
+        let d2 = dir.path().join("doc2.png");
+        let pic = dir.path().join("pic.jpg");
+        std::fs::write(&d1, b"png").unwrap();
+        std::fs::write(&d2, b"png2").unwrap();
+        std::fs::write(&pic, b"jpg").unwrap();
+
+        // 1. [GroupItem, Document]: group sends with caption, trailing document sends without caption.
+        let group_photo = media_from(
+            &photo_item("https://a/pic.jpg", false, false),
+            InputFile::file(pic.clone()),
+            Some("cap"),
+        )
+        .unwrap();
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::DocumentOk]);
+        let sent = deliver_prepared_batch(
+            &sender,
+            1,
+            2,
+            vec![
+                (
+                    0,
+                    PreparedMedia::GroupItem {
+                        media: Box::new(group_photo),
+                        upload_bytes: 3,
+                    },
+                ),
+                (1, PreparedMedia::Document(d1.clone())),
+            ],
+            Some("cap"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "mock group returns [] plus 1 document message"
+        );
+        assert_eq!(sender.calls(), vec!["send_media_group", "send_document"]);
+        assert_eq!(sender.captions(), vec!["cap"]);
+
+        // 2. Trailing document error records group item as already delivered.
+        let group_photo = media_from(
+            &photo_item("https://a/pic.jpg", false, false),
+            InputFile::file(pic),
+            Some("cap"),
+        )
+        .unwrap();
+        let err_sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::DocumentErr], || {
+            api_error("Bad Request")
+        });
+        let partial = deliver_prepared_batch(
+            &err_sender,
+            1,
+            2,
+            vec![
+                (
+                    0,
+                    PreparedMedia::GroupItem {
+                        media: Box::new(group_photo),
+                        upload_bytes: 3,
+                    },
+                ),
+                (1, PreparedMedia::Document(d1.clone())),
+            ],
+            Some("cap"),
+        )
+        .await
+        .expect_err("trailing document fails");
+        assert_eq!(partial.sent_indices, vec![0]);
+
+        // 3. [Document, Document]: first carries caption, second does not.
+        let docs_sender = MockSender::ok(vec![Outcome::DocumentOk, Outcome::DocumentOk]);
+        let sent = deliver_prepared_batch(
+            &docs_sender,
+            1,
+            2,
+            vec![
+                (0, PreparedMedia::Document(d1)),
+                (1, PreparedMedia::Document(d2)),
+            ],
+            Some("doc cap"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(docs_sender.calls(), vec!["send_document", "send_document"]);
+        assert_eq!(docs_sender.captions(), vec!["doc cap"]);
+
+        // 4. `advance_partial_batch` increments `batch_index` when all items in the batch were sent.
+        let mut task = Task::SendMediaSequence {
+            meta: default_meta("cap"),
+            media_batches: vec![
+                vec![
+                    photo_item("https://a/1.jpg", false, false),
+                    photo_item("https://a/2.jpg", false, false),
+                ],
+                vec![photo_item("https://a/3.jpg", false, false)],
+            ],
+            batch_index: 0,
+            sent_message_ids: vec![],
+        };
+        advance_partial_batch(&mut task, &sent, &[0, 1]);
+        match task {
+            Task::SendMediaSequence {
+                media_batches,
+                batch_index,
+                sent_message_ids,
+                ..
+            } => {
+                assert_eq!(batch_index, 1);
+                assert!(media_batches[0].is_empty());
+                assert_eq!(sent_message_ids.len(), 2);
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
     }
 }

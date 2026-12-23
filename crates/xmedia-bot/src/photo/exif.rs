@@ -253,6 +253,37 @@ pub(super) mod tests {
 
         assert_eq!(parse_jpeg_exif_orientation(b"\xFF\xD8\xFF\xE1\x00\x04"), 1);
         assert_eq!(parse_jpeg_exif_orientation(b"not a jpeg"), 1);
+
+        // Multi-segment header: APP0 + XMP APP1 + 0xFF fill bytes before Exif APP1.
+        let mut multi = vec![0xFF, 0xD8];
+        multi.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F']);
+        multi.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, b'X', b'M', b'P', 0]);
+        multi.extend_from_slice(&[0xFF, 0xFF]); // fill bytes before marker
+        multi.extend_from_slice(&build_exif_app1(true, 5));
+        multi.extend_from_slice(&[0xFF, 0xDA]); // SOS
+        assert_eq!(parse_jpeg_exif_orientation(&multi), 5);
+
+        // Exif APP1 placed after SOS is ignored (returns 1).
+        let mut after_sos = vec![0xFF, 0xD8, 0xFF, 0xDA];
+        after_sos.extend_from_slice(&build_exif_app1(true, 6));
+        assert_eq!(parse_jpeg_exif_orientation(&after_sos), 1);
+
+        // Malformed TIFF cases safely return 1: out-of-range orientation (9),
+        // wrong TIFF magic (!= 42), truncated/OOB IFD offset.
+        let bad_orient = inject_app1_into_jpeg(&jpeg, &build_exif_app1(true, 9));
+        assert_eq!(parse_jpeg_exif_orientation(&bad_orient), 1);
+        let mut bad_magic = build_exif_app1(true, 6);
+        bad_magic[12] = 99; // corrupt 42 magic
+        assert_eq!(
+            parse_jpeg_exif_orientation(&inject_app1_into_jpeg(&jpeg, &bad_magic)),
+            1
+        );
+        let mut bad_ifd = build_exif_app1(true, 6);
+        bad_ifd[14..18].copy_from_slice(&9999u32.to_le_bytes());
+        assert_eq!(
+            parse_jpeg_exif_orientation(&inject_app1_into_jpeg(&jpeg, &bad_ifd)),
+            1
+        );
     }
 
     #[test]
@@ -283,6 +314,47 @@ pub(super) mod tests {
         let (rot3, w3, h3) = apply_exif_orientation_rgb(src.clone(), 2, 3, 3);
         assert_eq!((w3, h3), (2, 3));
         assert_eq!(px(&rot3, 2, 0, 0), 5);
+
+        // Orientation 2 (horizontal flip): row 0 becomes [p1, p0]
+        let (rot2, w2, h2) = apply_exif_orientation_rgb(src.clone(), 2, 3, 2);
+        assert_eq!((w2, h2), (2, 3));
+        assert_eq!((px(&rot2, 2, 0, 0), px(&rot2, 2, 1, 0)), (1, 0));
+
+        // Orientation 4 (vertical flip): row 0 becomes [p4, p5]
+        let (rot4, w4, h4) = apply_exif_orientation_rgb(src.clone(), 2, 3, 4);
+        assert_eq!((w4, h4), (2, 3));
+        assert_eq!((px(&rot4, 2, 0, 0), px(&rot4, 2, 1, 0)), (4, 5));
+
+        // Orientation 5 (transpose): 2x3 -> 3x2, row 0 = [p0, p2, p4]
+        let (rot5, w5, h5) = apply_exif_orientation_rgb(src.clone(), 2, 3, 5);
+        assert_eq!((w5, h5), (3, 2));
+        assert_eq!(
+            (px(&rot5, 3, 0, 0), px(&rot5, 3, 1, 0), px(&rot5, 3, 2, 0)),
+            (0, 2, 4)
+        );
+
+        // Orientation 7 (transverse): 2x3 -> 3x2, row 0 = [p5, p3, p1]
+        let (rot7, w7, h7) = apply_exif_orientation_rgb(src.clone(), 2, 3, 7);
+        assert_eq!((w7, h7), (3, 2));
+        assert_eq!(
+            (px(&rot7, 3, 0, 0), px(&rot7, 3, 1, 0), px(&rot7, 3, 2, 0)),
+            (5, 3, 1)
+        );
+
+        // Guard clauses: out-of-range orientation, zero dims, or mismatched buffer pass through.
+        assert_eq!(
+            apply_exif_orientation_rgb(src.clone(), 2, 3, 0),
+            (src.clone(), 2, 3)
+        );
+        assert_eq!(
+            apply_exif_orientation_rgb(src.clone(), 2, 3, 9),
+            (src.clone(), 2, 3)
+        );
+        assert_eq!(apply_exif_orientation_rgb(vec![], 0, 3, 6), (vec![], 0, 3));
+        assert_eq!(
+            apply_exif_orientation_rgb(vec![1, 2, 3], 2, 3, 6),
+            (vec![1, 2, 3], 2, 3)
+        );
     }
 
     fn reference_orient(pixels: &[u8], w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {

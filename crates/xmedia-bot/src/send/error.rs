@@ -313,6 +313,63 @@ mod tests {
             classify_request_error(&e),
             Classification::Permanent { .. }
         ));
+        let e = RequestError::Io(std::sync::Arc::new(std::io::Error::other("broken pipe")));
+        assert!(matches!(
+            classify_request_error(&e),
+            Classification::Permanent { .. }
+        ));
+        for desc in ["502 Bad Gateway", "503 Service Unavailable"] {
+            let e = RequestError::Api(ApiError::Unknown(desc.into()));
+            assert!(
+                matches!(classify_request_error(&e), Classification::Retryable { .. }),
+                "{desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_to_send_error_and_from_fallback_preserve_class_and_labels() {
+        use super::super::fixtures::sequence_task;
+
+        let task = sequence_task("https://x.com/u/status/1");
+        assert!(matches!(
+            classify_to_send_error(
+                &RequestError::RetryAfter(Seconds::from_seconds(4)),
+                task.clone(),
+                "custom label"
+            ),
+            SendError::Retryable { delay_seconds, .. } if delay_seconds == 4.0
+        ));
+        assert!(matches!(
+            classify_to_send_error(
+                &RequestError::Api(ApiError::Unknown("Bad Request: WEBPAGE_MEDIA_EMPTY".into())),
+                task.clone(),
+                "custom label"
+            ),
+            SendError::Permanent { message, .. } if message == "custom label"
+        ));
+        assert!(matches!(
+            classify_to_send_error(
+                &RequestError::Api(ApiError::Unknown("Forbidden: blocked".into())),
+                task.clone(),
+                "custom label"
+            ),
+            SendError::Permanent { message, .. } if message.contains("Forbidden: blocked")
+        ));
+
+        assert!(matches!(
+            SendError::from_fallback(FallbackError::Retryable { delay_seconds: 9.0 }, task.clone()),
+            SendError::Retryable { delay_seconds, .. } if delay_seconds == 9.0
+        ));
+        assert!(matches!(
+            SendError::from_fallback(
+                FallbackError::Permanent {
+                    message: "too big".into()
+                },
+                task
+            ),
+            SendError::Permanent { message, .. } if message == "too big"
+        ));
     }
 
     #[test]

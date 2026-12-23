@@ -1593,4 +1593,219 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "task_pending");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_with_lease_extends_heartbeat_and_aborts_on_lease_loss() {
+        let (queue, _dir) = new_queue().await;
+        queue
+            .enqueue(serde_json::json!({"k": 1}), now_f64())
+            .await
+            .unwrap();
+        let id: String = queue
+            .pool
+            .with_conn(|conn| conn.query_row("SELECT id FROM tasks", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        // Set an old locked_until so a successful heartbeat visibly advances it.
+        {
+            let id = id.clone();
+            queue
+                .pool
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE tasks SET status='in_progress', locked_until=1.0, lease_token='tok-a' WHERE id=?1",
+                        params![id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let worker = QueueWorker {
+            pool: Arc::clone(&queue.pool),
+            notify: Arc::new(Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            handler: Arc::new(|_| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs_f64(HEARTBEAT_SECONDS + 2.0)).await;
+                    Ok(())
+                })
+            }),
+            dead_letter: Arc::new(|_, _| Box::pin(async {})),
+        };
+        let res = worker
+            .run_with_lease(&id, "tok-a", serde_json::json!({"k": 1}))
+            .await;
+        assert!(matches!(res, Ok(Ok(()))));
+        let locked_until: f64 = {
+            let id = id.clone();
+            queue
+                .pool
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT locked_until FROM tasks WHERE id=?1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                })
+                .await
+                .unwrap()
+        };
+        assert!(locked_until > 1000.0, "heartbeat must extend locked_until");
+
+        // Now steal the lease before the heartbeat fires: run_with_lease must
+        // abort the handler and return Err(LeaseLost).
+        let started = Arc::new(Notify::new());
+        let started_h = Arc::clone(&started);
+        let worker = QueueWorker {
+            pool: Arc::clone(&queue.pool),
+            notify: Arc::new(Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            handler: Arc::new(move |_| {
+                let started = Arc::clone(&started_h);
+                Box::pin(async move {
+                    started.notify_one();
+                    std::future::pending::<Result<(), QueueError>>().await
+                })
+            }),
+            dead_letter: Arc::new(|_, _| Box::pin(async {})),
+        };
+        let steal_pool = Arc::clone(&queue.pool);
+        let steal_id = id.clone();
+        let stealer = tokio::spawn(async move {
+            started.notified().await;
+            steal_pool
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE tasks SET lease_token='tok-b' WHERE id=?1",
+                        params![steal_id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        let outcome = worker
+            .run_with_lease(&id, "tok-a", serde_json::json!({"k": 1}))
+            .await;
+        stealer.await.unwrap();
+        assert!(matches!(outcome, Err(LeaseLost)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_row_falls_back_to_done_tombstone_and_reschedule_guards_token() {
+        let (queue, _dir) = new_queue().await;
+        queue
+            .enqueue(serde_json::json!({"k": 1}), now_f64())
+            .await
+            .unwrap();
+        let id: String = queue
+            .pool
+            .with_conn(|conn| conn.query_row("SELECT id FROM tasks", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        set_lease(&queue, &id, "tok-1").await;
+
+        let worker = QueueWorker {
+            pool: Arc::clone(&queue.pool),
+            notify: Arc::new(Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            handler: Arc::new(|_| Box::pin(async { Ok(()) })),
+            dead_letter: Arc::new(|_, _| Box::pin(async {})),
+        };
+
+        // 1. Stale token cannot reschedule a row owned by another holder.
+        worker
+            .reschedule(&id, "wrong-tok", serde_json::json!({"k": 99}), 1.0, 1)
+            .await;
+        let (status, payload): (String, String) = {
+            let id = id.clone();
+            queue
+                .pool
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT status, payload FROM tasks WHERE id=?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(status, "in_progress");
+        assert_eq!(payload, "{\"k\":1}");
+
+        // 2. When DELETE fails persistently, delete_row falls back to a `done`
+        //    tombstone so the finished task can never be re-leased.
+        queue
+            .pool
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_task_delete BEFORE DELETE ON tasks \
+                     BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(worker.delete_row(&id, "tok-1").await);
+        let status: String = {
+            let id = id.clone();
+            queue
+                .pool
+                .with_conn(move |conn| {
+                    conn.query_row("SELECT status FROM tasks WHERE id=?1", params![id], |r| {
+                        r.get(0)
+                    })
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(status, "done");
+    }
+
+    #[tokio::test]
+    async fn malformed_json_row_is_deleted_and_dead_lettered() {
+        let (queue, _dir) = new_queue().await;
+        queue
+            .pool
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tasks (id, payload, run_after, attempts, status, locked_until, lease_token, created_at) \
+                     VALUES ('task_bad', '{bad-json', 0, 0, 'in_progress', ?1, 'tok-bad', 0)",
+                    params![now_f64() + 60.0],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let dead_msg = Arc::new(parking_lot::Mutex::new(None::<(Value, String)>));
+        let dead_msg_cb = Arc::clone(&dead_msg);
+        let worker = QueueWorker {
+            pool: Arc::clone(&queue.pool),
+            notify: Arc::new(Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            handler: Arc::new(|_| panic!("handler must not run for malformed JSON")),
+            dead_letter: Arc::new(move |payload, message| {
+                *dead_msg_cb.lock() = Some((payload, message));
+                Box::pin(async {})
+            }),
+        };
+        worker
+            .process(LeasedRow {
+                id: "task_bad".into(),
+                payload: "{bad-json".into(),
+                attempts: 0,
+                lease_token: "tok-bad".into(),
+            })
+            .await;
+
+        let (payload, message) = dead_msg
+            .lock()
+            .take()
+            .expect("dead_letter must fire for invalid stored payload");
+        assert_eq!(payload, Value::Null);
+        assert!(message.contains("invalid stored payload"), "{message}");
+        assert!(queue.runnable_rows().await.unwrap().is_empty());
+    }
 }

@@ -450,13 +450,16 @@ impl MediaSender for MockSender {
         &'a self,
         _chat_id: ChatId,
         _reply_to: MessageId,
-        _caption: &'a str,
+        caption: &'a str,
         _spoiler: bool,
         file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
         // Record what Telegram was handed: a URL or a file id serializes as
         // that string, an upload as `attach://<id>`. Enough to tell a cached
         // send (which must not re-upload) from a fresh one.
+        if !caption.is_empty() {
+            self.captions.lock().push(caption.to_string());
+        }
         self.animation_files.lock().push(
             serde_json::to_value(&file)
                 .ok()

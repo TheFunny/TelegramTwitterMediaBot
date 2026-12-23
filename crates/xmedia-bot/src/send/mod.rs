@@ -1298,7 +1298,8 @@ mod tests {
     // ── MediaSender-mock tests: fallback trigger + error classification ──
 
     use super::fixtures::{
-        animation_task, forward_task, media_fetch_error, sequence_task, sequence_task_with,
+        animation_task, default_meta, forward_task, media_fetch_error, sequence_task,
+        sequence_task_with,
     };
     use crate::media_sender::test_support::{MockSender, Outcome};
 
@@ -1720,5 +1721,115 @@ mod tests {
             "caption was already delivered on sent[0]: {:?}",
             sender.captions()
         );
+    }
+
+    #[tokio::test]
+    async fn multi_batch_partial_failure_resumes_at_failed_batch_without_re_captioning() {
+        let mut task = sequence_task("https://cdn.example/1.jpg");
+        if let Task::SendMediaSequence { media_batches, .. } = &mut task {
+            *media_batches = vec![
+                vec![photo_item("https://cdn.example/1.jpg", false, false)],
+                vec![photo_item("https://cdn.example/2.jpg", false, false)],
+            ];
+        }
+        let sender = MockSender::scripted(vec![Outcome::GroupOk, Outcome::GroupErr], || {
+            teloxide::RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(3))
+        });
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let retry_task = match send_media_sequence(&ctx, &task).await {
+            Err(SendError::Retryable {
+                delay_seconds,
+                task,
+            }) => {
+                assert_eq!(delay_seconds, 3.0);
+                *task
+            }
+            other => panic!("expected Retryable on second batch, got {other:?}"),
+        };
+        assert_eq!(sender.captions(), vec!["cap"]);
+        match &retry_task {
+            Task::SendMediaSequence { batch_index, .. } => {
+                assert_eq!(*batch_index, 1);
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
+
+        let resume_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let resume_ctx = stores.ctx(&resume_sender);
+        send_media_sequence(&resume_ctx, &retry_task).await.unwrap();
+        assert_eq!(resume_sender.calls(), vec!["send_media_group"]);
+        assert!(
+            resume_sender.captions().is_empty(),
+            "resumed batch 1 must omit duplicate caption"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_animation_sends_by_file_id_and_quotes_long_caption() {
+        let long = "文".repeat(250);
+        let caption =
+            format!("https://x.com/u/status/1\n<a href=\"https://x.com/u\">me</a>: {long}");
+        let mut meta = default_meta(&caption);
+        meta.cache_data = Some(CachedPost {
+            url: "https://x.com/u/status/1".into(),
+            caption,
+            title: String::new(),
+            content: long,
+            author: "me".into(),
+            author_url: "https://x.com/u".into(),
+            tags: String::new(),
+            sensitive: false,
+            media: vec![CachedMedia::new(
+                CachedMediaKind::Animation,
+                "CgAC-file-id",
+                "https://v/1.mp4",
+            )],
+            alias_keys: vec![],
+            pre_escaped: false,
+        });
+        let task = Task::SendAnimation {
+            meta,
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::FileId("CgAC-file-id".into()),
+                has_spoiler: false,
+            },
+        };
+        let sender = MockSender::ok(vec![Outcome::AnimationOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let ids = send_animation(&ctx, &task).await.unwrap();
+        assert_eq!(ids, vec![MockSender::SENT_ID]);
+        assert_eq!(sender.calls(), vec!["send_animation"]);
+        assert!(
+            sender.captions()[0].contains("<blockquote expandable>"),
+            "{:?}",
+            sender.captions()
+        );
+    }
+
+    #[test]
+    fn task_local_media_paths_filters_remote_and_file_ids() {
+        let mut seq = sequence_task("/tmp/local_1.mp4");
+        if let Task::SendMediaSequence { media_batches, .. } = &mut seq {
+            media_batches[0].push(photo_item("https://cdn/remote.jpg", false, false));
+            media_batches[0].push(photo_item("AgAC-id", false, true));
+        }
+        assert_eq!(
+            seq.local_media_paths(),
+            vec![std::path::Path::new("/tmp/local_1.mp4")]
+        );
+        assert_eq!(
+            animation_task("/tmp/local_anim.mp4").local_media_paths(),
+            vec![std::path::Path::new("/tmp/local_anim.mp4")]
+        );
+        assert!(
+            animation_task("https://cdn/anim.mp4")
+                .local_media_paths()
+                .is_empty()
+        );
+        assert!(forward_task(vec![1, 2]).local_media_paths().is_empty());
     }
 }

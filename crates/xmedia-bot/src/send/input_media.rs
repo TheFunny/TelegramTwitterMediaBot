@@ -194,4 +194,45 @@ mod tests {
             "local file thumbnail should still be attached"
         );
     }
+
+    #[test]
+    fn build_media_group_sets_caption_only_on_first_item_and_preserves_spoiler_and_file_id() {
+        let batch = vec![
+            photo_item("AgAC-file-1", true, true),
+            photo_item("https://cdn.example/2.jpg", false, false),
+        ];
+        let built = build_media_group(&batch, Some("<b>cap</b>")).unwrap();
+        match &built[0] {
+            InputMedia::Photo(p) => {
+                assert_eq!(p.caption.as_deref(), Some("<b>cap</b>"));
+                assert_eq!(p.parse_mode, Some(ParseMode::Html));
+                assert!(p.has_spoiler);
+            }
+            other => panic!("expected Photo, got {other:?}"),
+        }
+        match &built[1] {
+            InputMedia::Photo(p) => {
+                assert!(p.caption.is_none());
+                assert_eq!(p.parse_mode, Some(ParseMode::Html));
+                assert!(!p.has_spoiler);
+            }
+            other => panic!("expected Photo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn input_file_for_rejects_invalid_url_and_missing_local_file() {
+        assert!(
+            input_file_for("http://[bad-url")
+                .unwrap_err()
+                .contains("invalid media URL")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.mp4");
+        assert!(
+            input_file_for(missing.to_str().unwrap())
+                .unwrap_err()
+                .contains("local media file missing")
+        );
+    }
 }

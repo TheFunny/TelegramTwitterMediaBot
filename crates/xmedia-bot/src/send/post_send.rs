@@ -1121,4 +1121,139 @@ mod tests {
             "a degraded entry that fails again must be dropped"
         );
     }
+
+    #[tokio::test]
+    async fn post_send_edit_prompt_reports_hidden_templates_persist_rollback_and_open_failure() {
+        // 1. Over MAX_TEMPLATE_BUTTONS adds the hidden-templates notice line.
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |data| {
+                for i in 0..(MAX_TEMPLATE_BUTTONS + 3) {
+                    data.template.insert(format!("t{i:03}"), "[]".into());
+                }
+            })
+            .await
+            .unwrap();
+        let ctx = stores.ctx(&sender);
+        let mut task = sent_task(None, true);
+        if let Task::SendMediaSequence { meta, .. } = &mut task {
+            meta.edit_before_forward = true;
+        }
+        post_send_actions(&ctx, &task, vec![10]).await;
+        assert!(
+            sender.messages()[0].contains("3 more template"),
+            "{:?}",
+            sender.messages()
+        );
+
+        // 2. When persisting the prompt record fails, the bot deletes the sent
+        //    prompt and notifies the chat. Use a fresh chat_id so the insert is
+        //    not elided as a no-op duplicate of step 1.
+        let mut rollback_task = task.clone();
+        if let Task::SendMediaSequence { meta, .. } = &mut rollback_task {
+            meta.chat_id = 2;
+            meta.notify_chat_id = Some(2);
+        }
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_edit_insert BEFORE INSERT ON edit_messages \
+                     BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let rollback_sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
+        let rollback_ctx = stores.ctx(&rollback_sender);
+        post_send_actions(&rollback_ctx, &rollback_task, vec![10]).await;
+        assert_eq!(
+            rollback_sender.calls(),
+            vec!["send_message", "delete_message", "send_message"]
+        );
+        assert!(
+            rollback_sender.messages()[1].contains("Could not save"),
+            "{:?}",
+            rollback_sender.messages()
+        );
+
+        // 3. When opening the prompt fails on Telegram, notify_failure tells the chat.
+        let open_fail = MockSender::scripted(vec![Outcome::MessageErr, Outcome::MessageOk], || {
+            RequestError::Api(ApiError::Unknown("Bad Request: message not found".into()))
+        });
+        let open_ctx = stores.ctx(&open_fail);
+        post_send_actions(&open_ctx, &task, vec![10]).await;
+        assert_eq!(open_fail.calls(), vec!["send_message", "send_message"]);
+        assert!(
+            open_fail.messages()[1].contains("Could not open"),
+            "{:?}",
+            open_fail.messages()
+        );
+    }
+
+    #[tokio::test]
+    async fn enqueue_retry_failure_releases_keep_alive_and_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("video.mp4");
+        std::fs::write(&file, b"mp4").unwrap();
+        let dir_path = dir.path().to_path_buf();
+
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_task_insert BEFORE INSERT ON tasks \
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        ctx.keep_alive.push(Arc::new(dir));
+        let task = sequence_task(file.to_str().unwrap());
+
+        assert!(!enqueue_retry(&ctx, &task, 5.0).await);
+        assert_eq!(ctx.keep_alive.count_path(&dir_path), 0);
+        assert!(!dir_path.exists());
+    }
+
+    #[tokio::test]
+    async fn handle_task_and_dead_letter_handle_unparseable_legacy_payloads() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let stores = TestStores::new();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+        let ctx = stores.ctx(&sender);
+
+        // handle_task classifies an unparseable payload as Permanent.
+        let legacy_payload = serde_json::json!({
+            "type": "legacy_send",
+            "source_url": "https://x.com/u/status/1",
+            "notify_chat_id": 1,
+            "notify_message_id": 2,
+            "cache_data": { "media": [{ "file_id": "old" }] }
+        });
+        assert!(matches!(
+            handle_task(&ctx, legacy_payload.clone()).await,
+            Err(QueueError::Permanent { message, .. }) if message.contains("invalid task payload")
+        ));
+
+        // dead_letter_notify still clears the stale cache entry and names the post.
+        dead_letter_notify(&ctx, legacy_payload, "unsupported schema".into()).await;
+        assert!(
+            stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .is_none()
+        );
+        assert_eq!(sender.calls(), vec!["send_message"]);
+        assert!(
+            sender.messages()[0].contains("twitter:1")
+                && sender.messages()[0].contains("unsupported schema"),
+            "{:?}",
+            sender.messages()
+        );
+    }
 }
