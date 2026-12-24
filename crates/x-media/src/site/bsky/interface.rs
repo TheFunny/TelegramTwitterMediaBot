@@ -56,7 +56,11 @@ async fn fetch_post_raw(url: &str) -> Result<Fetched, FetchError> {
 /// (inline results cannot serve local MP4 files or HLS playlists).
 pub async fn fetch_inline_from_url(url: &str) -> Result<Fetched, FetchError> {
     let mut fetched = fetch_post_raw(url).await?;
+    let before = fetched.media.len();
     fetched.media.retain(|item| !is_hls_media(item));
+    if fetched.media.len() < before {
+        fetched.inline_media_omitted = true;
+    }
     Ok(fetched)
 }
 

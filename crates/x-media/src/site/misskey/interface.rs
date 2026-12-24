@@ -49,8 +49,12 @@ fn is_webm_mime(mime: &str) -> bool {
 
 fn strip_webm_for_inline(note: model::Note) -> Fetched {
     let (mut fetched, flags) = note_to_fetched_with_webm_flags(note);
+    let before = fetched.media.len();
     let mut iter = flags.into_iter();
     fetched.media.retain(|_| !iter.next().unwrap_or(false));
+    if fetched.media.len() < before {
+        fetched.inline_media_omitted = true;
+    }
     fetched
 }
 
@@ -504,6 +508,7 @@ mod tests {
             { "type": "image/gif", "url": "https://m/g.gif", "isSensitive": false }
         ]);
         let inline = strip_webm_for_inline(note_json(note));
+        assert!(inline.inline_media_omitted);
         let urls: Vec<&str> = inline.media.iter().map(|m| m.url()).collect();
         assert_eq!(
             urls,

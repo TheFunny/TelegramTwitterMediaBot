@@ -92,6 +92,11 @@ pub struct Fetched {
     /// Additional normalized cache keys (for example, a Bluesky post's
     /// `bsky:<did>/<rkey>` alongside its canonical `bsky:<handle>/<rkey>`).
     pub alias_cache_keys: Vec<String>,
+    /// True when an inline cache-miss fetch stripped media that cannot be
+    /// served by remote URL (e.g. Bluesky HLS playlists or Misskey/Booru WebM
+    /// videos), distinguishing a media post with no inline-servable items from
+    /// a genuinely text-only post.
+    pub inline_media_omitted: bool,
 }
 
 impl Fetched {
@@ -117,6 +122,7 @@ impl Fetched {
             sensitive,
             site_id,
             alias_cache_keys: Vec::new(),
+            inline_media_omitted: false,
         }
     }
 
@@ -380,6 +386,11 @@ pub async fn fetch_once(url: &str) -> Result<Option<Fetched>, FetchError> {
     fetch_with_attempts(url, 1, false).await
 }
 
+/// Whether `url` belongs to a registered site that is currently enabled.
+pub fn is_enabled(url: &str) -> bool {
+    matching_site(url).is_some_and(|site| site.enabled())
+}
+
 /// Whether `url` belongs to a site whose uncached posts can yield inline-servable
 /// URLs without site headers or local transcoding.
 pub fn supports_inline_fetch(url: &str) -> bool {
@@ -457,16 +468,14 @@ async fn fetch_with_attempts(
     let Some(site) = matching_site(url) else {
         return Ok(None); // unsupported link: silently ignored
     };
-    if inline && !site.supports_inline_fetch() {
-        return Ok(None);
-    }
-    // A registered-but-disabled site (pixiv without a token) is not an
-    // unsupported link: report it, so the bot answers the user instead of
-    // ignoring the message. One match is the whole lookup — the site patterns
-    // are disjoint (one domain each), so "first enabled match" and "first
-    // match, then check" never disagree.
+    // A registered-but-disabled site (pixiv without a token, gelbooru without
+    // API credentials) is checked before the inline capability skip so callers
+    // never prompt the user to cache a link whose site is switched off.
     if !site.enabled() {
         return Err(FetchError::Disabled { site: site.id() });
+    }
+    if inline && !site.supports_inline_fetch() {
+        return Ok(None);
     }
     let total_attempts = attempts.max(1);
     let fetch = async {
@@ -802,10 +811,15 @@ mod tests {
         ));
         assert!(supports_inline_fetch("https://yande.re/post/show/1"));
         assert!(supports_inline_fetch("https://konachan.com/post/show/1"));
-        assert!(matches!(
-            fetch_inline("https://www.pixiv.net/artworks/1").await,
-            Ok(None)
-        ));
+        let pixiv_inline = fetch_inline("https://www.pixiv.net/artworks/1").await;
+        if is_enabled("https://www.pixiv.net/artworks/1") {
+            assert!(matches!(pixiv_inline, Ok(None)), "got {pixiv_inline:?}");
+        } else {
+            assert!(
+                matches!(pixiv_inline, Err(FetchError::Disabled { site: "pixiv" })),
+                "got {pixiv_inline:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

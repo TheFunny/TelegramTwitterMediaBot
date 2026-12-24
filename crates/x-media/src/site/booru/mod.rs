@@ -373,8 +373,12 @@ pub(super) async fn finalize_media(
     inline: bool,
 ) -> Result<(), FetchError> {
     if inline {
+        let before = fetched.media.len();
         let mut flags = webm_flags.iter().copied();
         fetched.media.retain(|_| !flags.next().unwrap_or(false));
+        if fetched.media.len() < before {
+            fetched.inline_media_omitted = true;
+        }
         return Ok(());
     }
     if !webm_flags.iter().any(|&b| b) || crate::site::ffmpeg_missing() {
@@ -562,6 +566,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(fetched.inline_media_omitted);
         let urls: Vec<&str> = fetched.media.iter().map(|m| m.url()).collect();
         assert_eq!(
             urls,
