@@ -191,22 +191,24 @@ impl Illustration {
         format!("https://www.pixiv.net/users/{}", self.author_id)
     }
 
+    fn formatted_tags(&self) -> String {
+        crate::site::format_hashtags(&self.tags, None)
+    }
+
     pub fn caption(&self) -> String {
-        format!(
-            "<a href=\"{url}\">{title}</a> / <a href=\"{author_url}\">{author}</a>\n{tags}",
+        let header = format!(
+            "<a href=\"{url}\">{title}</a> / <a href=\"{author_url}\">{author}</a>",
             url = encode_double_quoted_attribute(&self.url()),
             title = encode_text(&self.title),
             author_url = encode_double_quoted_attribute(&self.author_url()),
             author = encode_text(&self.author),
-            tags = encode_text(
-                &self
-                    .tags
-                    .iter()
-                    .map(|tag| format!("#{tag}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-        )
+        );
+        let tags = self.formatted_tags();
+        if tags.is_empty() {
+            header
+        } else {
+            format!("{header}\n{}", encode_text(&tags))
+        }
     }
 
     pub fn from_model(model: &IllustrationModel) -> Self {
@@ -280,12 +282,7 @@ impl From<Illustration> for Fetched {
         let url = illustration.url();
         let author_url = illustration.author_url();
         let caption = illustration.caption();
-        let tags = illustration
-            .tags
-            .iter()
-            .map(|tag| format!("#{tag}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let tags = illustration.formatted_tags();
         Fetched::from_meta(
             "pixiv",
             url,
@@ -682,5 +679,32 @@ mod tests {
         );
         assert!(fetched.caption.contains("#tag1 #tag2"));
         assert_eq!(fetched.source_url, "https://www.pixiv.net/artworks/123");
+    }
+
+    #[test]
+    fn pixiv_tags_sanitize_spaces_and_hyphens_and_dedupe_ai() {
+        let mut v = illust_json(
+            "illust",
+            1,
+            Some("https://i.pximg.net/o.jpg"),
+            None,
+            vec![],
+            2,
+        );
+        v["illust"]["tags"] = serde_json::json!([
+            { "name": "R-18" },
+            { "name": "Blue Archive" },
+            { "name": "AI" },
+            { "name": "Foo - Bar" }
+        ]);
+        let fetched: Fetched = parse(v).into();
+        assert_eq!(fetched.tags, "#AI #R_18 #Blue_Archive #Foo_Bar");
+        assert!(
+            fetched
+                .caption
+                .ends_with("\n#AI #R_18 #Blue_Archive #Foo_Bar"),
+            "{}",
+            fetched.caption
+        );
     }
 }

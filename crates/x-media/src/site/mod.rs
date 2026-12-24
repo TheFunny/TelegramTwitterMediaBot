@@ -25,7 +25,7 @@ pub mod twitter;
 
 pub use caption::{
     CaptionFields, FORMAT_PLACEHOLDERS, MAX_CAPTION_CHARS, caption, caption_from_fields,
-    compose_text, truncate_caption, truncate_html,
+    compose_text, format_hashtags, sanitize_hashtag, truncate_caption, truncate_html,
 };
 pub(crate) use download::{
     CLIENT, DOWNLOAD_TOTAL_TIMEOUT, download_to_temp_file, map_media_download_error,

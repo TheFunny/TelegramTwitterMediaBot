@@ -52,6 +52,62 @@ pub fn compose_text(title: &str, content: &str) -> String {
     }
 }
 
+fn is_hashtag_separator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '–' | '—' | '‐' | '‑' | '−' | '－')
+}
+
+/// Normalizes a raw tag into a Telegram-safe `#tag` body by replacing
+/// whitespace and hyphens with `_`, collapsing consecutive underscores, and
+/// trimming leading `#` and leading/trailing `_`. Other punctuation (such as
+/// `/`, `:`, `()`) is preserved as-is.
+pub fn sanitize_hashtag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_underscore = false;
+    for ch in trimmed.chars() {
+        if is_hashtag_separator(ch) || ch == '_' {
+            if !out.is_empty() && !prev_underscore {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            out.push(ch);
+            prev_underscore = false;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Formats an iterator of raw tags into space-separated `#tag` tokens using
+/// [`sanitize_hashtag`], deduplicating case-insensitively while preserving
+/// order and optionally capping the total count.
+pub fn format_hashtags<S: AsRef<str>>(
+    tags: impl IntoIterator<Item = S>,
+    limit: Option<usize>,
+) -> String {
+    let cap = limit.unwrap_or(usize::MAX);
+    if cap == 0 {
+        return String::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let Some(cleaned) = sanitize_hashtag(raw.as_ref()) else {
+            continue;
+        };
+        if seen.insert(cleaned.to_lowercase()) {
+            out.push(format!("#{cleaned}"));
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out.join(" ")
+}
+
 /// Parses the tag name and kind of an HTML tag slice (`<...>`), returning
 /// `(lowercased_name, is_closing, is_self_closing)`. Returns `None` if `raw`
 /// does not have a valid ASCII tag name.
@@ -432,5 +488,48 @@ mod tests {
         let overlong_entity = "&verylongnotanentity;xyz";
         let cut = truncate_html(overlong_entity, 10);
         assert_eq!(cut, "&verylong…");
+    }
+
+    #[test]
+    fn sanitize_and_format_hashtags_replaces_spaces_and_hyphens_and_dedupes() {
+        assert_eq!(
+            sanitize_hashtag("Blue Archive").as_deref(),
+            Some("Blue_Archive")
+        );
+        assert_eq!(sanitize_hashtag("R-18").as_deref(), Some("R_18"));
+        assert_eq!(
+            sanitize_hashtag("  ##Foo - Bar\u{3000}Baz—Qux__ ").as_deref(),
+            Some("Foo_Bar_Baz_Qux")
+        );
+        // Non-hyphen punctuation stays untouched.
+        assert_eq!(
+            sanitize_hashtag("Fate/Grand Order").as_deref(),
+            Some("Fate/Grand_Order")
+        );
+        assert_eq!(
+            sanitize_hashtag("hoshino_(blue_archive)").as_deref(),
+            Some("hoshino_(blue_archive)")
+        );
+        for empty in ["", "   ", "###", "---", " _ - _ "] {
+            assert_eq!(sanitize_hashtag(empty), None, "{empty:?}");
+        }
+
+        assert_eq!(
+            format_hashtags(
+                [
+                    "AI",
+                    "Blue Archive",
+                    "blue_archive",
+                    "R-18",
+                    "ai",
+                    "---",
+                    "solo"
+                ],
+                None
+            ),
+            "#AI #Blue_Archive #R_18 #solo"
+        );
+        assert_eq!(format_hashtags(["a", "b", "c"], Some(2)), "#a #b");
+        assert_eq!(format_hashtags(["a", "b"], Some(0)), "");
     }
 }

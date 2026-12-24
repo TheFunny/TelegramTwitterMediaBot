@@ -8,7 +8,6 @@ pub mod moebooru;
 use crate::media::{Media, MediaSource};
 use crate::site::{FetchError, Fetched, PostMeta};
 use html_escape::{encode_double_quoted_attribute, encode_text};
-use std::collections::HashSet;
 
 /// Descriptive User-Agent required by Danbooru and good practice across all
 /// booru APIs (generic UAs like bare `Mozilla/5.0` are routinely throttled or
@@ -277,29 +276,17 @@ impl BooruTags {
     }
 
     /// Formats up to [`MAX_CAPTION_TAGS`] deduplicated `#tag` tokens ordered
-    /// by relevance: copyright → character → artist → general.
+    /// by relevance: copyright → character → artist → general, with whitespace
+    /// and hyphens normalized to `_` so Telegram does not split hashtags.
     pub(super) fn format_hashtags(&self) -> String {
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(MAX_CAPTION_TAGS);
-        for tag in self
-            .copyright
-            .iter()
-            .chain(self.character.iter())
-            .chain(self.artist.iter())
-            .chain(self.general.iter())
-        {
-            let cleaned = tag.trim();
-            if cleaned.is_empty() {
-                continue;
-            }
-            if seen.insert(cleaned.to_ascii_lowercase()) {
-                out.push(format!("#{cleaned}"));
-                if out.len() >= MAX_CAPTION_TAGS {
-                    break;
-                }
-            }
-        }
-        out.join(" ")
+        crate::site::format_hashtags(
+            self.copyright
+                .iter()
+                .chain(self.character.iter())
+                .chain(self.artist.iter())
+                .chain(self.general.iter()),
+            Some(MAX_CAPTION_TAGS),
+        )
     }
 }
 
@@ -532,10 +519,12 @@ mod tests {
         // Multiple artists omit author_url so we never link to an invalid combined tag.
         let multi = BooruTags {
             artist: vec!["a_1".into(), "b_2".into()],
+            general: vec!["r-18".into(), "t-shirt".into(), "R_18".into()],
             ..Default::default()
         };
         assert_eq!(multi.author_display(), "a 1, b 2");
         assert_eq!(multi.author_url("https://yande.re/post?tags="), "");
+        assert_eq!(multi.format_hashtags(), "#a_1 #b_2 #r_18 #t_shirt");
     }
 
     #[tokio::test]
