@@ -216,6 +216,7 @@ admin:
 fetch_error:
   not_found: "Post not found (deleted, private or unavailable)."
   sensitive: "This post's media is withheld (age-restricted). The bot owner must set TWITTER_AUTH_TOKEN to fetch it."
+  restricted: "This %{site} post is restricted (banned or requires a higher-tier account)."
   blocked: "The source site refused the request (risk control). Try again later."
   disabled: "%{site} support is disabled on this bot."
   unavailable: "The source site is unavailable right now (tried 3 times). Try again later."

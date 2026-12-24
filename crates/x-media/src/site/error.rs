@@ -32,6 +32,10 @@ pub enum FetchError {
     /// age-restricted tweets come back as an empty `{}` from syndication).
     #[error("content withheld (sensitive)")]
     Sensitive,
+    /// The post exists on the source site but its media is restricted
+    /// (e.g. a banned or Gold-only Danbooru post whose `file_url` is omitted).
+    #[error("{site} post is restricted")]
+    Restricted { site: &'static str },
     /// A download exceeded the caller's size cap (see
     /// [`super::download_media_limited`]).
     #[error("media too large")]

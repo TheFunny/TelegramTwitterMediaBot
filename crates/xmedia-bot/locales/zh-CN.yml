@@ -215,6 +215,7 @@ admin:
 fetch_error:
   not_found: "未找到该帖子（可能已删除、设为私密或不可访问）。"
   sensitive: "该帖子的媒体内容受限（年龄限制），需由机器人管理员配置 TWITTER_AUTH_TOKEN 才能获取。"
+  restricted: "该 %{site} 帖子受限（已封禁或需要更高等级账号才能访问）。"
   blocked: "源站拒绝了请求（触发风控），请稍后再试。"
   disabled: "本机器人未启用 %{site} 支持。"
   unavailable: "源站当前不可用（已重试 3 次），请稍后再试。"

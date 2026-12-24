@@ -215,6 +215,7 @@ admin:
 fetch_error:
   not_found: "找不到該貼文（可能已刪除、設為私密或無法存取）。"
   sensitive: "此貼文的媒體內容受限（年齡限制），需由機器人管理員設定 TWITTER_AUTH_TOKEN 才能擷取。"
+  restricted: "此 %{site} 貼文受限（已封禁或需要更高等級帳號才能存取）。"
   blocked: "來源站點拒絕了請求（觸發風控），請稍後再試。"
   disabled: "本機器人未啟用 %{site} 支援。"
   unavailable: "來源站點目前無法使用（已重試 3 次），請稍後再試。"

@@ -401,9 +401,10 @@ pub(crate) async fn url_media_job(ctx: &AppContext<'_>, job: UrlJob) {
 fn fetch_error_log_level(err: &x_media::site::FetchError) -> log::Level {
     use x_media::site::FetchError;
     match err {
-        FetchError::NotFound | FetchError::Sensitive | FetchError::Disabled { .. } => {
-            log::Level::Info
-        }
+        FetchError::NotFound
+        | FetchError::Sensitive
+        | FetchError::Restricted { .. }
+        | FetchError::Disabled { .. } => log::Level::Info,
         FetchError::RateLimited { .. }
         | FetchError::RiskControl { .. }
         | FetchError::Transient(_)
@@ -425,6 +426,9 @@ fn fetch_error_message(locale: Locale, err: &x_media::site::FetchError) -> Strin
     match err {
         FetchError::NotFound => crate::tr!(locale, "fetch_error.not_found"),
         FetchError::Sensitive => crate::tr!(locale, "fetch_error.sensitive"),
+        FetchError::Restricted { site } => {
+            crate::tr!(locale, "fetch_error.restricted", site = site_title(site))
+        }
         FetchError::Blocked => crate::tr!(locale, "fetch_error.blocked"),
         FetchError::Disabled { site } => {
             crate::tr!(locale, "fetch_error.disabled", site = site_title(site))
@@ -440,9 +444,12 @@ fn fetch_error_message(locale: Locale, err: &x_media::site::FetchError) -> Strin
     }
 }
 
-/// Site ids are lowercase ASCII (`pixiv`); user-facing text capitalizes the
-/// first letter.
+/// Site ids are lowercase ASCII (`pixiv`, `yandere`); user-facing text
+/// formats proper display names.
 fn site_title(site: &str) -> String {
+    if site == "yandere" {
+        return "Yande.re".to_string();
+    }
     let mut chars = site.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
@@ -1149,6 +1156,16 @@ mod tests {
         );
         let sensitive = fetch_error_message(Locale::En, &FetchError::Sensitive);
         assert!(sensitive.contains("TWITTER_AUTH_TOKEN"), "{sensitive}");
+        let restricted =
+            fetch_error_message(Locale::En, &FetchError::Restricted { site: "danbooru" });
+        assert!(
+            restricted.contains("Danbooru") && restricted.contains("restricted"),
+            "{restricted}"
+        );
+        assert_eq!(
+            fetch_error_message(Locale::En, &FetchError::Disabled { site: "yandere" }),
+            "Yande.re support is disabled on this bot."
+        );
         let blocked = fetch_error_message(Locale::En, &FetchError::Blocked);
         assert!(blocked.contains("refused"), "{blocked}");
         for transient in [
@@ -1225,6 +1242,10 @@ mod tests {
         );
         assert_eq!(
             fetch_error_log_level(&FetchError::Sensitive),
+            log::Level::Info
+        );
+        assert_eq!(
+            fetch_error_log_level(&FetchError::Restricted { site: "danbooru" }),
             log::Level::Info
         );
         assert_eq!(
