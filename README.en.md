@@ -118,6 +118,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `/remove_forward_channel [name\|all]` | Remove a forward target (omit name when only one is set; `all` removes every target) |
 | `/set_route [rule] [target\|-]` | View or set auto-routing rules (`default`/`nsfw`/`site:<site>`, priority: NSFW > site > default; `-` clears a rule) |
 | `/original_file [off\|attach\|replace]` | View or set default lossless original image file forwarding mode (`off`, `attach` preview + originals, `replace` originals only) |
+| `/max_pages [1-100\|off]` | View or set the per-post page cap (prevents multi-page spam/flooding; append `#p1-4`, `#p2,5-`, etc. after any link to pick specific pages) |
 | `/edit_before_forward` | Toggle edit-before-forward: opens a live status card to edit/restore caption, apply paginated templates, switch targets, toggle spoiler/silent/3-state original file mode, then Confirm or Skip |
 | `/set_template <name>` | Reply to a message containing `[]` to save a template (`[]` is replaced with the post URL) |
 | `/remove_template <name>` | Delete a saved template |
