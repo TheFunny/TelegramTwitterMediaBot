@@ -54,6 +54,11 @@ pub(crate) enum Command {
         parse_with = parse_single_arg
     )]
     OriginalFile(String),
+    #[command(
+        description = "Set max pages per post (1-100 or off)",
+        parse_with = parse_single_arg
+    )]
+    MaxPages(String),
     #[command(description = "Toggle edit-before-forward")]
     EditBeforeForward,
     #[command(
@@ -151,6 +156,7 @@ pub(crate) fn localized_bot_commands(locale: Locale) -> Vec<BotCommand> {
             "original_file",
             crate::tr!(locale, "commands.original_file"),
         ),
+        BotCommand::new("max_pages", crate::tr!(locale, "commands.max_pages")),
         BotCommand::new(
             "edit_before_forward",
             crate::tr!(locale, "commands.edit_before_forward"),
@@ -231,6 +237,7 @@ pub(crate) async fn execute_command(
         }
         Command::SetRoute(arg) => config::handle_set_route(ctx, message, arg, locale).await,
         Command::OriginalFile(arg) => config::handle_original_file(ctx, message, arg, locale).await,
+        Command::MaxPages(arg) => config::handle_max_pages(ctx, message, arg, locale).await,
         Command::EditBeforeForward => {
             config::handle_edit_before_forward(ctx, message, locale).await
         }
@@ -302,6 +309,7 @@ async fn handle_start(
             &pending.url,
             Some(pending.cache_key.clone()),
             cached,
+            pending.pages.as_ref(),
             PostSend::Suppressed,
             user_lang,
         )
@@ -314,10 +322,14 @@ async fn handle_start(
             .await
             .is_some()
         {
+            let switch_query = match &pending.pages {
+                Some(sel) => format!("{} {}", pending.url, sel.display()),
+                None => pending.url,
+            };
             let markup =
                 InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::switch_inline_query(
                     crate::tr!(locale, "inline.cache_ready_button"),
-                    pending.url,
+                    switch_query,
                 )]]);
             let _ = ctx
                 .sender
@@ -710,6 +722,18 @@ mod tests {
                 "/original_file attach",
                 |c| matches!(c, Command::OriginalFile(a) if a == "attach"),
             ),
+            (
+                "/max_pages",
+                |c| matches!(c, Command::MaxPages(a) if a.is_empty()),
+            ),
+            (
+                "/max_pages 10",
+                |c| matches!(c, Command::MaxPages(a) if a == "10"),
+            ),
+            (
+                "/max_pages off",
+                |c| matches!(c, Command::MaxPages(a) if a == "off"),
+            ),
             ("/bot_dict", |c| matches!(c, Command::BotDict)),
             ("/status", |c| matches!(c, Command::Status)),
             ("/recheck_pixiv", |c| matches!(c, Command::RecheckPixiv)),
@@ -840,7 +864,7 @@ mod tests {
         let ctx = stores.ctx(&sender);
         let param = ctx
             .inline_cache_tokens
-            .issue(5, "https://x.com/u/status/1", "twitter:1");
+            .issue(5, "https://x.com/u/status/1", "twitter:1", None);
 
         // Another user cannot consume user 5's token.
         let wrong_user_msg = MessageBuilder::private(99, &format!("/start {param}"))

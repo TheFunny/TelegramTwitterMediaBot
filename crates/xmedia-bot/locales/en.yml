@@ -17,6 +17,7 @@ commands:
   remove_forward_channel: "Remove a forward target (optional name or 'all')"
   set_route: "Configure auto-routing rules (default/nsfw/site)"
   original_file: "Set original image file forwarding mode (off/attach/replace)"
+  max_pages: "Set max pages per post (1-100 or off)"
   edit_before_forward: "Toggle edit-before-forward"
   set_template: "Reply with [] to save as template"
   remove_template: "Remove a saved template"
@@ -47,6 +48,7 @@ help:
       /remove_forward_channel [name|all]
       /set_route [default|nsfw|site:<site>] <target|->
       /original_file [off|attach|replace]
+      /max_pages [1-100|off] — cap pages sent per post (append #p1-4 after a link to pick pages)
       /set_template <name> — reply to a message containing [] to save it
       /remove_template <name> — see /settings for saved names
       /set_format <site> <format> — '-' restores the built-in format
@@ -79,6 +81,8 @@ settings:
   routes_header: "Auto-routing:"
   edit_before_forward: "Edit before forward: %{state}"
   original_file_mode: "Original image files: %{mode}"
+  max_pages_unlimited: "Max pages per post: unlimited"
+  max_pages_set: "Max pages per post: %{limit}"
   state_on: "on"
   state_off: "off"
   language_auto: "Language: auto (fallback: %{default})"
@@ -148,6 +152,21 @@ original_file:
     Use /original_file <off|attach|replace>.
   updated: "Original image file mode set to %{mode}."
   unknown: "Unknown mode '%{input}'. Use off, attach, or replace."
+
+max_pages:
+  current_unlimited: |-
+    Current max pages per post: unlimited.
+    Use /max_pages <1-100> to set a cap, or append #p1-4 after a link to pick pages.
+  current_set: |-
+    Current max pages per post: %{limit}.
+    Use /max_pages <1-100> to change, or /max_pages off to remove the cap.
+  updated: "Max pages per post set to %{limit}."
+  disabled: "Max pages cap disabled (all pages will be sent)."
+  invalid: "Invalid value '%{input}'. Use a number between %{min} and %{max}, or 'off'."
+
+pages:
+  out_of_range: "This post has %{total} page(s); none of the selected pages are in range."
+  truncated: "Showing pages 1–%{shown} of %{total} (chat limit). Send the link with %{hint} to fetch more."
 
 edit_before_forward:
   need_channel: "Set a forward channel first with /set_forward_channel."

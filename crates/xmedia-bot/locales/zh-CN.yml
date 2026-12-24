@@ -16,6 +16,7 @@ commands:
   remove_forward_channel: "移除转发目标（可选指定名称或 all）"
   set_route: "配置自动路由规则（default/nsfw/站点）"
   original_file: "设置原图文件转发模式（off/attach/replace）"
+  max_pages: "设置单帖最大发送页数（1-100 或 off）"
   edit_before_forward: "开关转发前编辑说明"
   set_template: "回复含 [] 的消息保存为模板"
   remove_template: "删除已保存的模板"
@@ -46,6 +47,7 @@ help:
       /remove_forward_channel [名称|all]
       /set_route [default|nsfw|site:<站点>] <目标名|->
       /original_file [off|attach|replace]
+      /max_pages [1-100|off] — 限制单帖发送页数（链接后加 #p1-4 可手动选页）
       /set_template <名称> — 回复一条包含 [] 的消息即可保存为模板
       /remove_template <名称> — 可通过 /settings 查看已保存的模板名
       /set_format <站点> <格式> — 传入 '-' 恢复内置格式
@@ -78,6 +80,8 @@ settings:
   routes_header: "自动路由："
   edit_before_forward: "转发前编辑：%{state}"
   original_file_mode: "原图文件模式：%{mode}"
+  max_pages_unlimited: "单帖最大页数：不限制"
+  max_pages_set: "单帖最大页数：%{limit} 页"
   state_on: "开启"
   state_off: "关闭"
   language_auto: "语言：自动检测（默认回退：%{default}）"
@@ -147,6 +151,21 @@ original_file:
     使用 /original_file <off|attach|replace> 切换。
   updated: "原图文件转发模式已切换为：%{mode}。"
   unknown: "未知模式 '%{input}'。可选：off、attach、replace。"
+
+max_pages:
+  current_unlimited: |-
+    当前单帖最大页数上限：不限制。
+    使用 /max_pages <1-100> 设置上限，或在链接后加 #p1-4 手动选页。
+  current_set: |-
+    当前单帖最大页数上限：%{limit} 页。
+    使用 /max_pages <1-100> 修改，或 /max_pages off 取消上限。
+  updated: "已将单帖最大页数上限设为 %{limit} 页。"
+  disabled: "已取消单帖最大页数上限（将发送全部页面）。"
+  invalid: "无效参数 '%{input}'。请输入 %{min}–%{max} 之间的数字，或输入 off。"
+
+pages:
+  out_of_range: "该帖子共 %{total} 页，所选页码超出范围。"
+  truncated: "已按上限发送第 1–%{shown} 页（共 %{total} 页），在链接后加 %{hint} 可获取后续页面。"
 
 edit_before_forward:
   need_channel: "请先通过 /set_forward_channel 设置转发频道。"

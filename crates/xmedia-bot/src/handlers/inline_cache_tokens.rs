@@ -7,6 +7,7 @@
 //! requesting `user_id`, expire after [`INLINE_CACHE_TOKEN_TTL`], and are
 //! consumed once on `/start`.
 
+use super::page_select::PageSelection;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ const MAX_PENDING_TOKENS: usize = 1000;
 pub(crate) struct PendingInlineCache {
     pub url: String,
     pub cache_key: String,
+    pub pages: Option<PageSelection>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +35,7 @@ struct StoredToken {
     user_id: u64,
     url: String,
     cache_key: String,
+    pages: Option<PageSelection>,
     created_at: Instant,
 }
 
@@ -42,14 +45,21 @@ struct TokenMap {
 }
 
 impl TokenMap {
-    fn issue_at(&mut self, user_id: u64, url: &str, cache_key: &str, now: Instant) -> String {
+    fn issue_at(
+        &mut self,
+        user_id: u64,
+        url: &str,
+        cache_key: &str,
+        pages: Option<PageSelection>,
+        now: Instant,
+    ) -> String {
         self.prune_expired_at(now, INLINE_CACHE_TOKEN_TTL);
-        // Reuse an existing live token for the same user + post so repeated
-        // inline queries do not accumulate duplicate entries.
+        // Reuse an existing live token for the same user + post + page slice so
+        // repeated inline queries do not accumulate duplicate entries.
         if let Some((token, entry)) = self
             .entries
             .iter_mut()
-            .find(|(_, e)| e.user_id == user_id && e.cache_key == cache_key)
+            .find(|(_, e)| e.user_id == user_id && e.cache_key == cache_key && e.pages == pages)
         {
             entry.url = url.to_string();
             entry.created_at = now;
@@ -78,6 +88,7 @@ impl TokenMap {
                 user_id,
                 url: url.to_string(),
                 cache_key: cache_key.to_string(),
+                pages,
                 created_at: now,
             },
         );
@@ -103,6 +114,7 @@ impl TokenMap {
         Some(PendingInlineCache {
             url: entry.url,
             cache_key: entry.cache_key,
+            pages: entry.pages,
         })
     }
 
@@ -127,11 +139,17 @@ impl InlineCacheTokens {
     }
 
     /// Issues (or refreshes) a `cache_<hex>` Telegram `start_parameter` for
-    /// `(user_id, cache_key)`.
-    pub(crate) fn issue(&self, user_id: u64, url: &str, cache_key: &str) -> String {
+    /// `(user_id, cache_key, pages)`.
+    pub(crate) fn issue(
+        &self,
+        user_id: u64,
+        url: &str,
+        cache_key: &str,
+        pages: Option<PageSelection>,
+    ) -> String {
         self.inner
             .lock()
-            .issue_at(user_id, url, cache_key, Instant::now())
+            .issue_at(user_id, url, cache_key, pages, Instant::now())
     }
 
     /// Consumes a `cache_<hex>` parameter if it exists, has not expired, and
@@ -164,7 +182,7 @@ mod tests {
         let mut map = TokenMap::default();
         let t0 = Instant::now();
 
-        let param = map.issue_at(5, "https://www.pixiv.net/artworks/1", "pixiv:1", t0);
+        let param = map.issue_at(5, "https://www.pixiv.net/artworks/1", "pixiv:1", None, t0);
         assert!(param.starts_with(INLINE_CACHE_PREFIX));
         assert!(param.len() <= 64);
         assert!(
@@ -178,6 +196,7 @@ mod tests {
             5,
             "https://www.pixiv.net/en/artworks/1",
             "pixiv:1",
+            None,
             t0 + Duration::from_secs(5),
         );
         assert_eq!(param2, param);
@@ -208,7 +227,7 @@ mod tests {
         );
 
         // Expired token cannot be consumed and is evicted.
-        let expiring = map.issue_at(5, "https://www.pixiv.net/artworks/2", "pixiv:2", t0);
+        let expiring = map.issue_at(5, "https://www.pixiv.net/artworks/2", "pixiv:2", None, t0);
         assert_eq!(
             map.consume_at(5, &expiring, t0 + INLINE_CACHE_TOKEN_TTL),
             None
@@ -225,6 +244,7 @@ mod tests {
                 i as u64,
                 &format!("https://www.pixiv.net/artworks/{i}"),
                 &format!("pixiv:{i}"),
+                None,
                 t0 + Duration::from_millis(i as u64),
             );
         }

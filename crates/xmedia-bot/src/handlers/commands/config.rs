@@ -154,6 +154,10 @@ fn settings_text(data: &ChatData, default_language: Locale, locale: Locale) -> S
         "settings.original_file_mode",
         mode = original_mode_label(locale, data.original_file_mode)
     ));
+    lines.push(match data.max_pages {
+        Some(limit) => crate::tr!(locale, "settings.max_pages_set", limit = limit),
+        None => crate::tr!(locale, "settings.max_pages_unlimited"),
+    });
     let mut formats: Vec<String> = data
         .message_format
         .iter()
@@ -961,6 +965,64 @@ pub(super) async fn handle_settings(
     .await
 }
 
+pub(super) async fn handle_max_pages(
+    ctx: &AppContext<'_>,
+    message: &Message,
+    arg: String,
+    locale: Locale,
+) -> Result<(), RequestError> {
+    use crate::handlers::page_select::{MAX_MAX_PAGES, MIN_MAX_PAGES};
+
+    let input = arg.trim();
+    if input.is_empty() {
+        let data = ctx.chat_store.get(message.chat.id.0).await;
+        let text = match data.max_pages {
+            Some(limit) => crate::tr!(locale, "max_pages.current_set", limit = limit),
+            None => crate::tr!(locale, "max_pages.current_unlimited"),
+        };
+        return reply_to_cmd(ctx, message, text).await;
+    }
+    if !require_chat_admin(ctx, message, locale).await? {
+        return Ok(());
+    }
+    let lower = input.to_ascii_lowercase();
+    let new_limit = if matches!(lower.as_str(), "off" | "none" | "unlimited" | "0" | "-") {
+        None
+    } else if let Ok(n) = input.parse::<u16>()
+        && (MIN_MAX_PAGES..=MAX_MAX_PAGES).contains(&n)
+    {
+        Some(n)
+    } else {
+        return reply_to_cmd(
+            ctx,
+            message,
+            crate::tr!(
+                locale,
+                "max_pages.invalid",
+                input = input,
+                min = MIN_MAX_PAGES,
+                max = MAX_MAX_PAGES
+            ),
+        )
+        .await;
+    };
+    let text = match ctx
+        .chat_store
+        .update(message.chat.id.0, |data| {
+            data.max_pages = new_limit;
+        })
+        .await
+    {
+        Ok((_, true)) => match new_limit {
+            Some(limit) => crate::tr!(locale, "max_pages.updated", limit = limit),
+            None => crate::tr!(locale, "max_pages.disabled"),
+        },
+        Ok((_, false)) => chat_state_save_error(locale),
+        Err(()) => chat_state_read_error(locale),
+    };
+    reply_to_cmd(ctx, message, text).await
+}
+
 pub(super) async fn handle_set_format(
     ctx: &AppContext<'_>,
     message: &Message,
@@ -1691,5 +1753,34 @@ mod tests {
         let data = stores.chat_store().get(1).await;
         assert_eq!(data.forward_targets.len(), 2);
         assert_eq!(data.routing.nsfw_target, None);
+    }
+
+    #[tokio::test]
+    async fn max_pages_command_validates_updates_and_resets() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let msg = message_from(5, "/max_pages");
+
+        execute_command(&ctx, &msg, Command::MaxPages(String::new()))
+            .await
+            .unwrap();
+        assert!(sender.messages().last().unwrap().contains("unlimited"));
+
+        execute_command(&ctx, &msg, Command::MaxPages("10".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.max_pages, Some(10));
+
+        execute_command(&ctx, &msg, Command::MaxPages("999".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.max_pages, Some(10));
+        assert!(sender.messages().last().unwrap().contains("Invalid"));
+
+        execute_command(&ctx, &msg, Command::MaxPages("off".into()))
+            .await
+            .unwrap();
+        assert_eq!(stores.chat_store().get(1).await.max_pages, None);
     }
 }

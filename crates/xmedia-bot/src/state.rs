@@ -134,6 +134,10 @@ pub struct ChatData {
     /// Chat-wide default for lossless original file forwarding.
     #[serde(default)]
     pub original_file_mode: OriginalFileMode,
+    /// Optional cap on how many pages/items are sent per multi-media post
+    /// (`None` = unlimited; explicit `#p...` selectors override this cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pages: Option<u16>,
     /// name -> HTML template containing "[]"
     pub template: HashMap<String, String>,
     /// site name (twitter/bsky/misskey/pixiv/bilibili) -> user-supplied caption format

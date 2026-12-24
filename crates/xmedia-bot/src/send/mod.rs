@@ -213,6 +213,16 @@ pub struct SendMeta {
     /// post-send / dead-letter messages.
     #[serde(default)]
     pub locale: Option<Locale>,
+    /// Original 0-based page indices aligned with the task's flattened media
+    /// items when sending a subset (`#p...` or `max_pages`), so
+    /// `cache_sent_task` merges new `file_id`s back into the full cached page
+    /// list without clobbering other pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_indices: Option<Vec<usize>>,
+    /// Set `(shown, total)` when this send was truncated by the chat's
+    /// `max_pages` cap so `post_send_actions` can reply with a separate notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_truncation: Option<(usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -320,6 +330,8 @@ pub(crate) struct Delivery {
     pub notify_chat_id: Option<i64>,
     pub notify_message_id: Option<i64>,
     pub locale: Option<Locale>,
+    pub selected_indices: Option<Vec<usize>>,
+    pub page_truncation: Option<(usize, usize)>,
 }
 
 impl Task {
@@ -333,7 +345,7 @@ impl Task {
         items: Vec<MediaItemPayload>,
         cache_data: Option<CachedPost>,
     ) -> Task {
-        let meta = SendMeta {
+        let mut meta = SendMeta {
             chat_id: delivery.chat_id,
             reply_to_message_id: delivery.reply_to_message_id,
             caption,
@@ -351,6 +363,8 @@ impl Task {
             notify_message_id: delivery.notify_message_id,
             cache_data,
             locale: delivery.locale,
+            selected_indices: delivery.selected_indices,
+            page_truncation: delivery.page_truncation,
         };
         if items.len() == 1 && matches!(items[0], MediaItemPayload::Animation { .. }) {
             Task::SendAnimation {
@@ -361,7 +375,7 @@ impl Task {
             // Telegram's sendMediaGroup only accepts photo/video/audio/document,
             // never animation; convert any animation inside a multi-item batch
             // to Video before ordering and chunking.
-            let items = items
+            let items: Vec<MediaItemPayload> = items
                 .into_iter()
                 .map(|item| match item {
                     MediaItemPayload::Animation { media, has_spoiler } => MediaItemPayload::Video {
@@ -373,11 +387,16 @@ impl Task {
                     other => other,
                 })
                 .collect();
+            // Keep `selected_indices` aligned 1-to-1 with the photo-first order
+            // so `cache_sent_task` merges each sent file_id into its true page.
+            let (ordered, aligned_indices) =
+                photos_first_with_indices(items, meta.selected_indices.take());
+            meta.selected_indices = aligned_indices;
             Task::SendMediaSequence {
                 meta,
                 // Photos first so a mixed photo+video group starts with a photo
                 // (Telegram's sendMediaGroup rule); order within each kind is kept.
-                media_batches: chunk_media_items(photos_first(items)),
+                media_batches: chunk_media_items(ordered),
                 // A fresh delivery: nothing of this payload has been sent.
                 batch_index: 0,
                 sent_message_ids: vec![],
@@ -412,6 +431,8 @@ impl Task {
             notify_chat_id: meta.notify_chat_id,
             notify_message_id: meta.notify_message_id,
             locale: meta.locale,
+            selected_indices: meta.selected_indices.clone(),
+            page_truncation: meta.page_truncation,
         })
     }
 
@@ -672,6 +693,27 @@ pub fn photos_first(mut items: Vec<MediaItemPayload>) -> Vec<MediaItemPayload> {
         | MediaItemPayload::Document { .. } => 1,
     });
     items
+}
+
+fn photos_first_with_indices(
+    items: Vec<MediaItemPayload>,
+    indices: Option<Vec<usize>>,
+) -> (Vec<MediaItemPayload>, Option<Vec<usize>>) {
+    let Some(indices) = indices else {
+        return (photos_first(items), None);
+    };
+    if indices.len() != items.len() {
+        return (photos_first(items), Some(indices));
+    }
+    let mut pairs: Vec<(usize, MediaItemPayload)> = indices.into_iter().zip(items).collect();
+    pairs.sort_by_key(|(_, item)| match item {
+        MediaItemPayload::Photo { .. } => 0,
+        MediaItemPayload::Video { .. }
+        | MediaItemPayload::Animation { .. }
+        | MediaItemPayload::Document { .. } => 1,
+    });
+    let (ordered_indices, ordered_items): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    (ordered_items, Some(ordered_indices))
 }
 
 /// Exponential backoff with jitter, capped at 30s.

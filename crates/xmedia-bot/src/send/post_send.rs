@@ -20,25 +20,73 @@ use crate::state::{
 use std::sync::Arc;
 use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId};
 
-/// Persists a successful send under the post's cache key. Skips a send that was
-/// served from the cache — its entry already holds the file ids the next repeat
-/// wants — *unless* the entry was degraded (no file ids left, see
-/// `invalidate_cache`): then the ids this send just produced are written back,
-/// which is what returns a degraded entry to the fast path instead of leaving
-/// it to re-upload the media on every repeat.
+/// Persists a successful send under the post's cache key.
+///
+/// - For **partial sends** (`meta.selected_indices = Some(indices)`), merges
+///   each newly obtained `file_id` into the full page list at its original
+///   index (reloading the latest cached entry first so concurrent partial
+///   sends do not clobber each other).
+/// - For **full sends**, writes when the entry was fresh or had any degraded
+///   slot missing a `file_id`, leaving fully healthy cached entries untouched.
 pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Vec<CachedMedia>) {
     let Some(cache_data) = task.cache_data() else {
         return;
     };
-    if cache_data.has_file_ids() || media.is_empty() {
+    if media.is_empty() {
+        return;
+    }
+    let Some(key) = x_media::site::cache_key(&cache_data.url) else {
+        return;
+    };
+    if let Some(indices) = task.send_meta().and_then(|m| m.selected_indices.as_deref()) {
+        let existing = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
+        let existed = existing.is_some();
+        let mut post = match existing {
+            Some(current) if current.media.len() == cache_data.media.len() => current,
+            _ => cache_data.clone(),
+        };
+        let mut changed = !existed;
+        if indices.len() == media.len() {
+            for (&orig_idx, item) in indices.iter().zip(media) {
+                if orig_idx < post.media.len()
+                    && post.media[orig_idx].is_degraded()
+                    && item.has_file_id()
+                {
+                    post.media[orig_idx] = item;
+                    changed = true;
+                }
+            }
+        } else {
+            for item in media {
+                if !item.has_file_id() || item.url.is_empty() {
+                    continue;
+                }
+                if let Some(&orig_idx) = indices.iter().find(|&&i| {
+                    post.media
+                        .get(i)
+                        .is_some_and(|slot| slot.is_degraded() && slot.url == item.url)
+                }) {
+                    post.media[orig_idx] = item;
+                    changed = true;
+                }
+            }
+        }
+        if changed && !post.media.is_empty() {
+            ctx.link_cache.put_post(&key, &post).await;
+            log::debug!("merged partial cache send for [key={key}]");
+        }
+        return;
+    }
+
+    let already_complete =
+        !cache_data.media.is_empty() && cache_data.media.iter().all(CachedMedia::has_file_id);
+    if already_complete {
         return;
     }
     let mut post = cache_data.clone();
     post.media = media;
-    if let Some(key) = x_media::site::cache_key(&post.url) {
-        ctx.link_cache.put_post(&key, &post).await;
-        log::debug!("cached send for [key={key}]");
-    }
+    ctx.link_cache.put_post(&key, &post).await;
+    log::debug!("cached send for [key={key}]");
 }
 
 /// Persists a lone animation send under the post's cache key.
@@ -103,6 +151,28 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
     let Some(mut entry) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await else {
         return;
     };
+    if let Some(indices) = task.send_meta().and_then(|m| m.selected_indices.as_deref()) {
+        let selected_has_ids = indices
+            .iter()
+            .any(|&i| entry.media.get(i).is_some_and(CachedMedia::has_file_id));
+        let selected_degradable = selected_has_ids
+            && indices
+                .iter()
+                .all(|&i| entry.media.get(i).is_some_and(|m| !m.url.is_empty()));
+        if !selected_degradable {
+            log::debug!("removing stale link cache entry for [key={key}]");
+            ctx.link_cache.remove(&key).await;
+            return;
+        }
+        log::debug!("degrading failed page slice in link cache for [key={key}]");
+        for &i in indices {
+            if let Some(media) = entry.media.get_mut(i) {
+                media.file_id.clear();
+            }
+        }
+        ctx.link_cache.put_post(&key, &entry).await;
+        return;
+    }
     if !entry.is_degradable() {
         log::debug!("removing stale link cache entry for [key={key}]");
         ctx.link_cache.remove(&key).await;
@@ -777,6 +847,19 @@ pub(crate) async fn post_send_actions(ctx: &AppContext<'_>, task: &Task, outcome
     let notify_chat_id = meta.notify_chat_id;
     let notify_message_id = meta.notify_message_id;
     let locale = resolve_background_locale(ctx, Some(chat_id), meta.locale).await;
+
+    if let Some((shown, total)) = meta.page_truncation {
+        let hint = crate::handlers::page_select::next_page_hint(shown, total);
+        let notice = crate::tr!(
+            locale,
+            "pages.truncated",
+            shown = shown,
+            total = total,
+            hint = hint
+        );
+        let _ =
+            crate::handlers::reply(ctx.sender, chat_id, MessageId(reply_to as i32), notice).await;
+    }
 
     if edit_before_forward {
         let chat_data = ctx.chat_store.get(chat_id).await;
@@ -1867,5 +1950,140 @@ mod tests {
                     } if id == "AgAC-p1"
                 )
         ));
+    }
+
+    #[tokio::test]
+    async fn partial_cache_merge_preserves_full_page_list_and_merges_file_ids_by_index() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        // 4-page Pixiv post with degraded placeholders (fresh fetch, Strategy A).
+        let mut full = cached_photo();
+        full.url = "https://www.pixiv.net/artworks/777".into();
+        full.media = (0..4)
+            .map(|i| {
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "",
+                    format!("https://i.pximg.net/img-original/777_p{i}.png"),
+                )
+            })
+            .collect();
+
+        // First partial send: pages 1-2 (indices 0, 1).
+        let mut meta1 = default_meta("cap");
+        meta1.source_url = full.url.clone();
+        meta1.cache_data = Some(full.clone());
+        meta1.selected_indices = Some(vec![0, 1]);
+        let task1 = Task::SendMediaSequence {
+            meta: meta1,
+            media_batches: vec![vec![
+                photo_item("https://i.pximg.net/img-original/777_p0.png", false, false),
+                photo_item("https://i.pximg.net/img-original/777_p1.png", false, false),
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        cache_sent_task(
+            &ctx,
+            &task1,
+            vec![
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "fid-0",
+                    "https://i.pximg.net/img-original/777_p0.png",
+                ),
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "fid-1",
+                    "https://i.pximg.net/img-original/777_p1.png",
+                ),
+            ],
+        )
+        .await;
+
+        let after1 = stores
+            .link_cache()
+            .get("pixiv:777", Duration::from_secs(3600))
+            .await
+            .expect("full 4-page entry must be persisted");
+        assert_eq!(after1.media.len(), 4);
+        assert_eq!(after1.media[0].file_id, "fid-0");
+        assert_eq!(after1.media[1].file_id, "fid-1");
+        assert!(after1.media[2].is_degraded());
+        assert!(after1.media[3].is_degraded());
+
+        // Second partial send: pages 3-4 (indices 2, 3) merges into existing entry.
+        let mut meta2 = default_meta("cap");
+        meta2.source_url = full.url.clone();
+        meta2.cache_data = Some(after1);
+        meta2.selected_indices = Some(vec![2, 3]);
+        let task2 = Task::SendMediaSequence {
+            meta: meta2,
+            media_batches: vec![vec![
+                photo_item("https://i.pximg.net/img-original/777_p2.png", false, false),
+                photo_item("https://i.pximg.net/img-original/777_p3.png", false, false),
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        cache_sent_task(
+            &ctx,
+            &task2,
+            vec![
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "fid-2",
+                    "https://i.pximg.net/img-original/777_p2.png",
+                ),
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "fid-3",
+                    "https://i.pximg.net/img-original/777_p3.png",
+                ),
+            ],
+        )
+        .await;
+
+        let after2 = stores
+            .link_cache()
+            .get("pixiv:777", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = after2.media.iter().map(|m| m.file_id.as_str()).collect();
+        assert_eq!(ids, vec!["fid-0", "fid-1", "fid-2", "fid-3"]);
+
+        // Separate truncation notice reply in post_send_actions.
+        let notice_sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let notice_ctx = stores.ctx(&notice_sender);
+        let mut trunc_meta = default_meta("cap");
+        trunc_meta.page_truncation = Some((10, 32));
+        let trunc_task = Task::SendMediaSequence {
+            meta: trunc_meta,
+            media_batches: vec![],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        post_send_actions(
+            &notice_ctx,
+            &trunc_task,
+            SendOutcome {
+                message_ids: vec![10],
+                ..SendOutcome::default()
+            },
+        )
+        .await;
+        assert_eq!(notice_sender.messages().len(), 1);
+        assert!(
+            notice_sender.messages()[0].contains("1–10")
+                && notice_sender.messages()[0].contains("32")
+                && notice_sender.messages()[0].contains("#p11-20"),
+            "{:?}",
+            notice_sender.messages()
+        );
     }
 }

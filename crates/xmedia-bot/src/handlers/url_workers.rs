@@ -5,6 +5,7 @@
 //! concurrency: this is where a link handed over by `handlers::mod` actually
 //! reaches the pipeline.
 
+use super::page_select::PageSelection;
 use super::urls::url_media_job;
 use crate::ctx::CONTEXT;
 use crate::link_cache::CachedPost;
@@ -21,6 +22,7 @@ pub(crate) struct UrlJob {
     pub url: String,
     pub cache_key: String,
     pub cached: Option<CachedPost>,
+    pub pages: Option<PageSelection>,
     pub user_lang: Option<String>,
 }
 
@@ -174,6 +176,7 @@ mod tests {
             url: url.to_string(),
             cache_key: format!("twitter:{url}"),
             cached: None,
+            pages: None,
             user_lang: None,
         }
     }

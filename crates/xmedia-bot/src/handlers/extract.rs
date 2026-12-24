@@ -1,19 +1,52 @@
 //! URL extraction and normalized deduplication from Telegram message entities
-//! (both text and caption).
+//! (both text and caption), preserving any trailing `#p...` page selector
+//! attached to each link.
 
+use super::page_select::{PageSelection, extract_following_selection, strip_url_page_fragment};
 use std::collections::HashSet;
 use teloxide::types::{Message, MessageEntityKind};
 
+/// One extracted supported link paired with its normalized cache key and
+/// optional `#p...` page selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExtractedUrl {
+    pub url: String,
+    pub cache_key: String,
+    pub pages: Option<PageSelection>,
+}
+
 /// Extracts URL and text-link entities (text + caption) that match a registered
-/// site, deduped in order and paired with their normalized cache key so callers
-/// never re-run site regexes to recover the key.
-pub(super) fn extract_supported_urls(message: &Message) -> Vec<(String, String)> {
-    let entities = message
-        .parse_entities()
-        .into_iter()
-        .flatten()
-        .chain(message.parse_caption_entities().into_iter().flatten());
-    dedupe_supported_urls(entities.filter_map(|entity| url_of(entity.kind(), entity.text())))
+/// site, deduped in order by `(cache_key, pages)` so two links to the same post
+/// with different `#p...` selections are both kept.
+pub(super) fn extract_supported_urls(message: &Message) -> Vec<ExtractedUrl> {
+    let mut raw = Vec::new();
+    collect_from_source(message.text(), message.parse_entities(), &mut raw);
+    collect_from_source(
+        message.caption(),
+        message.parse_caption_entities(),
+        &mut raw,
+    );
+    dedupe_supported_urls(raw)
+}
+
+fn collect_from_source(
+    source: Option<&str>,
+    entities: Option<Vec<teloxide::types::MessageEntityRef<'_>>>,
+    out: &mut Vec<(String, Option<PageSelection>)>,
+) {
+    let Some(entities) = entities else {
+        return;
+    };
+    for entity in entities {
+        let Some(raw_url) = url_of(entity.kind(), entity.text()) else {
+            continue;
+        };
+        let (clean_url, frag_sel) = strip_url_page_fragment(&raw_url);
+        let tail_sel = source
+            .and_then(|src| src.get(entity.end()..))
+            .and_then(extract_following_selection);
+        out.push((clean_url.to_string(), tail_sel.or(frag_sel)));
+    }
 }
 
 /// True when `message` carries at least one URL claimed by a registered site
@@ -25,7 +58,10 @@ pub(super) fn has_supported_url(message: &Message) -> bool {
         .flatten()
         .chain(message.parse_caption_entities().into_iter().flatten())
         .filter_map(|entity| url_of(entity.kind(), entity.text()))
-        .any(|url| x_media::site::cache_key(&url).is_some())
+        .any(|url| {
+            let (clean, _) = strip_url_page_fragment(&url);
+            x_media::site::cache_key(clean).is_some()
+        })
 }
 
 /// The URL an entity carries: a bare `Url` entity is its own text, a
@@ -39,20 +75,26 @@ fn url_of(kind: &MessageEntityKind, text: &str) -> Option<String> {
     }
 }
 
-/// Keeps the first occurrence of each supported link, in order, paired with its
-/// normalized cache key. Dedup is by the normalized post id so variant URLs of
-/// the same post (`/status/1` vs `/status/1/photo/1`, or a text link whose
-/// target equals a pasted URL) are sent once; URLs no site claims are dropped
-/// in the same pass.
-fn dedupe_supported_urls(urls: impl IntoIterator<Item = String>) -> Vec<(String, String)> {
+/// Keeps the first occurrence of each supported `(cache_key, pages)` pair in
+/// order. Variant URLs of the same post with the same selection collapse to one
+/// job, while distinct `#p...` slices of the same post are preserved.
+fn dedupe_supported_urls(
+    urls: impl IntoIterator<Item = (String, Option<PageSelection>)>,
+) -> Vec<ExtractedUrl> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for url in urls {
-        let Some(key) = x_media::site::cache_key(&url) else {
+    for (url, pages) in urls {
+        let (clean_url, frag_sel) = strip_url_page_fragment(&url);
+        let pages = pages.or(frag_sel);
+        let Some(cache_key) = x_media::site::cache_key(clean_url) else {
             continue;
         };
-        if seen.insert(key.clone()) {
-            out.push((url, key));
+        if seen.insert((cache_key.clone(), pages.clone())) {
+            out.push(ExtractedUrl {
+                url: clean_url.to_string(),
+                cache_key,
+                pages,
+            });
         }
     }
     out
@@ -93,32 +135,54 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_supported_urls_normalizes_and_filters() {
+    fn dedupe_supported_urls_normalizes_and_preserves_distinct_page_selections() {
+        let p1_4 = PageSelection::parse("#p1-4").unwrap();
+        let p5_8 = PageSelection::parse("#p5-8").unwrap();
         assert_eq!(
             dedupe_supported_urls([
-                "https://x.com/u/status/1".into(),
-                "https://x.com/u/status/1/photo/1".into(),
-                "https://x.com/u/status/1".into(),
+                ("https://x.com/u/status/1".into(), None),
+                ("https://x.com/u/status/1/photo/1".into(), None),
+                ("https://x.com/u/status/1".into(), None),
             ]),
-            vec![("https://x.com/u/status/1".into(), "twitter:1".into())]
+            vec![ExtractedUrl {
+                url: "https://x.com/u/status/1".into(),
+                cache_key: "twitter:1".into(),
+                pages: None,
+            }]
         );
         assert_eq!(
             dedupe_supported_urls([
-                "https://example.com/a".into(),
-                "https://x.com/a/status/1".into(),
-                "https://x.com/b/status/2".into(),
-                "https://example.com/b".into(),
+                (
+                    "https://www.pixiv.net/artworks/123".into(),
+                    Some(p1_4.clone())
+                ),
+                (
+                    "https://www.pixiv.net/en/artworks/123".into(),
+                    Some(p1_4.clone())
+                ),
+                (
+                    "https://www.pixiv.net/artworks/123".into(),
+                    Some(p5_8.clone())
+                ),
             ]),
             vec![
-                ("https://x.com/a/status/1".into(), "twitter:1".into()),
-                ("https://x.com/b/status/2".into(), "twitter:2".into()),
+                ExtractedUrl {
+                    url: "https://www.pixiv.net/artworks/123".into(),
+                    cache_key: "pixiv:123".into(),
+                    pages: Some(p1_4),
+                },
+                ExtractedUrl {
+                    url: "https://www.pixiv.net/artworks/123".into(),
+                    cache_key: "pixiv:123".into(),
+                    pages: Some(p5_8),
+                },
             ]
         );
-        assert!(dedupe_supported_urls(Vec::<String>::new()).is_empty());
+        assert!(dedupe_supported_urls(Vec::new()).is_empty());
     }
 
     #[test]
-    fn extracts_and_dedupes_from_message_text_caption_and_utf16_offsets() {
+    fn extracts_and_dedupes_from_message_text_caption_utf16_and_page_selectors() {
         use crate::ctx::test_support::MessageBuilder;
 
         // 1. UTF-16 offset handling: CJK (1 unit) + surrogate-pair emoji (2 units) + space (1 unit) = 4 units.
@@ -134,10 +198,42 @@ mod tests {
         assert!(has_supported_url(&msg));
         assert_eq!(
             extract_supported_urls(&msg),
-            vec![(first_url.to_string(), "twitter:1".to_string())]
+            vec![ExtractedUrl {
+                url: first_url.to_string(),
+                cache_key: "twitter:1".to_string(),
+                pages: None,
+            }]
         );
 
-        // 2. Caption entities (photo message with URL + TextLink) across multiple sites.
+        // 2. Trailing `#p1-4` and inline `#p5-6` fragment on Pixiv URLs.
+        let pixiv_text =
+            "https://www.pixiv.net/artworks/42 #p1-4\nhttps://www.pixiv.net/artworks/42#p5-6";
+        let u1 = "https://www.pixiv.net/artworks/42";
+        let u2 = "https://www.pixiv.net/artworks/42#p5-6";
+        let u2_off = "https://www.pixiv.net/artworks/42 #p1-4\n"
+            .encode_utf16()
+            .count();
+        let pixiv_msg = MessageBuilder::private(1, pixiv_text)
+            .url_entity(0, u1.encode_utf16().count())
+            .url_entity(u2_off, u2.encode_utf16().count())
+            .build();
+        assert_eq!(
+            extract_supported_urls(&pixiv_msg),
+            vec![
+                ExtractedUrl {
+                    url: u1.to_string(),
+                    cache_key: "pixiv:42".to_string(),
+                    pages: PageSelection::parse("#p1-4"),
+                },
+                ExtractedUrl {
+                    url: u1.to_string(),
+                    cache_key: "pixiv:42".to_string(),
+                    pages: PageSelection::parse("#p5-6"),
+                },
+            ]
+        );
+
+        // 3. Caption entities (photo message with URL + TextLink) across multiple sites.
         let caption_msg: Message = serde_json::from_value(serde_json::json!({
             "message_id": 10,
             "date": 0,
@@ -148,12 +244,12 @@ mod tests {
                 "width": 10,
                 "height": 10
             }],
-            "caption": "art https://www.pixiv.net/artworks/42 link",
+            "caption": "art https://www.pixiv.net/artworks/42 #p2 link",
             "caption_entities": [
                 { "type": "url", "offset": 4, "length": 33 },
                 {
                     "type": "text_link",
-                    "offset": 38,
+                    "offset": 42,
                     "length": 4,
                     "url": "https://t.bilibili.com/987654321"
                 }
@@ -164,18 +260,20 @@ mod tests {
         assert_eq!(
             extract_supported_urls(&caption_msg),
             vec![
-                (
-                    "https://www.pixiv.net/artworks/42".to_string(),
-                    "pixiv:42".to_string()
-                ),
-                (
-                    "https://t.bilibili.com/987654321".to_string(),
-                    "bilibili:987654321".to_string()
-                ),
+                ExtractedUrl {
+                    url: "https://www.pixiv.net/artworks/42".to_string(),
+                    cache_key: "pixiv:42".to_string(),
+                    pages: PageSelection::parse("#p2"),
+                },
+                ExtractedUrl {
+                    url: "https://t.bilibili.com/987654321".to_string(),
+                    cache_key: "bilibili:987654321".to_string(),
+                    pages: None,
+                },
             ]
         );
 
-        // 3. Unsupported link returns false / empty.
+        // 4. Unsupported link returns false / empty.
         let unsupported = MessageBuilder::private(1, "https://example.com/post")
             .url_entity(0, 24)
             .build();

@@ -3,6 +3,7 @@
 //! are served by Telegram's inline cache instead of re-fetching.
 
 use super::inline_debounce::{INLINE_CACHE_SECS, INLINE_DEBOUNCE};
+use super::page_select::{PageSelection, split_url_and_selection};
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, resolve_locale_from};
 use crate::link_cache::{CachedMediaKind, CachedPost};
@@ -35,9 +36,9 @@ async fn preflight_inline_query(
         return Ok(None);
     }
     let user_id = query.from.id.0;
-    let trimmed = query.query.trim();
-    let Some(key) = (!trimmed.is_empty())
-        .then(|| x_media::site::cache_key(trimmed))
+    let (url, pages) = split_url_and_selection(&query.query);
+    let Some(key) = (!url.is_empty())
+        .then(|| x_media::site::cache_key(url))
         .flatten()
     else {
         ctx.inline_debounce.cancel(user_id);
@@ -49,7 +50,7 @@ async fn preflight_inline_query(
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
         log::debug!("inline link cache hit for [key={key}] user={user_id}");
         ctx.inline_debounce.cancel(user_id);
-        if let Err(e) = answer_cached(ctx, query, &key, &cached).await {
+        if let Err(e) = answer_cached(ctx, query, &key, &cached, pages.as_ref()).await {
             log::error!(
                 "inline cached answer failed for [key={key}]: {}",
                 super::log_escape(&e.to_string())
@@ -110,6 +111,7 @@ async fn answer_cached(
     query: &InlineQuery,
     key: &str,
     cached: &CachedPost,
+    pages: Option<&PageSelection>,
 ) -> Result<bool, RequestError> {
     let uid = query.from.id.0 as i64;
     let chat_data = ctx.chat_store.get(uid).await;
@@ -122,17 +124,23 @@ async fn answer_cached(
     let format = chat_data.format_for(site);
     let caption =
         crate::send::render_cached_caption(cached, &format, ctx.config.caption_quote_text_chars);
-    let results = cached_inline_results(cached, &caption);
+    let results = cached_inline_results_selected(cached, &caption, pages);
     if results.is_empty() && !cached.media.is_empty() && x_media::site::is_enabled(&cached.url) {
-        return answer_cache_prompt(
-            ctx,
-            query.id.clone(),
-            query.from.id.0,
-            &cached.url,
-            key,
-            locale,
-        )
-        .await;
+        let selected_non_empty = pages
+            .map(|sel| !sel.resolve(cached.media.len()).is_empty())
+            .unwrap_or(true);
+        if selected_non_empty {
+            return answer_cache_prompt(
+                ctx,
+                query.id.clone(),
+                query.from.id.0,
+                &cached.url,
+                key,
+                pages.cloned(),
+                locale,
+            )
+            .await;
+        }
     }
     let non_empty = !results.is_empty();
     answer(ctx.sender, query.id.clone(), results).await?;
@@ -147,15 +155,17 @@ async fn answer_inline_query(
     ctx: &AppContext<'_>,
     query: InlineQuery,
 ) -> Result<bool, RequestError> {
-    let query_text = query.query.trim();
-    let key = x_media::site::cache_key(query_text);
+    let (query_url, pages) = split_url_and_selection(&query.query);
+    let key = (!query_url.is_empty())
+        .then(|| x_media::site::cache_key(query_url))
+        .flatten();
     // The query is user input: `debug` keeps only its normalized key, the
     // text itself is `trace` (same split as the message handler).
     log::debug!(
         "inline query [key={}]",
         key.as_deref().unwrap_or("<unsupported>")
     );
-    log::trace!("inline query: {}", super::log_escape(query_text));
+    log::trace!("inline query: {}", super::log_escape(query.query.trim()));
     let Some(key) = key else {
         answer(ctx.sender, query.id, Vec::new()).await?;
         return Ok(false);
@@ -166,11 +176,11 @@ async fn answer_inline_query(
     // hotlink-protected host (pixiv's pximg.net) or a locally encoded file
     // (ugoira MP4, bsky remux) can never serve inline.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
-        return answer_cached(ctx, &query, &key, &cached).await;
+        return answer_cached(ctx, &query, &key, &cached, pages.as_ref()).await;
     }
     let uid = query.from.id.0 as i64;
-    if x_media::site::is_enabled(query_text)
-        && x_media::site::supports_inline_fetch(query_text)
+    if x_media::site::is_enabled(query_url)
+        && x_media::site::supports_inline_fetch(query_url)
         && !ctx.config.admin_ids.contains(&uid)
         && ctx.rate_limiters.try_acquire_user_fetch(uid).is_some()
     {
@@ -181,7 +191,7 @@ async fn answer_inline_query(
     // No retries: the debounce plus a 1s/2s backoff would outlast the inline
     // query the answer belongs to. Skip sites/embeds that only yield local or
     // header-protected media.
-    match x_media::site::fetch_inline(query_text).await {
+    match x_media::site::fetch_inline(query_url).await {
         Ok(Some(fetched)) => {
             let chat_data = ctx.chat_store.get(uid).await;
             let locale = resolve_locale_from(
@@ -195,7 +205,8 @@ async fn answer_inline_query(
                 &format,
                 ctx.config.caption_quote_text_chars,
             );
-            let (results, needs_private_cache) = build_fetched_inline_results(&fetched, &caption);
+            let (results, needs_private_cache) =
+                build_fetched_inline_results(&fetched, &caption, pages.as_ref());
             if !results.is_empty() {
                 answer(ctx.sender, query.id, results).await?;
                 return Ok(true);
@@ -205,8 +216,9 @@ async fn answer_inline_query(
                     ctx,
                     query.id,
                     query.from.id.0,
-                    query_text,
+                    query_url,
                     &key,
+                    pages,
                     locale,
                 )
                 .await;
@@ -217,7 +229,7 @@ async fn answer_inline_query(
             // An enabled site whose uncached media cannot be fetched by
             // Telegram directly (e.g. Pixiv): offer a button to jump to private
             // chat, parse & cache the post, and return.
-            if x_media::site::is_enabled(query_text) {
+            if x_media::site::is_enabled(query_url) {
                 let chat_data = ctx.chat_store.get(uid).await;
                 let locale = resolve_locale_from(
                     chat_data.language,
@@ -228,8 +240,9 @@ async fn answer_inline_query(
                     ctx,
                     query.id,
                     query.from.id.0,
-                    query_text,
+                    query_url,
                     &key,
+                    pages,
                     locale,
                 )
                 .await;
@@ -256,9 +269,10 @@ async fn answer_cache_prompt(
     user_id: u64,
     url: &str,
     key: &str,
+    pages: Option<PageSelection>,
     locale: Locale,
 ) -> Result<bool, RequestError> {
-    let start_param = ctx.inline_cache_tokens.issue(user_id, url, key);
+    let start_param = ctx.inline_cache_tokens.issue(user_id, url, key, pages);
     let button = InlineQueryResultsButton {
         text: crate::tr!(locale, "inline.cache_button"),
         kind: InlineQueryResultsButtonKind::StartParameter(start_param),
@@ -334,9 +348,22 @@ fn inline_article_description(fetched: &Fetched) -> Option<String> {
 fn build_fetched_inline_results(
     fetched: &Fetched,
     caption: &str,
+    pages: Option<&PageSelection>,
 ) -> (Vec<InlineQueryResult>, bool) {
     let video_title = inline_video_title(&fetched.title, &fetched.content, &fetched.source_url);
-    let results = fetched_inline_results(&fetched.media, &video_title, caption);
+    let selected_media: Vec<Media>;
+    let media_slice: &[Media] = match pages {
+        Some(sel) if !fetched.media.is_empty() => {
+            let indices = sel.resolve(fetched.media.len());
+            if indices.is_empty() {
+                return (Vec::new(), false);
+            }
+            selected_media = indices.iter().map(|&i| fetched.media[i].clone()).collect();
+            &selected_media
+        }
+        _ => &fetched.media,
+    };
+    let results = fetched_inline_results(media_slice, &video_title, caption);
     if !results.is_empty() {
         return (results, false);
     }
@@ -523,15 +550,27 @@ fn cached_result(
 /// keeps only URLs). A URL item that needs site headers is skipped as in the
 /// fetch path; a *file id* needs no headers, which is what makes a pixiv post
 /// answerable inline.
+#[cfg(test)]
 fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryResult> {
+    cached_inline_results_selected(cached, caption, None)
+}
+
+fn cached_inline_results_selected(
+    cached: &CachedPost,
+    caption: &str,
+    pages: Option<&PageSelection>,
+) -> Vec<InlineQueryResult> {
     let raw_title = cached.raw_title();
     let raw_content = cached.raw_content();
     let video_title = inline_video_title(&raw_title, &raw_content, &cached.url);
-    cached
-        .media
-        .iter()
-        .enumerate()
-        .filter_map(|(i, media)| {
+    let indices: Vec<usize> = match pages {
+        Some(sel) => sel.resolve(cached.media.len()),
+        None => (0..cached.media.len()).collect(),
+    };
+    indices
+        .into_iter()
+        .filter_map(|i| {
+            let media = cached.media.get(i)?;
             let id = i.to_string();
             let caption = || caption.to_string();
             if media.has_file_id() {
@@ -1082,7 +1121,7 @@ mod tests {
             false,
         );
         let (results, needs_cache) =
-            super::build_fetched_inline_results(&text_post, "<b>Rendered</b>");
+            super::build_fetched_inline_results(&text_post, "<b>Rendered</b>", None);
         assert!(!needs_cache);
         assert_eq!(results.len(), 1);
         match &results[0] {
@@ -1112,7 +1151,7 @@ mod tests {
         );
         omitted_video.inline_media_omitted = true;
         let (results, needs_cache) =
-            super::build_fetched_inline_results(&omitted_video, "clip caption");
+            super::build_fetched_inline_results(&omitted_video, "clip caption", None);
         assert!(results.is_empty());
         assert!(needs_cache);
     }
@@ -1161,5 +1200,36 @@ mod tests {
             }
             other => panic!("expected StartParameter, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn inline_query_supports_page_selection_on_cached_multi_media_post() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let mut entry = cached_photo();
+        entry.media = (0..5)
+            .map(|i| {
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    format!("AgAC-p{i}"),
+                    format!("https://pbs.twimg.com/media/p{i}.jpg"),
+                )
+            })
+            .collect();
+        stores.link_cache().put("twitter:1", &entry).await;
+
+        let ctx = stores.ctx(&sender);
+        let answered = answer_inline_query(&ctx, inline_query("https://x.com/u/status/1 #p2,4-5"))
+            .await
+            .unwrap();
+        assert!(answered);
+        assert_eq!(
+            sender.inline_answers(),
+            vec![vec![
+                "cached_photo:AgAC-p1",
+                "cached_photo:AgAC-p3",
+                "cached_photo:AgAC-p4"
+            ]]
+        );
     }
 }

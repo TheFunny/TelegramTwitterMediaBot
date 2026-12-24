@@ -13,6 +13,7 @@ mod extract;
 mod inline;
 mod inline_cache_tokens;
 mod inline_debounce;
+pub(crate) mod page_select;
 mod repair;
 mod singleflight;
 mod statics;
@@ -392,13 +393,16 @@ pub(crate) async fn handle_message(
         let urls = extract_supported_urls(&message);
         if !urls.is_empty() && log::log_enabled!(log::Level::Debug) {
             // Debug only, and echo the normalized keys instead of the raw URLs.
-            let keys: Vec<&str> = urls.iter().map(|(_, key)| key.as_str()).collect();
+            let keys: Vec<&str> = urls.iter().map(|u| u.cache_key.as_str()).collect();
             log::debug!("queuing {} supported URL(s): {keys:?}", urls.len());
         }
         let chat_id = message.chat.id.0;
         let reply_to_message_id = message.id.0 as i64;
         let mut resolved_locale = None;
-        for (url, key) in urls {
+        for extracted in urls {
+            let url = extracted.url;
+            let key = extracted.cache_key;
+            let pages = extracted.pages;
             let cached = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
             if cached.is_none() {
                 let locale = match resolved_locale {
@@ -419,6 +423,7 @@ pub(crate) async fn handle_message(
                 url,
                 cache_key: key,
                 cached,
+                pages,
                 user_lang: user_lang.map(str::to_string),
             };
             match ctx.url_workers.enqueue(job).await {

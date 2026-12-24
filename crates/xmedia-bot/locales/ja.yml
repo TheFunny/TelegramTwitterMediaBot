@@ -15,6 +15,7 @@ commands:
   remove_forward_channel: "転送先を削除（名前指定または all）"
   set_route: "自動振り分けルールを設定（default/nsfw/サイト）"
   original_file: "原寸画像ファイル転送モードを設定（off/attach/replace）"
+  max_pages: "1投稿あたりの最大ページ数を設定（1-100 または off）"
   edit_before_forward: "転送前編集のオン／オフを切り替え"
   set_template: "[] を含むメッセージに返信してテンプレートを保存"
   remove_template: "保存済みテンプレートを削除"
@@ -45,6 +46,7 @@ help:
       /remove_forward_channel [名前|all]
       /set_route [default|nsfw|site:<サイト>] <転送先名|->
       /original_file [off|attach|replace]
+      /max_pages [1-100|off] — 1投稿の送信ページ上限（リンク後に #p1-4 でページ指定可）
       /set_template <名前> — [] を含むメッセージに返信してテンプレート保存
       /remove_template <名前> — 保存済み一覧は /settings で確認
       /set_format <サイト> <書式> — '-' で既定の書式に戻す
@@ -77,6 +79,8 @@ settings:
   routes_header: "自動振り分け："
   edit_before_forward: "転送前編集：%{state}"
   original_file_mode: "原寸画像ファイル：%{mode}"
+  max_pages_unlimited: "最大ページ数：無制限"
+  max_pages_set: "最大ページ数：%{limit} ページ"
   state_on: "オン"
   state_off: "オフ"
   language_auto: "言語：自動判定（既定フォールバック：%{default}）"
@@ -146,6 +150,21 @@ original_file:
     /original_file <off|attach|replace> で変更できます。
   updated: "原寸画像ファイル転送モードを「%{mode}」に変更しました。"
   unknown: "不明なモード '%{input}' です。off、attach、replace のいずれかを指定してください。"
+
+max_pages:
+  current_unlimited: |-
+    現在の最大ページ数上限：無制限。
+    /max_pages <1-100> で上限を設定するか、リンクの後ろに #p1-4 を付けてページ指定できます。
+  current_set: |-
+    現在の最大ページ数上限：%{limit} ページ。
+    /max_pages <1-100> で変更、/max_pages off で上限を解除できます。
+  updated: "最大ページ数上限を %{limit} ページに設定しました。"
+  disabled: "最大ページ数上限を解除しました（全ページ送信されます）。"
+  invalid: "無効な値 '%{input}' です。%{min}〜%{max} の数値、または off を指定してください。"
+
+pages:
+  out_of_range: "この投稿は全 %{total} ページのため、指定されたページは範囲外です。"
+  truncated: "上限により 1–%{shown} ページ目（全 %{total} ページ）を送信しました。続きを見るにはリンクの後ろに %{hint} を付けて送信してください。"
 
 edit_before_forward:
   need_channel: "先に /set_forward_channel で転送先を設定してください。"

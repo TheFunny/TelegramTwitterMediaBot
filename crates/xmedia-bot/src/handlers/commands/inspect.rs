@@ -3,6 +3,7 @@
 
 use super::{is_bot_admin, reply_to_cmd, supported_sites_list};
 use crate::ctx::AppContext;
+use crate::handlers::page_select::{PagePlan, resolve_page_plan, split_url_and_selection};
 use crate::handlers::urls::{PostSend, url_media_with_cache};
 use crate::i18n::Locale;
 use std::sync::{Arc, LazyLock};
@@ -40,7 +41,7 @@ pub(super) async fn handle_test(
         )
         .await;
     }
-    let url = arg.trim();
+    let (url, pages) = split_url_and_selection(&arg);
     if url.is_empty() {
         return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.test_usage")).await;
     }
@@ -86,6 +87,7 @@ pub(super) async fn handle_test(
         url,
         Some(key),
         cached,
+        pages.as_ref(),
         PostSend::Suppressed,
         user_lang,
     )
@@ -100,7 +102,7 @@ pub(super) async fn handle_debug(
     arg: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
-    let url = arg.trim();
+    let (url, pages) = split_url_and_selection(&arg);
     if url.is_empty() {
         return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.debug_usage")).await;
     }
@@ -157,16 +159,31 @@ pub(super) async fn handle_debug(
             .await?;
         }
         Ok(Some(fetched)) => {
-            let format = ctx
-                .chat_store
-                .get(message.chat.id.0)
-                .await
-                .format_for(fetched.site_id);
+            let chat_data = ctx.chat_store.get(message.chat.id.0).await;
+            let format = chat_data.format_for(fetched.site_id);
             let caption = crate::send::render_fetched_caption(
                 fetched,
                 &format,
                 ctx.config.caption_quote_text_chars,
             );
+            let selected_media: Vec<x_media::media::Media>;
+            let media_slice: &[x_media::media::Media] =
+                match resolve_page_plan(fetched.media.len(), pages.as_ref(), chat_data.max_pages) {
+                    PagePlan::All => &fetched.media,
+                    PagePlan::OutOfRange { total } => {
+                        return reply_to_cmd(
+                            ctx,
+                            message,
+                            crate::tr!(locale, "pages.out_of_range", total = total),
+                        )
+                        .await;
+                    }
+                    PagePlan::Subset { indices, .. } => {
+                        selected_media =
+                            indices.iter().map(|&i| fetched.media[i].clone()).collect();
+                        &selected_media
+                    }
+                };
             let report = debug_report(&DebugReportInput {
                 url,
                 site_id: fetched.site_id,
@@ -174,7 +191,7 @@ pub(super) async fn handle_debug(
                 fields: fetched.fields(),
                 sensitive: fetched.sensitive,
                 caption: &caption,
-                media: &fetched.media,
+                media: media_slice,
             });
             ctx.sender
                 .send_html_message(ChatId(message.chat.id.0), report, Some(message.id))

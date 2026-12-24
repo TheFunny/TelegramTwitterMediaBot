@@ -2,6 +2,7 @@
 //! task build, send dispatch, and user-facing fetch error mapping.
 
 use super::chat_action::{ActionHint, run_with_chat_action};
+use super::page_select::{PagePlan, PageSelection, resolve_page_plan};
 use super::url_workers::UrlJob;
 use super::{log_key, reply};
 use crate::ctx::AppContext;
@@ -227,6 +228,77 @@ impl SendTarget<'_> {
     }
 }
 
+/// Builds a degraded [`CachedPost`] snapshot containing every page's replayable
+/// URLs (with empty `file_id`s) so a partial send (`#p...` or `max_pages`)
+/// persists the full page list and merges `file_id`s by index without hiding
+/// unsent pages from future requests.
+fn cached_snapshot_with_media(
+    fetched: &x_media::site::Fetched,
+    all_items: &[MediaItemPayload],
+) -> CachedPost {
+    let mut post = cached_snapshot(fetched);
+    post.media = all_items
+        .iter()
+        .map(|item| {
+            let (kind, url, fallback_url, thumbnail_url) = match item {
+                MediaItemPayload::Photo {
+                    media,
+                    fallback_url,
+                    ..
+                } => (
+                    CachedMediaKind::Photo,
+                    match media {
+                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                        _ => String::new(),
+                    },
+                    fallback_url.clone(),
+                    None,
+                ),
+                MediaItemPayload::Video {
+                    media,
+                    thumbnail,
+                    fallback_url,
+                    ..
+                } => (
+                    CachedMediaKind::Video,
+                    match media {
+                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                        _ => String::new(),
+                    },
+                    fallback_url.clone(),
+                    thumbnail.clone(),
+                ),
+                MediaItemPayload::Animation { media, .. } => (
+                    CachedMediaKind::Animation,
+                    match media {
+                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                        _ => String::new(),
+                    },
+                    None,
+                    None,
+                ),
+                MediaItemPayload::Document { media } => (
+                    CachedMediaKind::Photo,
+                    match media {
+                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                        _ => String::new(),
+                    },
+                    None,
+                    None,
+                ),
+            };
+            CachedMedia {
+                kind,
+                file_id: String::new(),
+                url,
+                fallback_url,
+                thumbnail_url,
+            }
+        })
+        .collect();
+    post
+}
+
 /// Builds the send task from ready-made items, sharing the payload shape
 /// between the fresh-fetch, link-cache and `/test` paths.
 #[allow(clippy::too_many_arguments)]
@@ -239,6 +311,8 @@ fn build_send_task(
     caption: String,
     items: Vec<MediaItemPayload>,
     cache_data: Option<CachedPost>,
+    selected_indices: Option<Vec<usize>>,
+    page_truncation: Option<(usize, usize)>,
     locale: Locale,
 ) -> Task {
     // Notification ids stay set in both modes: a queued retry that
@@ -294,6 +368,8 @@ fn build_send_task(
             notify_chat_id: Some(target.chat_id),
             notify_message_id: Some(target.reply_to_message_id),
             locale: Some(locale),
+            selected_indices,
+            page_truncation,
         },
         source_url,
         caption,
@@ -329,15 +405,15 @@ pub(crate) async fn url_media(
         url,
         None,
         None,
+        None,
         post_send,
         user_lang,
     )
     .await;
 }
 
-/// Variant of the URL pipeline accepting an already-resolved cache key and
-/// optional cache hit (used by `/test` after checking the link cache so cache
-/// hits bypass the user fetch rate limit without re-querying SQLite).
+/// Variant of the URL pipeline accepting an already-resolved cache key,
+/// optional cache hit, and optional `#p...` page selection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn url_media_with_cache(
     ctx: &AppContext<'_>,
@@ -346,6 +422,7 @@ pub(crate) async fn url_media_with_cache(
     url: &str,
     precomputed_key: Option<String>,
     prefetched_cache: Option<CachedPost>,
+    pages: Option<&PageSelection>,
     post_send: PostSend,
     user_lang: Option<&str>,
 ) {
@@ -362,7 +439,15 @@ pub(crate) async fn url_media_with_cache(
         ctx.sender,
         chat_id,
         &hint,
-        url_media_inner(ctx, target, url, precomputed_key, prefetched_cache, &hint),
+        url_media_inner(
+            ctx,
+            target,
+            url,
+            precomputed_key,
+            prefetched_cache,
+            pages,
+            &hint,
+        ),
     )
     .await;
 }
@@ -388,6 +473,7 @@ pub(crate) async fn url_media_job(ctx: &AppContext<'_>, job: UrlJob) {
             &job.url,
             Some(job.cache_key),
             job.cached,
+            job.pages.as_ref(),
             &hint,
         ),
     )
@@ -489,6 +575,7 @@ async fn send_cached_post(
     target: SendTarget<'_>,
     key: &str,
     cached: CachedPost,
+    pages: Option<&PageSelection>,
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
 ) {
@@ -508,11 +595,35 @@ async fn send_cached_post(
     let site = key.split(':').next().unwrap_or("");
     let format = chat_data.format_for(site);
     let caption = cached.render_caption(&format);
-    let items: Vec<MediaItemPayload> = cached
+    let all_items: Vec<MediaItemPayload> = cached
         .media
         .iter()
         .map(|m| cached_media_payload(m, cached.sensitive))
         .collect();
+    let (items, selected_indices, page_truncation) =
+        match resolve_page_plan(all_items.len(), pages, chat_data.max_pages) {
+            PagePlan::All => (all_items, None, None),
+            PagePlan::OutOfRange { total } => {
+                let _ = reply(
+                    ctx.sender,
+                    target.chat_id,
+                    reply_to,
+                    crate::tr!(locale, "pages.out_of_range", total = total),
+                )
+                .await;
+                return;
+            }
+            PagePlan::Subset {
+                indices,
+                total,
+                truncated_by_limit,
+            } => {
+                let sliced: Vec<MediaItemPayload> =
+                    indices.iter().map(|&i| all_items[i].clone()).collect();
+                let truncation = truncated_by_limit.then_some((sliced.len(), total));
+                (sliced, Some(indices), truncation)
+            }
+        };
     *hint.lock() = ActionHint::for_items(&items);
     let task = build_send_task(
         &chat_data,
@@ -523,6 +634,8 @@ async fn send_cached_post(
         caption,
         items,
         Some(cached),
+        selected_indices,
+        page_truncation,
         locale,
     );
     dispatch_send(ctx, target.chat_id, reply_to, &task, key, locale, started).await;
@@ -533,6 +646,7 @@ async fn send_fetched_post(
     target: SendTarget<'_>,
     cache_key: Option<&str>,
     fetched: &x_media::site::Fetched,
+    pages: Option<&PageSelection>,
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
 ) {
@@ -552,12 +666,12 @@ async fn send_fetched_post(
         Some(key) => std::borrow::Cow::Borrowed(key),
         None => std::borrow::Cow::Owned(log_key(&fetched.source_url)),
     };
-    let items: Vec<MediaItemPayload> = fetched
+    let all_items: Vec<MediaItemPayload> = fetched
         .media
         .iter()
         .filter_map(|media| media_to_payload_with_key(media, fetched.sensitive, Some(&key)))
         .collect();
-    if items.is_empty() {
+    if all_items.is_empty() {
         // A post with no sendable media is still a post: send its text through
         // the same caption pipeline the media path would attach.
         let caption =
@@ -572,8 +686,32 @@ async fn send_fetched_post(
         .await;
         return;
     }
+    let (items, cache_data, selected_indices, page_truncation) =
+        match resolve_page_plan(all_items.len(), pages, chat_data.max_pages) {
+            PagePlan::All => (all_items, Some(cached_snapshot(fetched)), None, None),
+            PagePlan::OutOfRange { total } => {
+                let _ = reply(
+                    ctx.sender,
+                    target.chat_id,
+                    reply_to,
+                    crate::tr!(locale, "pages.out_of_range", total = total),
+                )
+                .await;
+                return;
+            }
+            PagePlan::Subset {
+                indices,
+                total,
+                truncated_by_limit,
+            } => {
+                let snapshot = cached_snapshot_with_media(fetched, &all_items);
+                let sliced: Vec<MediaItemPayload> =
+                    indices.iter().map(|&i| all_items[i].clone()).collect();
+                let truncation = truncated_by_limit.then_some((sliced.len(), total));
+                (sliced, Some(snapshot), Some(indices), truncation)
+            }
+        };
     let caption = fetched.caption_with(&format);
-    let cache_data = Some(cached_snapshot(fetched));
     *hint.lock() = ActionHint::for_items(&items);
     let task = build_send_task(
         &chat_data,
@@ -584,6 +722,8 @@ async fn send_fetched_post(
         caption,
         items,
         cache_data,
+        selected_indices,
+        page_truncation,
         locale,
     );
     // Hand the keep-alive temp dirs (ugoira / bsky remux / misskey transcode)
@@ -603,6 +743,7 @@ async fn url_media_inner(
     url: &str,
     precomputed_key: Option<String>,
     prefetched_cache: Option<CachedPost>,
+    pages: Option<&PageSelection>,
     hint: &parking_lot::Mutex<ActionHint>,
 ) {
     let reply_to = target.reply_to();
@@ -623,7 +764,7 @@ async fn url_media_inner(
             None => ctx.link_cache.get(key, ctx.config.link_cache_ttl).await,
         };
         if let Some(cached) = cached {
-            send_cached_post(ctx, target, key, cached, hint, started).await;
+            send_cached_post(ctx, target, key, cached, pages, hint, started).await;
             return;
         }
     }
@@ -667,7 +808,16 @@ async fn url_media_inner(
             .await;
         }
         Ok(Some(fetched)) => {
-            send_fetched_post(ctx, target, cache_key.as_deref(), fetched, hint, started).await;
+            send_fetched_post(
+                ctx,
+                target,
+                cache_key.as_deref(),
+                fetched,
+                pages,
+                hint,
+                started,
+            )
+            .await;
         }
     }
 }
@@ -1082,6 +1232,8 @@ mod tests {
             "cap".into(),
             vec![],
             None,
+            None,
+            None,
             Locale::En,
         );
         let Task::SendMediaSequence { meta, .. } = with_chat else {
@@ -1103,6 +1255,8 @@ mod tests {
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![],
+            None,
+            None,
             None,
             Locale::En,
         );
@@ -1136,6 +1290,7 @@ mod tests {
                 url: "https://x.com/u/status/1".into(),
                 cache_key: "twitter:1".into(),
                 cached: Some(cached_photo()),
+                pages: None,
                 user_lang: None,
             },
         )
@@ -1223,6 +1378,8 @@ mod tests {
             "https://x.com/u/status/1".into(),
             "cap".into(),
             vec![payload],
+            None,
+            None,
             None,
             Locale::En,
         );
@@ -1419,5 +1576,95 @@ mod tests {
                 has_spoiler: false
             } if url == "https://v/a.mp4"
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_post_applies_max_pages_truncation_notice_and_out_of_range_selection() {
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.max_pages = Some(2);
+            })
+            .await
+            .unwrap();
+        let mut entry = cached_photo();
+        entry.media = (0..5)
+            .map(|i| {
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    format!("AgAC-p{i}"),
+                    format!("https://pbs.twimg.com/media/p{i}.jpg"),
+                )
+            })
+            .collect();
+        stores.link_cache().put("twitter:1", &entry).await;
+
+        // 1. No explicit selection -> capped at 2 pages + separate truncation reply.
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
+        let ctx = stores.ctx(&sender);
+        url_media_with_cache(
+            &ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            Some("twitter:1".into()),
+            None,
+            None,
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert_eq!(sender.group_sizes(), vec![2]);
+        assert_eq!(sender.messages().len(), 1);
+        assert!(
+            sender.messages()[0].contains("1–2")
+                && sender.messages()[0].contains("5")
+                && sender.messages()[0].contains("#p3-4"),
+            "{:?}",
+            sender.messages()
+        );
+
+        // 2. Explicit `#p3-5` overrides max_pages=2 and sends no truncation notice.
+        let sel_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let sel_ctx = stores.ctx(&sel_sender);
+        let sel = PageSelection::parse("#p3-5").unwrap();
+        url_media_with_cache(
+            &sel_ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            Some("twitter:1".into()),
+            None,
+            Some(&sel),
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert_eq!(sel_sender.group_sizes(), vec![3]);
+        assert!(sel_sender.messages().is_empty());
+
+        // 3. Out-of-range `#p10-12` replies with out_of_range and sends no media.
+        let oob_sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let oob_ctx = stores.ctx(&oob_sender);
+        let oob = PageSelection::parse("#p10-12").unwrap();
+        url_media_with_cache(
+            &oob_ctx,
+            1,
+            2,
+            "https://x.com/u/status/1",
+            Some("twitter:1".into()),
+            None,
+            Some(&oob),
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert!(oob_sender.group_sizes().is_empty());
+        assert!(
+            oob_sender.messages()[0].contains("5 page"),
+            "{:?}",
+            oob_sender.messages()
+        );
     }
 }

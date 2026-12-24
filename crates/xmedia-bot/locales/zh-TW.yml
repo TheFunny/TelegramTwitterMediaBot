@@ -16,6 +16,7 @@ commands:
   remove_forward_channel: "移除轉發目標（可選指定名稱或 all）"
   set_route: "設定自動路由規則（default/nsfw/站點）"
   original_file: "設定原圖檔案轉發模式（off/attach/replace）"
+  max_pages: "設定單篇最大傳送頁數（1-100 或 off）"
   edit_before_forward: "切換轉發前編輯說明"
   set_template: "回覆含 [] 的訊息儲存為範本"
   remove_template: "刪除已儲存的範本"
@@ -46,6 +47,7 @@ help:
       /remove_forward_channel [名稱|all]
       /set_route [default|nsfw|site:<站點>] <目標名|->
       /original_file [off|attach|replace]
+      /max_pages [1-100|off] — 限制單篇傳送頁數（連結後加 #p1-4 可手動選頁）
       /set_template <名稱> — 回覆一則包含 [] 的訊息即可儲存為範本
       /remove_template <名稱> — 可透過 /settings 查看已儲存的範本名稱
       /set_format <站點> <格式> — 傳入 '-' 恢復內建格式
@@ -78,6 +80,8 @@ settings:
   routes_header: "自動路由："
   edit_before_forward: "轉發前編輯：%{state}"
   original_file_mode: "原圖檔案模式：%{mode}"
+  max_pages_unlimited: "單篇最大頁數：不限制"
+  max_pages_set: "單篇最大頁數：%{limit} 頁"
   state_on: "開啟"
   state_off: "關閉"
   language_auto: "語言：自動偵測（預設回退：%{default}）"
@@ -147,6 +151,21 @@ original_file:
     使用 /original_file <off|attach|replace> 切換。
   updated: "原圖檔案轉發模式已切換為：%{mode}。"
   unknown: "未知模式 '%{input}'。可選：off、attach、replace。"
+
+max_pages:
+  current_unlimited: |-
+    目前單篇最大頁數上限：不限制。
+    使用 /max_pages <1-100> 設定上限，或在連結後加 #p1-4 手動選頁。
+  current_set: |-
+    目前單篇最大頁數上限：%{limit} 頁。
+    使用 /max_pages <1-100> 修改，或 /max_pages off 取消上限。
+  updated: "已將單篇最大頁數上限設為 %{limit} 頁。"
+  disabled: "已取消單篇最大頁數上限（將傳送全部頁面）。"
+  invalid: "無效參數 '%{input}'。請輸入 %{min}–%{max} 之間的數字，或輸入 off。"
+
+pages:
+  out_of_range: "此貼文共 %{total} 頁，所選頁碼超出範圍。"
+  truncated: "已依上限傳送第 1–%{shown} 頁（共 %{total} 頁），在連結後加上 %{hint} 可取得後續頁面。"
 
 edit_before_forward:
   need_channel: "請先透過 /set_forward_channel 設定轉發頻道。"
