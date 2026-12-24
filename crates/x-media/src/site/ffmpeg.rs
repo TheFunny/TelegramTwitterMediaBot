@@ -180,6 +180,73 @@ pub(crate) async fn encode_h264_mp4(
         .map_err(|e| format!("mp4 metadata: {e}"))
 }
 
+/// Runs `ffmpeg` to encode a downloaded WebM video into a Telegram-compatible
+/// H.264/AAC MP4 within [`MAX_TELEGRAM_VIDEO_BYTES`].
+async fn transcode_webm_ffmpeg(
+    in_path: &Path,
+    out_path: &Path,
+    extra_video_args: &[&str],
+    audio_bitrate: &str,
+) -> Result<u64, String> {
+    let in_str = in_path.to_string_lossy().into_owned();
+    encode_h264_mp4(
+        &["-i", &in_str],
+        EVEN_DIMENSIONS_VF,
+        extra_video_args,
+        &["-c:a", "aac", "-b:a", audio_bitrate],
+        out_path,
+        Duration::from_secs(300),
+    )
+    .await
+}
+
+/// Downloads a remote WebM file and transcodes it to an H.264/AAC MP4 inside
+/// `out_dir`, fitting within Telegram's 50 MiB upload limit. Shared by
+/// Misskey and the Booru adapters.
+pub(crate) async fn transcode_webm_to_mp4(
+    url: &str,
+    out_dir: &Path,
+    idx: usize,
+    label: &str,
+) -> Result<PathBuf, FetchError> {
+    let in_file = crate::site::download_to_temp_file(url, ".webm", 100 * 1024 * 1024)
+        .await
+        .map_err(|e| crate::site::map_media_download_error(&format!("{label} download"), e))?;
+
+    let output = out_dir.join(format!("webm_{idx}.mp4"));
+    let prep_err = |e: String| FetchError::MediaPrep(format!("{label} transcode failed: {e}"));
+    let size = transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "23"], "128k")
+        .await
+        .map_err(prep_err)?;
+    if size <= MAX_TELEGRAM_VIDEO_BYTES {
+        return Ok(output);
+    }
+    let fit_size = match probe_duration_secs_ffmpeg(in_file.path()).await {
+        Some(duration) if duration > 0.0 => {
+            let video_kbps =
+                target_video_bitrate_kbps(duration, 44 * 1024 * 1024, 96.0, 150, 15_000);
+            let [bv, maxrate, bufsize] = bitrate_args(video_kbps);
+            transcode_webm_ffmpeg(
+                in_file.path(),
+                &output,
+                &["-b:v", &bv, "-maxrate", &maxrate, "-bufsize", &bufsize],
+                "96k",
+            )
+            .await
+            .map_err(prep_err)?
+        }
+        _ => transcode_webm_ffmpeg(in_file.path(), &output, &["-crf", "30"], "96k")
+            .await
+            .map_err(prep_err)?,
+    };
+    if fit_size > MAX_TELEGRAM_VIDEO_BYTES {
+        return Err(prep_err(
+            "webm mp4 exceeds Telegram 50 MiB upload limit".to_string(),
+        ));
+    }
+    Ok(output)
+}
+
 /// Replaces each media item marked `true` in `targets` with a locally produced
 /// MP4 returned by `convert`. Items marked `false` pass through unchanged;
 /// `Ok(None)` drops the item (e.g. missing ffmpeg); `Err(e)` drops the item so
@@ -307,7 +374,7 @@ pub(crate) fn ffmpeg_missing() -> bool {
         return false;
     }
     if !FFMPEG_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-        log::warn!("ffmpeg not found; ugoira, bsky video, and misskey webm posts stay unsupported");
+        log::warn!("ffmpeg not found; ugoira, bsky video, and webm posts stay unsupported");
     }
     true
 }

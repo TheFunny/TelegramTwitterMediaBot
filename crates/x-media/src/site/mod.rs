@@ -37,8 +37,8 @@ pub use error::{FetchError, MAX_RETRY_AFTER_SECS, status_error};
 pub use ffmpeg::ffmpeg_available;
 pub(crate) use ffmpeg::{
     EVEN_DIMENSIONS_VF, MAX_TELEGRAM_VIDEO_BYTES, bitrate_args, cleanup_tempdir, create_tempdir,
-    encode_h264_mp4, escape_concat_path, ffmpeg_missing, probe_duration_secs_ffmpeg, run_ffmpeg,
-    target_video_bitrate_kbps, transcode_videos_in_place,
+    encode_h264_mp4, escape_concat_path, ffmpeg_missing, run_ffmpeg, target_video_bitrate_kbps,
+    transcode_videos_in_place, transcode_webm_to_mp4,
 };
 pub(crate) use token_cache::ExpiringToken;
 
