@@ -12,6 +12,7 @@ use std::time::Duration;
 use regex::Regex;
 
 pub mod bilibili;
+pub mod booru;
 pub mod bsky;
 mod caption;
 mod download;
@@ -297,16 +298,21 @@ pub(crate) static SITES: LazyLock<Vec<Box<dyn Site>>> = LazyLock::new(|| {
         Box::new(misskey::MisskeySite),
         Box::new(pixiv::PixivSite),
         Box::new(bilibili::BilibiliSite),
+        Box::new(booru::danbooru::DanbooruSite),
+        Box::new(booru::gelbooru::GelbooruSite),
+        Box::new(booru::moebooru::YandereSite),
+        Box::new(booru::moebooru::KonachanSite),
     ]
 });
 
-/// The first site whose pattern matches `url`, in dispatch order — enabled
-/// or not. The caller decides what a disabled match means; no match at all is
-/// the "unsupported link" case.
+/// The first site that claims `url` (via [`Site::cache_key`]), in dispatch
+/// order — enabled or not. Using `cache_key` keeps dispatch in lockstep with
+/// URL extraction and supports query-parameter sites (such as Gelbooru) whose
+/// parameters can arrive in any order.
 fn matching_site(url: &str) -> Option<&'static dyn Site> {
     SITES
         .iter()
-        .find(|site| site.pattern().is_match(url))
+        .find(|site| site.cache_key(url).is_some())
         .map(|site| site.as_ref())
 }
 
@@ -617,6 +623,22 @@ mod tests {
             cache_key("https://t.bilibili.com/1245284537985925159"),
             Some("bilibili:1245284537985925159".into())
         );
+        assert_eq!(
+            cache_key("https://safebooru.donmai.us/posts/7654321?q=1girl"),
+            Some("danbooru:7654321".into())
+        );
+        assert_eq!(
+            cache_key("https://gelbooru.com/index.php?s=view&id=9876543&page=post"),
+            Some("gelbooru:9876543".into())
+        );
+        assert_eq!(
+            cache_key("https://yande.re/post/show/123456/some-tag"),
+            Some("yandere:123456".into())
+        );
+        assert_eq!(
+            cache_key("https://konachan.net/post/show/345678"),
+            Some("konachan:345678".into())
+        );
         assert_eq!(cache_key("https://example.com/not-a-post"), None);
     }
 
@@ -624,11 +646,21 @@ mod tests {
     fn registry_lists_all_sites_in_dispatch_order() {
         assert_eq!(
             site_ids(),
-            vec!["twitter", "bsky", "misskey", "pixiv", "bilibili"]
+            vec![
+                "twitter", "bsky", "misskey", "pixiv", "bilibili", "danbooru", "gelbooru",
+                "yandere", "konachan"
+            ]
         );
         assert!(matching_site("https://x.com/u/status/1").is_some());
         assert!(matching_site("https://misskey.io/notes/abc").is_some());
         assert!(matching_site("https://t.bilibili.com/1245284537985925159").is_some());
+        assert!(matching_site("https://danbooru.donmai.us/posts/1").is_some());
+        assert!(matching_site("https://gelbooru.com/index.php?page=post&s=view&id=1").is_some());
+        assert!(
+            matching_site("https://gelbooru.com/index.php?page=post&s=list&tags=1girl").is_none()
+        );
+        assert!(matching_site("https://yande.re/post/show/1").is_some());
+        assert!(matching_site("https://konachan.net/post/show/1").is_some());
         assert!(matching_site("https://example.com/x").is_none());
         assert_eq!(
             cache_key("https://www.pixiv.net/artworks/1"),
@@ -654,6 +686,10 @@ mod tests {
             "https://cdn.bsky.app/img/1.jpg",
             "https://media.misskeyusercontent.jp/io/1.webp",
             "https://i0.hdslb.com/bfs/1.jpg",
+            "https://cdn.donmai.us/original/ab/cd/1.png",
+            "https://img3.gelbooru.com/images/ab/cd/1.png",
+            "https://files.yande.re/image/ab/1.png",
+            "https://konachan.com/image/ab/1.png",
         ] {
             assert!(!needs_media_headers(url), "{url}");
         }
@@ -760,6 +796,12 @@ mod tests {
         assert!(supports_inline_fetch("https://bsky.app/profile/u/post/1"));
         assert!(supports_inline_fetch("https://misskey.io/notes/abc"));
         assert!(supports_inline_fetch("https://t.bilibili.com/123"));
+        assert!(supports_inline_fetch("https://danbooru.donmai.us/posts/1"));
+        assert!(supports_inline_fetch(
+            "https://gelbooru.com/index.php?page=post&s=view&id=1"
+        ));
+        assert!(supports_inline_fetch("https://yande.re/post/show/1"));
+        assert!(supports_inline_fetch("https://konachan.com/post/show/1"));
         assert!(matches!(
             fetch_inline("https://www.pixiv.net/artworks/1").await,
             Ok(None)

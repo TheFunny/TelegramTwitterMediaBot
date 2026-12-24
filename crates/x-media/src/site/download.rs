@@ -526,6 +526,13 @@ mod tests {
             "https://i0.hdslb.com/bfs/1.jpg",
             "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1.mp4",
             "https://upos-sz-mirrorali.bilivideo.cn/upgcxcode/1.mp4",
+            "https://cdn.donmai.us/original/ab/cd/1.png",
+            "https://img3.gelbooru.com/images/ab/cd/1.png",
+            "https://video-cdn3.gelbooru.com/images/ab/cd/1.mp4",
+            "https://files.yande.re/image/ab/1.png",
+            "https://assets.yande.re/data/preview/ab/1.jpg",
+            "https://konachan.com/image/ab/1.png",
+            "https://konachan.net/sample/ab/1.jpg",
         ] {
             let parsed = url::Url::parse(url).unwrap();
             assert!(media_url_allowed(&parsed), "{url}");
