@@ -212,6 +212,12 @@ admin:
   cache_entry_cleared_other: "%{url} のキャッシュを削除しました（%{count} 件）。"
   unrecognized_link: "認識できないリンクです。%{sites} の投稿 URL を指定してください。"
 
+inline:
+  cache_button: "個人チャットで解析・キャッシュする"
+  cache_ready: "キャッシュ完了！下のボタンから元のチャットへ戻ってインライン送信できます。"
+  cache_ready_button: "📤 チャットへ戻って送信"
+  cache_token_expired: "このキャッシュリンクは期限切れまたは無効です。インラインモードで再度リンクを貼り付けてください。"
+
 fetch_error:
   not_found: "投稿が見つかりません（削除済み・非公開・または閲覧不可）。"
   sensitive: "この投稿のメディアは年齢制限等で保護されています。取得するには管理者が TWITTER_AUTH_TOKEN を設定する必要があります。"

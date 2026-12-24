@@ -495,6 +495,10 @@ async fn periodic_sweep(ctx: crate::ctx::AppContext<'_>, mut stop: watch::Receiv
         if idle_inline > 0 {
             log::debug!("inline queries: dropped {idle_inline} idle entry(ies)");
         }
+        let expired_tokens = ctx.inline_cache_tokens.prune_expired();
+        if expired_tokens > 0 {
+            log::debug!("inline cache tokens: pruned {expired_tokens} expired token(s)");
+        }
         let pruned_done = ctx.task_queue.prune_done().await;
         if pruned_done > 0 {
             log::debug!("queue: pruned {pruned_done} completed tombstone(s)");

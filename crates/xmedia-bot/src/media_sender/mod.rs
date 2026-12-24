@@ -10,9 +10,17 @@ use teloxide::prelude::Requester;
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQueryId, ChatAction, ChatId, ChatMember, ChatMemberKind, InlineKeyboardMarkup,
-    InlineQueryId, InlineQueryResult, InputFile, InputMedia, Message, MessageId, ParseMode,
-    Recipient, ReplyParameters, ThreadId, UserId,
+    InlineQueryId, InlineQueryResult, InlineQueryResultsButton, InputFile, InputMedia, Message,
+    MessageId, ParseMode, Recipient, ReplyParameters, ThreadId, UserId,
 };
+
+/// Delivery options for [`MediaSender::answer_inline_query`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineAnswerOptions {
+    pub cache_time: u32,
+    pub is_personal: bool,
+    pub button: Option<InlineQueryResultsButton>,
+}
 
 /// Optional delivery controls shared by media sends and message copies
 /// (Forum Topic routing and silent delivery).
@@ -137,15 +145,15 @@ pub trait MediaSender: Send + Sync {
         reply_to: Option<MessageId>,
     ) -> BoxFuture<'_, Result<i64, RequestError>>;
 
-    /// Answers an inline query with `results`, cached by Telegram for
-    /// `cache_time` seconds. An empty `results` answers *empty*, which is a
-    /// real answer: it stops the client spinning and lets Telegram serve a
-    /// repeat itself instead of the bot re-running the query.
+    /// Answers an inline query with `results` and [`InlineAnswerOptions`]
+    /// (`cache_time`, `is_personal`, and optional top-of-results button). An
+    /// empty `results` answers *empty*, which is a real answer: it stops the
+    /// client spinning and lets Telegram show the button when present.
     fn answer_inline_query(
         &self,
         id: InlineQueryId,
         results: Vec<InlineQueryResult>,
-        cache_time: u32,
+        opts: InlineAnswerOptions,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
 
     /// Answers a callback query, optionally with a toast `text` shown to the
@@ -374,13 +382,18 @@ impl MediaSender for Bot {
         &self,
         id: InlineQueryId,
         results: Vec<InlineQueryResult>,
-        cache_time: u32,
+        opts: InlineAnswerOptions,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
         Box::pin(async move {
-            <Bot as Requester>::answer_inline_query(self, id, results)
-                .cache_time(cache_time)
-                .await
-                .map(|_| ())
+            let mut request = <Bot as Requester>::answer_inline_query(self, id, results)
+                .cache_time(opts.cache_time);
+            if opts.is_personal {
+                request = request.is_personal(true);
+            }
+            if let Some(button) = opts.button {
+                request = request.button(button);
+            }
+            request.await.map(|_| ())
         })
     }
 

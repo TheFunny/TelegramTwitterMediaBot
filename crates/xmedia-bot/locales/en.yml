@@ -214,6 +214,12 @@ admin:
   cache_entry_cleared_other: "Cleared cache for %{url} (%{count} entries)."
   unrecognized_link: "Unrecognized link. Use a %{sites} post URL."
 
+inline:
+  cache_button: "Tap to parse & cache in private chat"
+  cache_ready: "Cached! Tap the button below to share it in your chat via inline mode."
+  cache_ready_button: "📤 Share via inline mode"
+  cache_token_expired: "This cache link has expired or is invalid. Please paste the link in inline mode again."
+
 fetch_error:
   not_found: "Post not found (deleted, private or unavailable)."
   sensitive: "This post's media is withheld (age-restricted). The bot owner must set TWITTER_AUTH_TOKEN to fetch it."

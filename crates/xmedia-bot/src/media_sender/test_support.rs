@@ -260,11 +260,13 @@ pub(crate) struct MockSender {
     /// string, an upload as `attach://<id>`.
     animation_files: Mutex<Vec<String>>,
     /// What every `answer_inline_query` answered with, one entry per result:
-    /// `cached_photo:<file id>`, `photo:<url>`, and so on. An answer with no
-    /// results is recorded as an empty inner vec.
+    /// `cached_photo:<file id>`, `photo:<url>`, `article:<title>`, and so on.
+    /// An answer with no results is recorded as an empty inner vec.
     inline_answers: Mutex<Vec<Vec<String>>>,
-    /// `cache_time` passed to every `answer_inline_query`, in order.
-    inline_cache_times: Mutex<Vec<u32>>,
+    /// Rendered captions / article bodies of each `answer_inline_query`, in order.
+    inline_captions: Mutex<Vec<Vec<String>>>,
+    /// `InlineAnswerOptions` passed to every `answer_inline_query`, in order.
+    inline_options: Mutex<Vec<InlineAnswerOptions>>,
     /// `ChatAction` variants passed to `send_chat_action`, in order.
     chat_actions: Mutex<Vec<ChatAction>>,
     /// Artificial delay applied before `send_chat_action` finishes.
@@ -292,7 +294,25 @@ fn inline_result_tag(result: &InlineQueryResult) -> String {
         InlineQueryResult::Video(r) => format!("video:{}", r.video_url),
         InlineQueryResult::Mpeg4Gif(r) => format!("gif:{}", r.mpeg4_url),
         InlineQueryResult::Gif(r) => format!("raw_gif:{}", r.gif_url),
+        InlineQueryResult::Article(r) => format!("article:{}", r.title),
         other => format!("{other:?}"),
+    }
+}
+
+fn inline_result_caption(result: &InlineQueryResult) -> String {
+    match result {
+        InlineQueryResult::CachedPhoto(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::CachedVideo(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::CachedMpeg4Gif(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::Photo(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::Video(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::Mpeg4Gif(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::Gif(r) => r.caption.clone().unwrap_or_default(),
+        InlineQueryResult::Article(r) => match &r.input_message_content {
+            teloxide::types::InputMessageContent::Text(t) => t.message_text.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
     }
 }
 
@@ -344,7 +364,8 @@ impl MockSender {
             edited_texts: Mutex::new(Vec::new()),
             animation_files: Mutex::new(Vec::new()),
             inline_answers: Mutex::new(Vec::new()),
-            inline_cache_times: Mutex::new(Vec::new()),
+            inline_captions: Mutex::new(Vec::new()),
+            inline_options: Mutex::new(Vec::new()),
             chat_actions: Mutex::new(Vec::new()),
             chat_action_delay: std::time::Duration::ZERO,
             chat_action_fail: false,
@@ -454,9 +475,24 @@ impl MockSender {
         self.inline_answers.lock().clone()
     }
 
+    /// Rendered captions / article message texts of each `answer_inline_query`,
+    /// in call order.
+    pub(crate) fn inline_captions(&self) -> Vec<Vec<String>> {
+        self.inline_captions.lock().clone()
+    }
+
+    /// `InlineAnswerOptions` passed to every `answer_inline_query`, in call order.
+    pub(crate) fn inline_options(&self) -> Vec<InlineAnswerOptions> {
+        self.inline_options.lock().clone()
+    }
+
     /// `cache_time` passed to every `answer_inline_query`, in call order.
     pub(crate) fn inline_cache_times(&self) -> Vec<u32> {
-        self.inline_cache_times.lock().clone()
+        self.inline_options
+            .lock()
+            .iter()
+            .map(|o| o.cache_time)
+            .collect()
     }
 
     fn next(&self, kind: &'static str) -> Outcome {
@@ -638,22 +674,25 @@ impl MediaSender for MockSender {
         &self,
         _id: InlineQueryId,
         results: Vec<InlineQueryResult>,
-        cache_time: u32,
+        opts: InlineAnswerOptions,
     ) -> BoxFuture<'_, Result<(), RequestError>> {
-        // Records what the answer was made of and its cache_time, so a test can
-        // tell a cached (file-id) result from a URL one and verify empty
-        // answers are never cached for 300s. Always succeeds: the debounce's
-        // release path is covered by `DebounceStates` directly.
+        // Records what the answer was made of and its options, so a test can
+        // tell a cached (file-id) result from a URL/article one and verify
+        // empty answers are never cached for 300s. Always succeeds: the
+        // debounce's release path is covered by `DebounceStates` directly.
         let expected_cache_time = if results.is_empty() { 0 } else { 300 };
         assert_eq!(
-            cache_time, expected_cache_time,
+            opts.cache_time, expected_cache_time,
             "empty inline answers must use cache_time=0; non-empty must use 300"
         );
         self.calls.lock().push("answer_inline_query");
         self.inline_answers
             .lock()
             .push(results.iter().map(inline_result_tag).collect());
-        self.inline_cache_times.lock().push(cache_time);
+        self.inline_captions
+            .lock()
+            .push(results.iter().map(inline_result_caption).collect());
+        self.inline_options.lock().push(opts);
         Box::pin(async move { Ok(()) })
     }
 

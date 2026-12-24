@@ -8,8 +8,9 @@
 use crate::config::Config;
 use crate::db::DbPool;
 use crate::handlers::{
-    CHAT_STORE, CONFIG, DB, INLINE_DEBOUNCE, InlineDebounce, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS,
-    SINGLEFLIGHT, SingleFlight, TASK_QUEUE, TELEMETRY, URL_WORKERS, UrlWorkerPool,
+    CHAT_STORE, CONFIG, DB, INLINE_CACHE_TOKENS, INLINE_DEBOUNCE, InlineCacheTokens,
+    InlineDebounce, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS, SINGLEFLIGHT, SingleFlight, TASK_QUEUE,
+    TELEMETRY, URL_WORKERS, UrlWorkerPool,
 };
 use crate::link_cache::LinkCache;
 use crate::media_sender::MediaSender;
@@ -30,6 +31,7 @@ pub struct AppContext<'a> {
     pub telemetry: &'a Telemetry,
     pub rate_limiters: &'a RateLimiters,
     pub inline_debounce: &'a InlineDebounce,
+    pub inline_cache_tokens: &'a InlineCacheTokens,
     pub singleflight: &'a SingleFlight,
     pub keep_alive: &'a KeepAliveRegistry,
     pub url_workers: &'a UrlWorkerPool,
@@ -52,6 +54,7 @@ impl<'a> AppContext<'a> {
             telemetry: &TELEMETRY,
             rate_limiters: &RATE_LIMITERS,
             inline_debounce: &INLINE_DEBOUNCE,
+            inline_cache_tokens: &INLINE_CACHE_TOKENS,
             singleflight: &SINGLEFLIGHT,
             keep_alive: &KEEP_ALIVE,
             url_workers: &URL_WORKERS,
@@ -316,6 +319,7 @@ pub(crate) mod test_support {
         telemetry: Telemetry,
         rate_limiters: RateLimiters,
         inline_debounce: InlineDebounce,
+        inline_cache_tokens: InlineCacheTokens,
         singleflight: SingleFlight,
         keep_alive: KeepAliveRegistry,
         url_workers: UrlWorkerPool,
@@ -334,6 +338,7 @@ pub(crate) mod test_support {
                 telemetry: Telemetry::new(),
                 rate_limiters: RateLimiters::new(),
                 inline_debounce: InlineDebounce::new(),
+                inline_cache_tokens: InlineCacheTokens::new(),
                 singleflight: SingleFlight::new(),
                 keep_alive: KeepAliveRegistry::new(),
                 url_workers: UrlWorkerPool::new(),
@@ -352,6 +357,7 @@ pub(crate) mod test_support {
                 telemetry: &self.telemetry,
                 rate_limiters: &self.rate_limiters,
                 inline_debounce: &self.inline_debounce,
+                inline_cache_tokens: &self.inline_cache_tokens,
                 singleflight: &self.singleflight,
                 keep_alive: &self.keep_alive,
                 url_workers: &self.url_workers,

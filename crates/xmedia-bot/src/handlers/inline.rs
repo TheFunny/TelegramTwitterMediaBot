@@ -4,15 +4,20 @@
 
 use super::inline_debounce::{INLINE_CACHE_SECS, INLINE_DEBOUNCE};
 use crate::ctx::AppContext;
+use crate::i18n::{Locale, resolve_locale_from};
 use crate::link_cache::{CachedMediaKind, CachedPost};
+use crate::media_sender::InlineAnswerOptions;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{
-    FileId, InlineQuery, InlineQueryResult, InlineQueryResultCachedMpeg4Gif,
-    InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, InlineQueryResultGif,
-    InlineQueryResultMpeg4Gif, InlineQueryResultPhoto, InlineQueryResultVideo, ParseMode,
+    FileId, InlineQuery, InlineQueryResult, InlineQueryResultArticle,
+    InlineQueryResultCachedMpeg4Gif, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo,
+    InlineQueryResultGif, InlineQueryResultMpeg4Gif, InlineQueryResultPhoto,
+    InlineQueryResultVideo, InlineQueryResultsButton, InlineQueryResultsButtonKind,
+    InputMessageContent, InputMessageContentText, ParseMode,
 };
 use x_media::media::Media;
+use x_media::site::Fetched;
 
 /// Handles the synchronous / immediate inline paths (allowlist, empty or
 /// unsupported query, link-cache hit). Returns `Ok(Some(key))` only when the
@@ -44,7 +49,7 @@ async fn preflight_inline_query(
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
         log::debug!("inline link cache hit for [key={key}] user={user_id}");
         ctx.inline_debounce.cancel(user_id);
-        if let Err(e) = answer_cached(ctx, query.id.clone(), &cached).await {
+        if let Err(e) = answer_cached(ctx, query, &key, &cached).await {
             log::error!(
                 "inline cached answer failed for [key={key}]: {}",
                 super::log_escape(&e.to_string())
@@ -102,21 +107,42 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
 
 async fn answer_cached(
     ctx: &AppContext<'_>,
-    query_id: teloxide::types::InlineQueryId,
+    query: &InlineQuery,
+    key: &str,
     cached: &CachedPost,
 ) -> Result<bool, RequestError> {
+    let uid = query.from.id.0 as i64;
+    let chat_data = ctx.chat_store.get(uid).await;
+    let locale = resolve_locale_from(
+        chat_data.language,
+        query.from.language_code.as_deref(),
+        ctx.config.default_language,
+    );
+    let site = key.split(':').next().unwrap_or("");
+    let format = chat_data.format_for(site);
     let caption =
-        crate::send::render_cached_caption(cached, "", ctx.config.caption_quote_text_chars);
+        crate::send::render_cached_caption(cached, &format, ctx.config.caption_quote_text_chars);
     let results = cached_inline_results(cached, &caption);
+    if results.is_empty() && !cached.media.is_empty() && x_media::site::is_enabled(&cached.url) {
+        return answer_cache_prompt(
+            ctx,
+            query.id.clone(),
+            query.from.id.0,
+            &cached.url,
+            key,
+            locale,
+        )
+        .await;
+    }
     let non_empty = !results.is_empty();
-    answer(ctx.sender, query_id, results).await?;
+    answer(ctx.sender, query.id.clone(), results).await?;
     Ok(non_empty)
 }
 
 /// Answers the inline query behind a post URL. Returns `Ok(true)` when a
 /// non-empty answer was sent (cached by Telegram for [`INLINE_CACHE_SECS`]), or
-/// `Ok(false)` when an empty answer was sent (`cache_time = 0`, must not
-/// suppress future repeats).
+/// `Ok(false)` when an empty answer (with or without a cache-in-PM button) was
+/// sent (`cache_time = 0`, must not suppress future repeats).
 async fn answer_inline_query(
     ctx: &AppContext<'_>,
     query: InlineQuery,
@@ -138,13 +164,13 @@ async fn answer_inline_query(
     // cache: its Telegram file ids make the answer instant, and — unlike a URL
     // result, which Telegram must fetch itself — they carry media that a
     // hotlink-protected host (pixiv's pximg.net) or a locally encoded file
-    // (ugoira MP4, bsky remux) can never serve inline. That media used to be
-    // skipped outright, so a pixiv link answered empty.
+    // (ugoira MP4, bsky remux) can never serve inline.
     if let Some(cached) = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await {
-        return answer_cached(ctx, query.id, &cached).await;
+        return answer_cached(ctx, &query, &key, &cached).await;
     }
     let uid = query.from.id.0 as i64;
-    if x_media::site::supports_inline_fetch(query_text)
+    if x_media::site::is_enabled(query_text)
+        && x_media::site::supports_inline_fetch(query_text)
         && !ctx.config.admin_ids.contains(&uid)
         && ctx.rate_limiters.try_acquire_user_fetch(uid).is_some()
     {
@@ -157,23 +183,58 @@ async fn answer_inline_query(
     // header-protected media.
     match x_media::site::fetch_inline(query_text).await {
         Ok(Some(fetched)) => {
-            // Inline results have the same 1024-char caption limit as regular
-            // messages; truncate and apply long-post quoting once here for all
-            // items using the built-in caption (there is no chat format).
+            let chat_data = ctx.chat_store.get(uid).await;
+            let locale = resolve_locale_from(
+                chat_data.language,
+                query.from.language_code.as_deref(),
+                ctx.config.default_language,
+            );
+            let format = chat_data.format_for(fetched.site_id);
             let caption = crate::send::render_fetched_caption(
                 &fetched,
-                "",
+                &format,
                 ctx.config.caption_quote_text_chars,
             );
-            let video_title =
-                inline_video_title(&fetched.title, &fetched.content, &fetched.source_url);
-            let results = fetched_inline_results(&fetched.media, &video_title, &caption);
-            let non_empty = !results.is_empty();
-            answer(ctx.sender, query.id, results).await?;
-            Ok(non_empty)
+            let (results, needs_private_cache) = build_fetched_inline_results(&fetched, &caption);
+            if !results.is_empty() {
+                answer(ctx.sender, query.id, results).await?;
+                return Ok(true);
+            }
+            if needs_private_cache {
+                return answer_cache_prompt(
+                    ctx,
+                    query.id,
+                    query.from.id.0,
+                    query_text,
+                    &key,
+                    locale,
+                )
+                .await;
+            }
+            answer_empty(ctx.sender, query.id, &key).await
         }
         Ok(None) => {
-            log::debug!("inline: no site match for [key={key}] user={uid}");
+            // An enabled site whose uncached media cannot be fetched by
+            // Telegram directly (e.g. Pixiv): offer a button to jump to private
+            // chat, parse & cache the post, and return.
+            if x_media::site::is_enabled(query_text) {
+                let chat_data = ctx.chat_store.get(uid).await;
+                let locale = resolve_locale_from(
+                    chat_data.language,
+                    query.from.language_code.as_deref(),
+                    ctx.config.default_language,
+                );
+                return answer_cache_prompt(
+                    ctx,
+                    query.id,
+                    query.from.id.0,
+                    query_text,
+                    &key,
+                    locale,
+                )
+                .await;
+            }
+            log::debug!("inline: no enabled site match for [key={key}] user={uid}");
             answer_empty(ctx.sender, query.id, &key).await
         }
         Err(err) => {
@@ -187,6 +248,41 @@ async fn answer_inline_query(
             answer_empty(ctx.sender, query.id, &key).await
         }
     }
+}
+
+async fn answer_cache_prompt(
+    ctx: &AppContext<'_>,
+    id: teloxide::types::InlineQueryId,
+    user_id: u64,
+    url: &str,
+    key: &str,
+    locale: Locale,
+) -> Result<bool, RequestError> {
+    let start_param = ctx.inline_cache_tokens.issue(user_id, url, key);
+    let button = InlineQueryResultsButton {
+        text: crate::tr!(locale, "inline.cache_button"),
+        kind: InlineQueryResultsButtonKind::StartParameter(start_param),
+    };
+    if let Err(e) = ctx
+        .sender
+        .answer_inline_query(
+            id,
+            Vec::new(),
+            InlineAnswerOptions {
+                cache_time: 0,
+                is_personal: true,
+                button: Some(button),
+            },
+        )
+        .await
+    {
+        log::error!(
+            "inline cache-prompt answer failed for [key={key}]: {}",
+            super::log_escape(&e.to_string())
+        );
+        return Err(e);
+    }
+    Ok(false)
 }
 
 async fn answer_empty(
@@ -204,15 +300,65 @@ async fn answer_empty(
     Ok(false)
 }
 
-fn cap_inline_title(s: &str) -> String {
-    const MAX_INLINE_TITLE_CHARS: usize = 64;
-    if s.chars().count() <= MAX_INLINE_TITLE_CHARS {
+fn cap_inline_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
         s.to_string()
     } else {
-        let mut out: String = s.chars().take(MAX_INLINE_TITLE_CHARS - 1).collect();
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
         out.push('…');
         out
     }
+}
+
+fn cap_inline_title(s: &str) -> String {
+    cap_inline_chars(s, 64)
+}
+
+fn inline_article_title(fetched: &Fetched) -> String {
+    let author = fetched.author.trim();
+    if !author.is_empty() {
+        return cap_inline_title(author);
+    }
+    inline_video_title(&fetched.title, &fetched.content, &fetched.source_url)
+}
+
+fn inline_article_description(fetched: &Fetched) -> Option<String> {
+    let text = x_media::site::compose_text(&fetched.title, &fetched.content);
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!single_line.is_empty()).then(|| cap_inline_chars(&single_line, 120))
+}
+
+/// Builds inline results for a freshly fetched post and reports whether an
+/// empty result set was caused by unservable media (meaning the user can tap
+/// the private-chat cache button to process and cache it).
+fn build_fetched_inline_results(
+    fetched: &Fetched,
+    caption: &str,
+) -> (Vec<InlineQueryResult>, bool) {
+    let video_title = inline_video_title(&fetched.title, &fetched.content, &fetched.source_url);
+    let results = fetched_inline_results(&fetched.media, &video_title, caption);
+    if !results.is_empty() {
+        return (results, false);
+    }
+    if !fetched.inline_media_omitted && fetched.media.is_empty() {
+        if !caption.trim().is_empty() {
+            let mut article = InlineQueryResultArticle::new(
+                "text",
+                inline_article_title(fetched),
+                InputMessageContent::Text(
+                    InputMessageContentText::new(caption).parse_mode(ParseMode::Html),
+                ),
+            );
+            if let Some(desc) = inline_article_description(fetched) {
+                article = article.description(desc);
+            }
+            return (vec![InlineQueryResult::Article(article)], false);
+        }
+        return (Vec::new(), false);
+    }
+    // The post has media (either stripped during inline fetch or skipped for
+    // headers / missing thumbnails) that private chat can fetch and cache.
+    (Vec::new(), true)
 }
 
 /// Telegram rejects `InlineQueryResultVideo` / `CachedVideo` with an empty
@@ -444,20 +590,29 @@ fn cached_inline_results(cached: &CachedPost, caption: &str) -> Vec<InlineQueryR
 
 /// Answers with `results` (an empty vec uses `cache_time = 0` so caching the
 /// post shortly afterward works immediately; non-empty answers use
-/// [`INLINE_CACHE_SECS`]).
+/// [`INLINE_CACHE_SECS`] with `is_personal = true` so per-user `/set_format`
+/// customizations never leak across users).
 async fn answer(
     sender: &dyn crate::media_sender::MediaSender,
     id: teloxide::types::InlineQueryId,
     mut results: Vec<InlineQueryResult>,
 ) -> Result<(), RequestError> {
     results.truncate(50);
-    let cache_time = if results.is_empty() {
+    let opts = if results.is_empty() {
         log::debug!("inline: nothing Telegram can serve for the query; answering empty");
-        0
+        InlineAnswerOptions {
+            cache_time: 0,
+            is_personal: false,
+            button: None,
+        }
     } else {
-        INLINE_CACHE_SECS
+        InlineAnswerOptions {
+            cache_time: INLINE_CACHE_SECS,
+            is_personal: true,
+            button: None,
+        }
     };
-    sender.answer_inline_query(id, results, cache_time).await
+    sender.answer_inline_query(id, results, opts).await
 }
 
 #[cfg(test)]
@@ -871,5 +1026,140 @@ mod tests {
                 if p.photo_url.as_str() == "https://pbs.twimg.com/small.jpg"
                     && p.thumbnail_url.as_str() == "https://pbs.twimg.com/orig.jpg"
         ));
+    }
+
+    #[tokio::test]
+    async fn private_chat_set_format_applies_to_cached_inline_results_and_marks_personal() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        // User 5 configured a custom Twitter caption format in their private chat (chat_id == 5).
+        stores
+            .chat_store()
+            .update(5, |data| {
+                data.message_format
+                    .insert("twitter".into(), "[{author}] {content}".into());
+            })
+            .await
+            .unwrap();
+        let mut entry = cached_photo();
+        entry.author = "Alice".into();
+        entry.content = "Hello inline".into();
+        stores.link_cache().put("twitter:1", &entry).await;
+
+        let ctx = stores.ctx(&sender);
+        let answered = answer_inline_query(&ctx, inline_query("https://x.com/u/status/1"))
+            .await
+            .unwrap();
+        assert!(answered);
+        assert_eq!(
+            sender.inline_captions(),
+            vec![vec!["[Alice] Hello inline".to_string()]]
+        );
+        let opts = &sender.inline_options()[0];
+        assert_eq!(opts.cache_time, 300);
+        assert!(opts.is_personal);
+        assert!(opts.button.is_none());
+    }
+
+    #[test]
+    fn text_only_post_builds_article_while_omitted_media_requests_private_cache() {
+        use teloxide::types::{InlineQueryResult, InputMessageContent};
+        use x_media::site::{Fetched, PostMeta};
+
+        // 1. Genuinely text-only post -> InlineQueryResult::Article.
+        let text_post = Fetched::from_meta(
+            "twitter",
+            "https://x.com/u/status/1".into(),
+            "https://x.com/u/status/1\n<a href=\"https://x.com/u\">Alice</a>: Hello\nworld".into(),
+            PostMeta {
+                author: "Alice".into(),
+                author_url: "https://x.com/u".into(),
+                title: String::new(),
+                content: "Hello\nworld".into(),
+                tags: String::new(),
+            },
+            Vec::new(),
+            false,
+        );
+        let (results, needs_cache) =
+            super::build_fetched_inline_results(&text_post, "<b>Rendered</b>");
+        assert!(!needs_cache);
+        assert_eq!(results.len(), 1);
+        match &results[0] {
+            InlineQueryResult::Article(article) => {
+                assert_eq!(article.title, "Alice");
+                assert_eq!(article.description.as_deref(), Some("Hello world"));
+                match &article.input_message_content {
+                    InputMessageContent::Text(t) => assert_eq!(t.message_text, "<b>Rendered</b>"),
+                    other => panic!("expected Text content, got {other:?}"),
+                }
+            }
+            other => panic!("expected Article, got {other:?}"),
+        }
+
+        // 2. Video post whose HLS/WebM was stripped during fetch_inline -> needs private cache.
+        let mut omitted_video = Fetched::from_meta(
+            "bsky",
+            "https://bsky.app/profile/u/post/1".into(),
+            "https://bsky.app/profile/u/post/1\nAlice: clip".into(),
+            PostMeta {
+                author: "Alice".into(),
+                content: "clip".into(),
+                ..PostMeta::default()
+            },
+            Vec::new(),
+            false,
+        );
+        omitted_video.inline_media_omitted = true;
+        let (results, needs_cache) =
+            super::build_fetched_inline_results(&omitted_video, "clip caption");
+        assert!(results.is_empty());
+        assert!(needs_cache);
+    }
+
+    #[tokio::test]
+    async fn degraded_unservable_cached_post_offers_localized_pm_cache_button() {
+        use crate::i18n::Locale;
+        use teloxide::types::InlineQueryResultsButtonKind;
+
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(5, |data| {
+                data.language = Some(Locale::ZhCn);
+            })
+            .await
+            .unwrap();
+        let mut entry = cached_photo();
+        entry.media = vec![CachedMedia::new(
+            CachedMediaKind::Photo,
+            "",
+            "https://i.pximg.net/img-original/img/1.jpg",
+        )];
+        stores.link_cache().put("twitter:1", &entry).await;
+
+        let ctx = stores.ctx(&sender);
+        let answered = answer_inline_query(&ctx, inline_query("https://x.com/u/status/1"))
+            .await
+            .unwrap();
+        assert!(!answered);
+        let opts = &sender.inline_options()[0];
+        assert_eq!(opts.cache_time, 0);
+        assert!(opts.is_personal);
+        let button = opts.button.as_ref().expect("expected PM cache button");
+        assert!(button.text.contains("私聊"), "{}", button.text);
+        match &button.kind {
+            InlineQueryResultsButtonKind::StartParameter(param) => {
+                assert!(param.starts_with("cache_"), "{param}");
+                let pending = ctx
+                    .inline_cache_tokens
+                    .consume(5, param)
+                    .expect("token must be stored for user 5");
+                assert_eq!(pending.cache_key, "twitter:1");
+                assert_eq!(pending.url, "https://x.com/u/status/1");
+            }
+            other => panic!("expected StartParameter, got {other:?}"),
+        }
     }
 }

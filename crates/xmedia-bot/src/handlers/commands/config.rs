@@ -1001,7 +1001,12 @@ pub(super) async fn handle_set_format(
             })
             .await
         {
-            Ok((_, true)) => crate::tr!(locale, "format.reset_ok"),
+            Ok((_, true)) => {
+                if chat_id > 0 {
+                    ctx.inline_debounce.cancel(chat_id as u64);
+                }
+                crate::tr!(locale, "format.reset_ok")
+            }
             Ok((_, false)) => chat_state_save_error(locale),
             Err(()) => chat_state_read_error(locale),
         };
@@ -1032,7 +1037,12 @@ pub(super) async fn handle_set_format(
         })
         .await
     {
-        Ok((_, true)) => crate::tr!(locale, "format.set_ok"),
+        Ok((_, true)) => {
+            if chat_id > 0 {
+                ctx.inline_debounce.cancel(chat_id as u64);
+            }
+            crate::tr!(locale, "format.set_ok")
+        }
         Ok((_, false)) => chat_state_save_error(locale),
         Err(()) => chat_state_read_error(locale),
     };
@@ -1260,7 +1270,7 @@ mod tests {
         );
 
         // Subsequent commands respect chat override even though user language_code is zh-hans.
-        execute_command(&ctx, &zh_user, Command::Start)
+        execute_command(&ctx, &zh_user, Command::Start(String::new()))
             .await
             .unwrap();
         assert!(

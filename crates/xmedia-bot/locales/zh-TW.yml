@@ -213,6 +213,12 @@ admin:
   cache_entry_cleared_other: "已清除 %{url} 的快取（%{count} 筆）。"
   unrecognized_link: "無法識別此連結，請提供 %{sites} 貼文連結。"
 
+inline:
+  cache_button: "點擊私訊解析並快取此連結"
+  cache_ready: "已快取！點擊下方按鈕即可回到聊天室透過行內模式傳送。"
+  cache_ready_button: "📤 返回聊天行內傳送"
+  cache_token_expired: "此快取連結已過期或無效，請重新在行內模式貼上連結。"
+
 fetch_error:
   not_found: "找不到該貼文（可能已刪除、設為私密或無法存取）。"
   sensitive: "此貼文的媒體內容受限（年齡限制），需由機器人管理員設定 TWITTER_AUTH_TOKEN 才能擷取。"

@@ -11,6 +11,7 @@ mod chat_action;
 mod commands;
 mod extract;
 mod inline;
+mod inline_cache_tokens;
 mod inline_debounce;
 mod repair;
 mod singleflight;
@@ -21,14 +22,15 @@ mod urls;
 pub use callback::callback_query_handler;
 pub use commands::register_commands;
 pub use inline::inline_query_handler;
+pub use inline_cache_tokens::InlineCacheTokens;
 pub use inline_debounce::InlineDebounce;
 pub(crate) use repair::{repair_lost_local_media, run_bounded};
 pub use singleflight::SingleFlight;
 /// The resolved `$DATA_DIR/task_queue.db` path, for the startup config line.
 pub(crate) use statics::db_path;
 pub use statics::{
-    CHAT_STORE, CONFIG, DB, INLINE_DEBOUNCE, KEEP_ALIVE, LINK_CACHE, RATE_LIMITERS, SINGLEFLIGHT,
-    TASK_QUEUE, TELEMETRY, URL_WORKERS,
+    CHAT_STORE, CONFIG, DB, INLINE_CACHE_TOKENS, INLINE_DEBOUNCE, KEEP_ALIVE, LINK_CACHE,
+    RATE_LIMITERS, SINGLEFLIGHT, TASK_QUEUE, TELEMETRY, URL_WORKERS,
 };
 pub use url_workers::UrlWorkerPool;
 

@@ -9,12 +9,14 @@ mod admin;
 mod config;
 mod inspect;
 
+use super::inline_cache_tokens::INLINE_CACHE_PREFIX;
 use super::reply;
+use super::urls::{PostSend, url_media_with_cache};
 use crate::ctx::AppContext;
 use crate::i18n::{Locale, TelegramCommandScope, resolve_locale};
 use teloxide::RequestError;
 use teloxide::prelude::*;
-use teloxide::types::{BotCommand, Message, MessageId};
+use teloxide::types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId};
 use teloxide::utils::command::{BotCommands, ParseError};
 
 #[derive(BotCommands, Clone)]
@@ -23,8 +25,8 @@ use teloxide::utils::command::{BotCommands, ParseError};
     description = "Turn X/Pixiv/Bluesky/Misskey/Bilibili/Booru links into media messages"
 )]
 pub(crate) enum Command {
-    #[command(description = "Get started")]
-    Start,
+    #[command(description = "Get started", parse_with = parse_single_arg)]
+    Start(String),
     #[command(description = "Show command help")]
     Help,
     #[command(
@@ -211,17 +213,7 @@ pub(crate) async fn execute_command(
         .and_then(|user| user.language_code.as_deref());
     let locale = resolve_locale(ctx, message.chat.id.0, user_lang).await;
     match command {
-        Command::Start => {
-            ctx.sender
-                .send_message(
-                    message.chat.id,
-                    crate::tr!(locale, "start.welcome"),
-                    None,
-                    None,
-                )
-                .await?;
-            Ok(())
-        }
+        Command::Start(arg) => handle_start(ctx, message, arg, user_lang, locale).await,
         Command::Help => {
             ctx.sender
                 .send_message(message.chat.id, help_text(locale), None, None)
@@ -255,6 +247,99 @@ pub(crate) async fn execute_command(
         Command::Test(arg) => inspect::handle_test(ctx, message, arg, locale).await,
         Command::Debug(arg) => inspect::handle_debug(ctx, message, arg, locale).await,
     }
+}
+
+async fn handle_start(
+    ctx: &AppContext<'_>,
+    message: &Message,
+    arg: String,
+    user_lang: Option<&str>,
+    locale: Locale,
+) -> Result<(), RequestError> {
+    let payload = arg.trim();
+    if payload.starts_with(INLINE_CACHE_PREFIX) && message.chat.is_private() {
+        let Some(user_id) = message.from.as_ref().map(|u| u.id.0) else {
+            return reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(locale, "inline.cache_token_expired"),
+            )
+            .await;
+        };
+        let Some(pending) = ctx.inline_cache_tokens.consume(user_id, payload) else {
+            return reply_to_cmd(
+                ctx,
+                message,
+                crate::tr!(locale, "inline.cache_token_expired"),
+            )
+            .await;
+        };
+        let cached = ctx
+            .link_cache
+            .get(&pending.cache_key, ctx.config.link_cache_ttl)
+            .await;
+        if cached.is_none()
+            && !crate::handlers::check_user_fetch_limit(
+                ctx,
+                message.chat.id.0,
+                message.id,
+                Some(user_id as i64),
+                locale,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        log::info!(
+            "inline-cache start: sending [key={}] chat={} user={user_id}",
+            pending.cache_key,
+            message.chat.id.0
+        );
+        url_media_with_cache(
+            ctx,
+            message.chat.id.0,
+            message.id.0 as i64,
+            &pending.url,
+            Some(pending.cache_key.clone()),
+            cached,
+            PostSend::Suppressed,
+            user_lang,
+        )
+        .await;
+        // Offer a one-tap button back to inline mode only when the link is now
+        // cached and servable.
+        if ctx
+            .link_cache
+            .get(&pending.cache_key, ctx.config.link_cache_ttl)
+            .await
+            .is_some()
+        {
+            let markup =
+                InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::switch_inline_query(
+                    crate::tr!(locale, "inline.cache_ready_button"),
+                    pending.url,
+                )]]);
+            let _ = ctx
+                .sender
+                .send_message(
+                    message.chat.id,
+                    crate::tr!(locale, "inline.cache_ready"),
+                    None,
+                    Some(markup),
+                )
+                .await;
+        }
+        return Ok(());
+    }
+    ctx.sender
+        .send_message(
+            message.chat.id,
+            crate::tr!(locale, "start.welcome"),
+            None,
+            None,
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) fn is_bot_admin(ctx: &AppContext<'_>, message: &Message) -> bool {
@@ -579,7 +664,11 @@ mod tests {
     fn every_documented_invocation_parses() {
         type Check = fn(&Command) -> bool;
         let cases: Vec<(&str, Check)> = vec![
-            ("/start", |c| matches!(c, Command::Start)),
+            ("/start", |c| matches!(c, Command::Start(a) if a.is_empty())),
+            (
+                "/start cache_0123456789abcdef",
+                |c| matches!(c, Command::Start(a) if a == "cache_0123456789abcdef"),
+            ),
             ("/help", |c| matches!(c, Command::Help)),
             (
                 "/language",
@@ -727,5 +816,90 @@ mod tests {
             Ok(Command::Help)
         ));
         assert!(Command::parse("/help@other_bot", "test_bot").is_err());
+    }
+
+    #[tokio::test]
+    async fn start_cache_token_sends_suppressed_and_offers_return_button_or_reports_expiry() {
+        use crate::ctx::test_support::{MessageBuilder, cached_photo};
+        use teloxide::types::InlineKeyboardButtonKind;
+
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
+        let stores = TestStores::new();
+        // Configure a forward channel on chat 5 to prove `/start cache_<token>`
+        // uses PostSend::Suppressed and never forwards or opens an edit prompt.
+        stores
+            .chat_store()
+            .update(5, |data| {
+                data.forward_channel_id = Some(-100123);
+                data.edit_before_forward = true;
+            })
+            .await
+            .unwrap();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+
+        let ctx = stores.ctx(&sender);
+        let param = ctx
+            .inline_cache_tokens
+            .issue(5, "https://x.com/u/status/1", "twitter:1");
+
+        // Another user cannot consume user 5's token.
+        let wrong_user_msg = MessageBuilder::private(99, &format!("/start {param}"))
+            .user(99)
+            .build();
+        let wrong_sender = MockSender::ok(vec![Outcome::MessageOk]);
+        execute_command(
+            &stores.ctx(&wrong_sender),
+            &wrong_user_msg,
+            Command::Start(param.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            wrong_sender.messages()[0].contains("expired"),
+            "{:?}",
+            wrong_sender.messages()
+        );
+        assert_eq!(ctx.inline_cache_tokens.len(), 1);
+
+        // Owner consumes the token: sends media without forwarding + sends return button.
+        let owner_msg = MessageBuilder::private(5, &format!("/start {param}"))
+            .user(5)
+            .build();
+        execute_command(&ctx, &owner_msg, Command::Start(param.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ctx.inline_cache_tokens.len(), 0);
+        assert!(sender.calls().contains(&"send_media_group"));
+        assert!(
+            !sender.calls().contains(&"copy_messages"),
+            "cache start must suppress forwarding"
+        );
+        let return_markup = sender
+            .markups()
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("expected switch_inline_query return button");
+        match &return_markup.inline_keyboard[0][0].kind {
+            InlineKeyboardButtonKind::SwitchInlineQuery(q) => {
+                assert_eq!(q, "https://x.com/u/status/1");
+            }
+            other => panic!("expected SwitchInlineQuery button, got {other:?}"),
+        }
+
+        // Replaying the same token reports expired.
+        let replay_sender = MockSender::ok(vec![Outcome::MessageOk]);
+        execute_command(
+            &stores.ctx(&replay_sender),
+            &owner_msg,
+            Command::Start(param),
+        )
+        .await
+        .unwrap();
+        assert!(
+            replay_sender.messages()[0].contains("expired"),
+            "{:?}",
+            replay_sender.messages()
+        );
     }
 }

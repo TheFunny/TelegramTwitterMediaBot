@@ -2,6 +2,7 @@
 //! pool (and the three stores built on it), configuration, and in-memory
 //! runtime services assembled into [`crate::ctx::AppContext`].
 
+use super::inline_cache_tokens::InlineCacheTokens;
 use super::inline_debounce::InlineDebounce;
 use super::singleflight::SingleFlight;
 use super::url_workers::UrlWorkerPool;
@@ -44,6 +45,7 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(Config::load);
 pub static TELEMETRY: LazyLock<Telemetry> = LazyLock::new(Telemetry::new);
 pub static RATE_LIMITERS: LazyLock<RateLimiters> = LazyLock::new(RateLimiters::new);
 pub static INLINE_DEBOUNCE: LazyLock<InlineDebounce> = LazyLock::new(InlineDebounce::new);
+pub static INLINE_CACHE_TOKENS: LazyLock<InlineCacheTokens> = LazyLock::new(InlineCacheTokens::new);
 pub static SINGLEFLIGHT: LazyLock<SingleFlight> = LazyLock::new(SingleFlight::new);
 pub static KEEP_ALIVE: LazyLock<KeepAliveRegistry> = LazyLock::new(KeepAliveRegistry::new);
 pub static URL_WORKERS: LazyLock<UrlWorkerPool> = LazyLock::new(UrlWorkerPool::new);
