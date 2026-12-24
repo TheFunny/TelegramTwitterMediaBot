@@ -2,10 +2,10 @@
 
 bot:
   description: >-
-    X/Twitter・Pixiv・Bluesky・Misskey (misskey.io)・Bilibili の投稿リンクを送ると、
-    画像・動画・GIF をタイトル・作者・タグ付きで取得して返します。
+    X/Twitter・Pixiv・Bluesky・Misskey (misskey.io)・Bilibili・Danbooru・Gelbooru・
+    Yande.re・Konachan の投稿リンクを送ると、画像・動画・GIF をタイトル・作者・タグ付きで取得して返します。
     リンクの直接送信は個人チャット専用です（グループではインラインモードをご利用ください）。/help でコマンド一覧を表示します。
-  short_description: "X / Pixiv / Bluesky / Misskey / Bilibili の投稿リンクをメディアに変換"
+  short_description: "X / Pixiv / Bluesky / Misskey / Bilibili・Danbooru 等のリンクをメディアに変換"
 
 commands:
   start: "使い方を表示"
@@ -31,13 +31,13 @@ start:
   welcome: |-
     投稿リンクを送ると、画像・動画・GIF をタイトル・作者・タグ付きでお返しします。
 
-    対応サイト：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili
+    対応サイト：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili、Danbooru、Gelbooru、Yande.re、Konachan
     個人チャットではリンクをそのまま送信してください。グループではインラインモード（@ を入力してこのボットを選び、リンクを貼り付け）をご利用ください。
 
     コマンド一覧は /help で確認できます。
 
 help:
-  header: "X / Pixiv / Bluesky / Misskey / Bilibili のリンクをメディアメッセージに変換"
+  header: "X / Pixiv / Bluesky / Misskey / Bilibili / Danbooru / Gelbooru / Yande.re / Konachan のリンクをメディアメッセージに変換"
   footer: |-
     引数の指定方法
       /language [言語コード|auto] — チャット言語の確認・切り替え

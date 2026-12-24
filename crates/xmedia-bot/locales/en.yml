@@ -3,10 +3,11 @@
 
 bot:
   description: >-
-    Send a post link from X/Twitter, Pixiv, Bluesky, Misskey (misskey.io) or Bilibili
-    and get its images, videos and GIFs back with the title, author and tags.
-    Links are handled in private chats; a group can use inline mode. /help lists every command.
-  short_description: "Post links (X, Pixiv, Bluesky, Misskey, Bilibili) -> media messages"
+    Send a post link from X/Twitter, Pixiv, Bluesky, Misskey (misskey.io), Bilibili,
+    Danbooru, Gelbooru, Yande.re or Konachan and get its images, videos and GIFs back
+    with the title, author and tags. Links are handled in private chats; a group can use
+    inline mode. /help lists every command.
+  short_description: "Post links (X, Pixiv, Bluesky, Misskey, Bilibili, Danbooru, Gelbooru, Yande.re, Konachan) -> media"
 
 commands:
   start: "Get started"
@@ -32,13 +33,13 @@ start:
   welcome: |-
     Send me a post link and I'll send back its images, videos and GIFs with the title, author and tags.
 
-    Supported: X/Twitter, Pixiv, Bluesky, Misskey (misskey.io), Bilibili.
+    Supported: X/Twitter, Pixiv, Bluesky, Misskey (misskey.io), Bilibili, Danbooru, Gelbooru, Yande.re, Konachan.
     In a private chat just paste the link. In a group, use inline mode (type @, pick me, then the link).
 
     /help lists every command.
 
 help:
-  header: "Turn X/Pixiv/Bluesky/Misskey/Bilibili links into media messages"
+  header: "Turn X/Pixiv/Bluesky/Misskey/Bilibili/Danbooru/Gelbooru/Yande.re/Konachan links into media messages"
   footer: |-
     Arguments
       /language [code|auto] — view or switch chat language

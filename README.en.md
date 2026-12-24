@@ -2,11 +2,11 @@
 
 [中文](README.md)
 
-A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misskey (`misskey.io`), and Bilibili dynamics into media messages with title, author, and tags.
+A Telegram bot that converts post links from X / Twitter, Pixiv, Bluesky, Misskey (`misskey.io`), Bilibili dynamics, and Danbooru / Gelbooru / Yande.re / Konachan into media messages with title, author, and tags.
 
 ## Features
 
-- **Multi-site media fetching**: Images, videos, and GIFs; automatically transcodes Pixiv ugoira, Bluesky HLS, and Misskey WebM videos to MP4; sends Bilibili dynamic images/GIFs (cover image for embedded videos)
+- **Multi-site media fetching**: Images, videos, and GIFs; automatically transcodes Pixiv ugoira, Bluesky HLS, and Misskey/Booru WebM videos to MP4; sends Bilibili dynamic images/GIFs (cover image for embedded videos); supports Danbooru, Gelbooru, Yande.re, and Konachan with original/sample fallbacks and tag metadata
 - **Smart formatting & handling**: Splits media into batches of 10 and auto-compresses oversized photos; delivers text-only posts as HTML messages and collapses long post bodies into expandable blockquotes
 - **Inline mode & caching**: Supports `@bot <link>` inline queries (skips uncached media requiring a Referer or local transcoding); caches Telegram `file_id`s locally to re-send repeat links without re-fetching
 - **Multi-target forwarding, routing & interactive editing**: Bind multiple named channels or supergroup Forum Topics with automatic NSFW/per-site routing; the edit-before-forward status card supports target switching, spoiler & silent toggles, 3-state lossless original file mode (`off`/`attach`/`replace`), caption restore, paginated templates, and per-site caption formats
@@ -84,6 +84,8 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv refresh token; Pixiv is disabled when unset |
 | `TWITTER_AUTH_TOKEN` | — | Logged-in x.com `auth_token` cookie, used for NSFW tweets and as a fallback when anonymous guest GraphQL fails |
 | `BILIBILI_COOKIE` | — | Full Bilibili cookie string (`SESSDATA=…; bili_jct=…`), needed only if egress IP stays risk-controlled (`-352`/412) |
+| `DANBOORU_USERNAME` / `DANBOORU_API_KEY` | — | Optional Danbooru username & API key (HTTP Basic Auth) for higher rate limits and account-gated posts; public posts work anonymously |
+| `GELBOORU_USER_ID` / `GELBOORU_API_KEY` | — | Gelbooru `user_id` & `api_key` (required by Gelbooru's API); Gelbooru is disabled when unset |
 | `BOT_ADMIN` | — | Comma-separated admin chat IDs for start/stop notices, auth/risk-control alerts, and admin commands |
 | `ALLOWED_USERS` / `ALLOWED_CHATS` | — | Optional comma-separated user/chat ID allowlists; open to all when both are unset, and admins are always allowed |
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | Edit-before-forward prompt expiry in seconds |
@@ -120,7 +122,7 @@ Requires public port 80 (`http-01` validation); certificates last ~7 days and re
 | `/set_template <name>` | Reply to a message containing `[]` to save a template (`[]` is replaced with the post URL) |
 | `/remove_template <name>` | Delete a saved template |
 | `/settings` | Show this chat's forwarding, format, and template settings |
-| `/set_format <site> <format>` | Customize caption format for a site (`twitter`/`bsky`/`pixiv`/`misskey`/`bilibili`; placeholders: `{url}` `{author}` `{author_url}` `{title}` `{content}` `{tags}`; `-` resets to default) |
+| `/set_format <site> <format>` | Customize caption format for a site (`twitter`/`bsky`/`pixiv`/`misskey`/`bilibili`/`danbooru`/`gelbooru`/`yandere`/`konachan`; placeholders: `{url}` `{author}` `{author_url}` `{title}` `{content}` `{tags}`; `-` resets to default) |
 | `/test <link>` | Send media without forwarding or opening an edit prompt |
 | `/debug <link>` | Parse a link and preview metadata and caption without sending media |
 | `/clear_cache [link]` | Clear link cache (admin only; omit link to clear all) |

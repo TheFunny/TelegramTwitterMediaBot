@@ -2,11 +2,11 @@
 
 [English](README.en.md)
 
-将 X / Twitter、Pixiv、Bluesky、Misskey (`misskey.io`) 和 Bilibili 动态链接转换为 Telegram 媒体消息的机器人，附带标题、作者与标签。
+将 X / Twitter、Pixiv、Bluesky、Misskey (`misskey.io`)、Bilibili 动态以及 Danbooru / Gelbooru / Yande.re / Konachan 链接转换为 Telegram 媒体消息的机器人，附带标题、作者与标签。
 
 ## 功能
 
-- **多平台媒体抓取**：支持图片、视频与 GIF；Pixiv ugoira 动图、Bluesky HLS 与 Misskey WebM 视频自动转码为 MP4；Bilibili 动态支持图片/动图（内嵌视频发送封面）
+- **多平台媒体抓取**：支持图片、视频与 GIF；Pixiv ugoira 动图、Bluesky HLS 与 Misskey/Booru WebM 视频自动转码为 MP4；Bilibili 动态支持图片/动图（内嵌视频发送封面）；Danbooru/Gelbooru/Yande.re/Konachan 自动映射原图、降级回退图与分级标签
 - **智能排版与处理**：多图按每批 10 张发送，超限图片自动压缩；纯文字帖以 HTML 文本发送，长正文自动收起为可折叠引用块
 - **内联模式与缓存**：支持 `@bot <链接>` 内联发送（需 Referer 或本地转码的媒体在未缓存时跳过）；发送成功后缓存 Telegram `file_id`，重复链接直接本地重发
 - **多目标转发、路由与交互编辑**：支持绑定多个命名转发频道或超级群组 Forum Topic 话题、按敏感度（NSFW）/站点自动路由；转发前编辑卡片支持原地切换目标、剧透遮罩、静默转发、三态原图文件模式（关闭/附带原图/仅发原图）、一键恢复原案、分页模板套用，以及按站点自定义 caption 格式
@@ -84,6 +84,8 @@ cargo run -p xmedia-bot
 | `PIXIV_REFRESH_TOKEN` | — | Pixiv 刷新令牌；未设置则禁用 Pixiv |
 | `TWITTER_AUTH_TOKEN` | — | x.com 登录态 Cookie `auth_token`，用于获取 NSFW 推文及在匿名访客接口受限时回退至登录态 GraphQL |
 | `BILIBILI_COOKIE` | — | B 站完整 Cookie 串（`SESSDATA=…; bili_jct=…`），仅出口 IP 持续风控（`-352`/412）时需要 |
+| `DANBOORU_USERNAME` / `DANBOORU_API_KEY` | — | Danbooru 用户名与 API Key（可选，HTTP Basic Auth）；公开帖子可匿名抓取，配置后可提升限流并访问受限帖 |
+| `GELBOORU_USER_ID` / `GELBOORU_API_KEY` | — | Gelbooru 账号 `user_id` 与 `api_key`（Gelbooru API 强制要求）；未设置则禁用 Gelbooru |
 | `BOT_ADMIN` | — | 管理员聊天 ID（逗号分隔），用于接收启停通知、风控/鉴权告警与管理员命令 |
 | `ALLOWED_USERS` / `ALLOWED_CHATS` | — | 允许使用机器人的用户 ID / 聊天 ID 白名单（逗号分隔）；两者均未设置时不限制，管理员始终不受限制 |
 | `EDIT_MESSAGE_TTL_SECONDS` | `86400` | 转发前编辑提示的过期时间（秒） |
@@ -120,7 +122,7 @@ cargo run -p xmedia-bot
 | `/set_template <名称>` | 回复一条包含 `[]` 的消息保存为模板（转发时 `[]` 替换为原帖链接） |
 | `/remove_template <名称>` | 删除指定模板 |
 | `/settings` | 查看当前聊天的转发、格式与模板配置 |
-| `/set_format <站点> <格式>` | 自定义站点 caption 格式（站点：`twitter`/`bsky`/`pixiv`/`misskey`/`bilibili`；占位符：`{url}` `{author}` `{author_url}` `{title}` `{content}` `{tags}`；填 `-` 恢复默认） |
+| `/set_format <站点> <格式>` | 自定义站点 caption 格式（站点：`twitter`/`bsky`/`pixiv`/`misskey`/`bilibili`/`danbooru`/`gelbooru`/`yandere`/`konachan`；占位符：`{url}` `{author}` `{author_url}` `{title}` `{content}` `{tags}`；填 `-` 恢复默认） |
 | `/test <链接>` | 发送媒体但不触发频道转发或编辑提示 |
 | `/debug <链接>` | 仅解析链接并返回元数据与 caption 预览，不发送媒体 |
 | `/clear_cache [链接]` | 清空链接缓存（仅管理员；省略链接清空全部） |

@@ -20,7 +20,7 @@ use teloxide::utils::command::{BotCommands, ParseError};
 #[derive(BotCommands, Clone)]
 #[command(
     rename_rule = "snake_case",
-    description = "Turn X/Pixiv/Bluesky/Misskey/Bilibili links into media messages"
+    description = "Turn X/Pixiv/Bluesky/Misskey/Bilibili/Booru links into media messages"
 )]
 pub(crate) enum Command {
     #[command(description = "Get started")]

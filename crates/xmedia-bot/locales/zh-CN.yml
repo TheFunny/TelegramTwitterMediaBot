@@ -2,10 +2,11 @@
 
 bot:
   description: >-
-    发送 X/Twitter、Pixiv、Bluesky、Misskey (misskey.io) 或 Bilibili 帖子链接，
+    发送 X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili 或
+    Danbooru / Gelbooru / Yande.re / Konachan 帖子链接，
     自动获取其中的图片、视频和动图，并附带标题、作者和标签。
     私聊可直接发送链接，群组请使用内联模式。发送 /help 查看全部命令。
-  short_description: "将 X / Pixiv / Bluesky / Misskey / Bilibili 帖子链接转为媒体消息"
+  short_description: "将 X / Pixiv / Bluesky / Misskey / Bilibili 及 Danbooru 等图站链接转为媒体消息"
 
 commands:
   start: "开始使用"
@@ -31,13 +32,13 @@ start:
   welcome: |-
     直接发送帖子链接，我会返回其中的图片、视频和动图，并附带标题、作者与标签。
 
-    支持站点：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili。
+    支持站点：X/Twitter、Pixiv、Bluesky、Misskey (misskey.io)、Bilibili、Danbooru、Gelbooru、Yande.re、Konachan。
     私聊中直接粘贴链接即可；在群组中请使用内联模式（输入 @ 选择本机器人后粘贴链接）。
 
     发送 /help 查看全部命令。
 
 help:
-  header: "将 X / Pixiv / Bluesky / Misskey / Bilibili 链接转为媒体消息"
+  header: "将 X / Pixiv / Bluesky / Misskey / Bilibili / Danbooru / Gelbooru / Yande.re / Konachan 链接转为媒体消息"
   footer: |-
     参数说明
       /language [语言码|auto] — 查看或切换聊天语言
