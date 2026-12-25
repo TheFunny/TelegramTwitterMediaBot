@@ -77,7 +77,9 @@ fn sweep_temp_dir(dir: &std::path::Path, older_than: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let cutoff = std::time::SystemTime::now() - older_than;
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
+        return 0;
+    };
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();

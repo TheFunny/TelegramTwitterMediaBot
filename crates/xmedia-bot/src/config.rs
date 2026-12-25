@@ -130,7 +130,7 @@ impl Config {
         };
 
         let parse_u64 = |name: &str, default: u64| match lookup(name) {
-            Some(v) => v.parse::<u64>().unwrap_or_else(|_| {
+            Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
                 log::warn!("invalid {name}; using default {default}");
                 default
             }),
@@ -144,7 +144,7 @@ impl Config {
             name: &str,
         ) -> Option<T> {
             lookup(name).and_then(|s| {
-                s.parse::<T>().ok().or_else(|| {
+                s.trim().parse::<T>().ok().or_else(|| {
                     log::warn!("invalid {name}");
                     None
                 })
@@ -198,7 +198,7 @@ impl Config {
         };
 
         let webhook_enabled = lookup("WEBHOOK")
-            .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"));
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
         // The webhook settings are consumed by `.expect()` in main when
         // WEBHOOK=true, so an unparseable value fails fast at startup with a
         // clear message; still log here for the WEBHOOK=false case.
@@ -207,8 +207,12 @@ impl Config {
         let webhook_port = parse_opt::<u16>(&lookup, "WEBHOOK_PORT");
         // Empty strings count as unset (e.g. `-e WEBHOOK_CERT=` to disable a
         // value that would otherwise come from `.env`).
-        let webhook_cert = lookup("WEBHOOK_CERT").filter(|s| !s.is_empty());
-        let webhook_secret_token = lookup("WEBHOOK_SECRET_TOKEN").filter(|s| !s.is_empty());
+        let webhook_cert = lookup("WEBHOOK_CERT")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let webhook_secret_token = lookup("WEBHOOK_SECRET_TOKEN")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Config {
             admin_ids,
@@ -263,6 +267,8 @@ mod tests {
     fn webhook_flag_is_a_case_insensitive_truth_table() {
         for (value, expected) in [
             ("true", true),
+            ("true ", true),
+            (" TRUE\r", true),
             ("TRUE", true),
             ("Yes", true),
             ("1", true),
