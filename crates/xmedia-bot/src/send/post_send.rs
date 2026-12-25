@@ -20,12 +20,42 @@ use crate::state::{
 use std::sync::Arc;
 use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId};
 
+/// Merges `incoming` into an existing [`CachedMedia`] slot without ever
+/// overwriting a valid `file_id` or HTTP(S) URL with an empty or non-HTTP one.
+/// Returns `true` when `slot` was improved.
+fn merge_cached_slot(slot: &mut CachedMedia, incoming: CachedMedia) -> bool {
+    let mut changed = false;
+    if slot.is_degraded() && incoming.has_file_id() {
+        slot.kind = incoming.kind;
+        slot.file_id = incoming.file_id;
+        changed = true;
+    }
+    if !is_http_url(&slot.url) && is_http_url(&incoming.url) {
+        slot.url = incoming.url;
+        changed = true;
+    }
+    if slot.fallback_url.is_none()
+        && let Some(fallback) = incoming.fallback_url.filter(|u| is_http_url(u))
+    {
+        slot.fallback_url = Some(fallback);
+        changed = true;
+    }
+    if slot.thumbnail_url.is_none()
+        && let Some(thumb) = incoming.thumbnail_url.filter(|u| is_http_url(u))
+    {
+        slot.thumbnail_url = Some(thumb);
+        changed = true;
+    }
+    changed
+}
+
 /// Persists a successful send under the post's cache key.
 ///
 /// - For **partial sends** (`meta.selected_indices = Some(indices)`), merges
 ///   each newly obtained `file_id` into the full page list at its original
 ///   index (reloading the latest cached entry first so concurrent partial
-///   sends do not clobber each other).
+///   sends do not clobber each other and never overwriting valid `file_id`s or
+///   HTTP(S) URLs with empty slots).
 /// - For **full sends**, writes when the entry was fresh or had any degraded
 ///   slot missing a `file_id`, leaving fully healthy cached entries untouched.
 pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Vec<CachedMedia>) {
@@ -40,38 +70,49 @@ pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Ve
     };
     if let Some(indices) = task.send_meta().and_then(|m| m.selected_indices.as_deref()) {
         let existing = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
-        let existed = existing.is_some();
+        let mut changed = false;
         let mut post = match existing {
-            Some(current) if current.media.len() == cache_data.media.len() => current,
-            _ => cache_data.clone(),
+            Some(mut current)
+                if !current.media.is_empty()
+                    && (cache_data.media.is_empty()
+                        || current.media.len() == cache_data.media.len()) =>
+            {
+                for (slot, snap) in current.media.iter_mut().zip(cache_data.media.iter()) {
+                    if merge_cached_slot(slot, snap.clone()) {
+                        changed = true;
+                    }
+                }
+                current
+            }
+            _ => {
+                changed = !cache_data.media.is_empty();
+                cache_data.clone()
+            }
         };
-        let mut changed = !existed;
         if indices.len() == media.len() {
             for (&orig_idx, item) in indices.iter().zip(media) {
-                if orig_idx < post.media.len()
-                    && post.media[orig_idx].is_degraded()
-                    && item.has_file_id()
+                if let Some(slot) = post.media.get_mut(orig_idx)
+                    && merge_cached_slot(slot, item)
                 {
-                    post.media[orig_idx] = item;
                     changed = true;
                 }
             }
         } else {
             for item in media {
-                if !item.has_file_id() || item.url.is_empty() {
+                if !item.has_file_id() || !is_http_url(&item.url) {
                     continue;
                 }
                 if let Some(&orig_idx) = indices.iter().find(|&&i| {
                     post.media
                         .get(i)
                         .is_some_and(|slot| slot.is_degraded() && slot.url == item.url)
-                }) {
-                    post.media[orig_idx] = item;
+                }) && merge_cached_slot(&mut post.media[orig_idx], item)
+                {
                     changed = true;
                 }
             }
         }
-        if changed && !post.media.is_empty() {
+        if changed && !post.media.is_empty() && post.media.iter().any(CachedMedia::is_replayable) {
             ctx.link_cache.put_post(&key, &post).await;
             log::debug!("merged partial cache send for [key={key}]");
         }
@@ -158,7 +199,7 @@ async fn invalidate_cache(ctx: &AppContext<'_>, task: &Task) {
         let selected_degradable = selected_has_ids
             && indices
                 .iter()
-                .all(|&i| entry.media.get(i).is_some_and(|m| !m.url.is_empty()));
+                .all(|&i| entry.media.get(i).is_some_and(|m| is_http_url(&m.url)));
         if !selected_degradable {
             log::debug!("removing stale link cache entry for [key={key}]");
             ctx.link_cache.remove(&key).await;
@@ -214,14 +255,15 @@ impl KeepAliveRegistry {
         self.dirs.lock().iter().filter(|d| d.path() == path).count()
     }
 
-    /// Drops the keep-alive reference this task's pipeline pushed (one entry,
-    /// matched by path prefix). Called once a task settles — sent or permanently
-    /// failed — so retry-only temp files do not leak; retryable tasks keep theirs.
-    /// Exactly one entry goes per call: a shared fetch pushes one per pipeline, so
-    /// clearing every holder would delete the directory out from under a
-    /// concurrent duplicate's queued retry.
+    /// Drops the keep-alive references this task's pipeline pushed (one entry
+    /// per distinct directory matched by path prefix). Called once a task
+    /// settles — sent or permanently failed — so retry-only temp files do not
+    /// leak; retryable tasks keep theirs. Only one entry per distinct directory
+    /// goes per call: a shared fetch pushes one per pipeline, so clearing every
+    /// duplicate holder would delete the directory out from under a concurrent
+    /// duplicate's queued retry.
     ///
-    /// The removed `Arc<TempDir>` is dropped outside the lock on the blocking
+    /// The removed `Arc<TempDir>`s are dropped outside the lock on the blocking
     /// thread pool so a final `remove_dir_all` never blocks either the mutex or
     /// a Tokio worker thread.
     pub(crate) async fn release(&self, task: &Task) {
@@ -231,13 +273,22 @@ impl KeepAliveRegistry {
         }
         let removed = {
             let mut alive = self.dirs.lock();
-            alive
-                .iter()
-                .position(|dir| paths.iter().any(|p| p.starts_with(dir.path())))
-                .map(|index| alive.swap_remove(index))
+            let mut removed: Vec<Arc<tempfile::TempDir>> = Vec::new();
+            let mut idx = 0;
+            while idx < alive.len() {
+                let dir_path = alive[idx].path();
+                let matches_task = paths.iter().any(|p| p.starts_with(dir_path));
+                let already_removed = removed.iter().any(|d| d.path() == dir_path);
+                if matches_task && !already_removed {
+                    removed.push(alive.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            removed
         };
-        if let Some(dir) = removed {
-            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        if !removed.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
         }
     }
 }
@@ -1409,6 +1460,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keep_alive_release_drops_all_distinct_matching_dirs_without_dropping_duplicates() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let file_a = dir_a.path().join("clip_a.mp4");
+        std::fs::write(&file_a, b"a").unwrap();
+        let path_a = dir_a.path().to_path_buf();
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let file_b = dir_b.path().join("clip_b.mp4");
+        std::fs::write(&file_b, b"b").unwrap();
+        let path_b = dir_b.path().to_path_buf();
+
+        let dir_c = tempfile::tempdir().unwrap();
+        let path_c = dir_c.path().to_path_buf();
+
+        let task = Task::SendMediaSequence {
+            meta: default_meta("cap"),
+            media_batches: vec![vec![
+                MediaItemPayload::Video {
+                    media: MediaRef::Source(file_a.to_str().unwrap().into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+                MediaItemPayload::Video {
+                    media: MediaRef::Source(file_b.to_str().unwrap().into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let arc_a = Arc::new(dir_a);
+        ctx.keep_alive.push(Arc::clone(&arc_a));
+        ctx.keep_alive.push(arc_a);
+        ctx.keep_alive.push(Arc::new(dir_b));
+        ctx.keep_alive.push(Arc::new(dir_c));
+
+        settle_task(&ctx, &task, Settled::Sent).await;
+
+        assert_eq!(
+            ctx.keep_alive.count_path(&path_a),
+            1,
+            "shared dir_a keeps its second pipeline holder"
+        );
+        assert_eq!(
+            ctx.keep_alive.count_path(&path_b),
+            0,
+            "distinct matching dir_b must also be released in the same settle"
+        );
+        assert!(!path_b.exists(), "dir_b must be removed from disk");
+        assert_eq!(
+            ctx.keep_alive.count_path(&path_c),
+            1,
+            "unrelated dir_c must stay untouched"
+        );
+
+        // Second settle drops the remaining shared holder for dir_a.
+        settle_task(&ctx, &task, Settled::Sent).await;
+        assert_eq!(ctx.keep_alive.count_path(&path_a), 0);
+        assert!(!path_a.exists(), "dir_a must be removed after last holder");
+        assert_eq!(ctx.keep_alive.count_path(&path_c), 1);
+    }
+
+    #[tokio::test]
     async fn post_send_opens_and_records_the_edit_prompt() {
         let sender = MockSender::ok(vec![Outcome::MessageOk]);
         let stores = TestStores::new();
@@ -2085,5 +2207,115 @@ mod tests {
             "{:?}",
             notice_sender.messages()
         );
+    }
+
+    #[tokio::test]
+    async fn partial_cache_merge_preserves_existing_file_ids_and_urls_against_empty_slots() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        // Existing cache from #p1 send of a mixed [RemotePhoto, LocalVideo] post.
+        let mut photo_slot = CachedMedia::new(
+            CachedMediaKind::Photo,
+            "fid-0",
+            "https://cdn.example/p0.jpg",
+        );
+        photo_slot.fallback_url = Some("https://cdn.example/p0_small.jpg".into());
+        let mut existing = cached_photo();
+        existing.url = "https://x.com/u/status/888".into();
+        existing.media = vec![photo_slot, CachedMedia::new(CachedMediaKind::Video, "", "")];
+        stores.link_cache().put("twitter:888", &existing).await;
+
+        // Fresh #p2 send arrives with an empty-file_id snapshot for slot 0 and
+        // a newly uploaded local video file_id (with empty URL) for slot 1.
+        let mut fresh_snap = existing.clone();
+        fresh_snap.media[0].file_id.clear();
+        fresh_snap.media[0].fallback_url = None;
+        let mut meta = default_meta("cap");
+        meta.source_url = existing.url.clone();
+        meta.cache_data = Some(fresh_snap);
+        meta.selected_indices = Some(vec![1]);
+        let task = Task::SendMediaSequence {
+            meta,
+            media_batches: vec![vec![MediaItemPayload::Video {
+                media: MediaRef::Source("/tmp/local.mp4".into()),
+                has_spoiler: false,
+                thumbnail: None,
+                fallback_url: None,
+            }]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        cache_sent_task(
+            &ctx,
+            &task,
+            vec![CachedMedia::new(CachedMediaKind::Video, "fid-1", "")],
+        )
+        .await;
+
+        let merged = stores
+            .link_cache()
+            .get("twitter:888", Duration::from_secs(3600))
+            .await
+            .expect("merged entry must remain cached");
+        assert_eq!(merged.media.len(), 2);
+        assert_eq!(
+            merged.media[0].file_id, "fid-0",
+            "existing slot 0 file_id must be preserved"
+        );
+        assert_eq!(
+            merged.media[0].url, "https://cdn.example/p0.jpg",
+            "existing slot 0 url must be preserved"
+        );
+        assert_eq!(
+            merged.media[0].fallback_url.as_deref(),
+            Some("https://cdn.example/p0_small.jpg"),
+            "existing slot 0 fallback_url must be preserved"
+        );
+        assert_eq!(
+            merged.media[1].file_id, "fid-1",
+            "slot 1 must gain its newly obtained file_id"
+        );
+
+        // Merging a newly obtained file_id with an empty URL into a degraded
+        // remote slot must preserve the slot's existing HTTP(S) URL.
+        let mut degraded = merged.clone();
+        degraded.media[0].file_id.clear();
+        stores.link_cache().put("twitter:888", &degraded).await;
+        let mut meta_p1 = default_meta("cap");
+        meta_p1.source_url = existing.url.clone();
+        meta_p1.cache_data = Some(degraded);
+        meta_p1.selected_indices = Some(vec![0]);
+        let task_p1 = Task::SendMediaSequence {
+            meta: meta_p1,
+            media_batches: vec![vec![photo_item("https://cdn.example/p0.jpg", false, false)]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        cache_sent_task(
+            &ctx,
+            &task_p1,
+            vec![CachedMedia::new(
+                CachedMediaKind::Photo,
+                "fid-0-refreshed",
+                "",
+            )],
+        )
+        .await;
+
+        let refreshed = stores
+            .link_cache()
+            .get("twitter:888", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(refreshed.media[0].file_id, "fid-0-refreshed");
+        assert_eq!(
+            refreshed.media[0].url, "https://cdn.example/p0.jpg",
+            "existing valid URL must never be overwritten with an empty one"
+        );
+        assert_eq!(refreshed.media[1].file_id, "fid-1");
     }
 }

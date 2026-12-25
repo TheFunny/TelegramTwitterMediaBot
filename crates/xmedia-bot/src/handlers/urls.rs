@@ -228,75 +228,110 @@ impl SendTarget<'_> {
     }
 }
 
+/// Converts one [`MediaItemPayload`] into its degraded [`CachedMedia`] slot
+/// (empty `file_id`, retaining only HTTP(S) replayable URLs). Local media paths
+/// leave `url` empty so they are never persisted as fake remote URLs.
+pub(super) fn cached_media_from_payload(item: &MediaItemPayload) -> CachedMedia {
+    let (kind, url, fallback_url, thumbnail_url) = match item {
+        MediaItemPayload::Photo {
+            media,
+            fallback_url,
+            ..
+        } => (
+            CachedMediaKind::Photo,
+            match media {
+                MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                _ => String::new(),
+            },
+            fallback_url
+                .as_deref()
+                .filter(|u| crate::send::is_http_url(u))
+                .map(str::to_string),
+            None,
+        ),
+        MediaItemPayload::Video {
+            media,
+            thumbnail,
+            fallback_url,
+            ..
+        } => (
+            CachedMediaKind::Video,
+            match media {
+                MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                _ => String::new(),
+            },
+            fallback_url
+                .as_deref()
+                .filter(|u| crate::send::is_http_url(u))
+                .map(str::to_string),
+            thumbnail
+                .as_deref()
+                .filter(|u| crate::send::is_http_url(u))
+                .map(str::to_string),
+        ),
+        MediaItemPayload::Animation { media, .. } => (
+            CachedMediaKind::Animation,
+            match media {
+                MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                _ => String::new(),
+            },
+            None,
+            None,
+        ),
+        MediaItemPayload::Document { media } => (
+            CachedMediaKind::Photo,
+            match media {
+                MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
+                _ => String::new(),
+            },
+            None,
+            None,
+        ),
+    };
+    CachedMedia {
+        kind,
+        file_id: String::new(),
+        url,
+        fallback_url,
+        thumbnail_url,
+    }
+}
+
 /// Builds a degraded [`CachedPost`] snapshot containing every page's replayable
 /// URLs (with empty `file_id`s) so a partial send (`#p...` or `max_pages`)
 /// persists the full page list and merges `file_id`s by index without hiding
 /// unsent pages from future requests.
-fn cached_snapshot_with_media(
+pub(super) fn cached_snapshot_with_media(
     fetched: &x_media::site::Fetched,
     all_items: &[MediaItemPayload],
 ) -> CachedPost {
     let mut post = cached_snapshot(fetched);
-    post.media = all_items
-        .iter()
-        .map(|item| {
-            let (kind, url, fallback_url, thumbnail_url) = match item {
-                MediaItemPayload::Photo {
-                    media,
-                    fallback_url,
-                    ..
-                } => (
-                    CachedMediaKind::Photo,
-                    match media {
-                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
-                        _ => String::new(),
-                    },
-                    fallback_url.clone(),
-                    None,
-                ),
-                MediaItemPayload::Video {
-                    media,
-                    thumbnail,
-                    fallback_url,
-                    ..
-                } => (
-                    CachedMediaKind::Video,
-                    match media {
-                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
-                        _ => String::new(),
-                    },
-                    fallback_url.clone(),
-                    thumbnail.clone(),
-                ),
-                MediaItemPayload::Animation { media, .. } => (
-                    CachedMediaKind::Animation,
-                    match media {
-                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
-                        _ => String::new(),
-                    },
-                    None,
-                    None,
-                ),
-                MediaItemPayload::Document { media } => (
-                    CachedMediaKind::Photo,
-                    match media {
-                        MediaRef::Source(u) if crate::send::is_http_url(u) => u.clone(),
-                        _ => String::new(),
-                    },
-                    None,
-                    None,
-                ),
-            };
-            CachedMedia {
-                kind,
-                file_id: String::new(),
-                url,
-                fallback_url,
-                thumbnail_url,
-            }
-        })
-        .collect();
+    post.media = all_items.iter().map(cached_media_from_payload).collect();
     post
+}
+
+/// Partitions `dirs` into `(referenced, unused)` based on whether each temp
+/// directory backs at least one of `local_paths`.
+pub(super) fn partition_keep_alive_dirs(
+    dirs: Vec<std::sync::Arc<tempfile::TempDir>>,
+    local_paths: &[std::path::PathBuf],
+) -> (
+    Vec<std::sync::Arc<tempfile::TempDir>>,
+    Vec<std::sync::Arc<tempfile::TempDir>>,
+) {
+    if dirs.is_empty() || local_paths.is_empty() {
+        return (Vec::new(), dirs);
+    }
+    dirs.into_iter()
+        .partition(|dir| local_paths.iter().any(|p| p.starts_with(dir.path())))
+}
+
+/// Drops unreferenced keep-alive `TempDir` handles off the async runtime so a
+/// final `remove_dir_all` never blocks a Tokio worker thread.
+pub(super) fn drop_keep_alive_bg(dirs: Vec<std::sync::Arc<tempfile::TempDir>>) {
+    if !dirs.is_empty() {
+        tokio::task::spawn_blocking(move || drop(dirs));
+    }
 }
 
 /// Builds the send task from ready-made items, sharing the payload shape
@@ -570,6 +605,69 @@ async fn settings_or_report(
     }
 }
 
+/// Outcome of trying to serve a request from a [`CachedPost`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CachedSendResult {
+    /// The request was fully handled (sent, replied out-of-range, or failed on
+    /// chat settings read).
+    Handled,
+    /// At least one selected slot has neither a Telegram `file_id` nor a valid
+    /// HTTP(S) source URL (for example, an unsent local media placeholder from
+    /// an earlier partial-slice send). Fall through to a fresh fetch.
+    CacheMiss,
+}
+
+struct CachedPlanItems {
+    items: Vec<MediaItemPayload>,
+    selected_indices: Option<Vec<usize>>,
+    page_truncation: Option<(usize, usize)>,
+}
+
+/// Resolves the send payloads for `plan` from `cached`, returning `None` if
+/// `cached.media` is empty or any selected slot is not replayable.
+fn cached_items_for_plan(cached: &CachedPost, plan: &PagePlan) -> Option<CachedPlanItems> {
+    match plan {
+        PagePlan::All => {
+            if cached.media.is_empty() || !cached.media.iter().all(CachedMedia::is_replayable) {
+                return None;
+            }
+            let items = cached
+                .media
+                .iter()
+                .map(|m| cached_media_payload(m, cached.sensitive))
+                .collect();
+            Some(CachedPlanItems {
+                items,
+                selected_indices: None,
+                page_truncation: None,
+            })
+        }
+        PagePlan::Subset {
+            indices,
+            total,
+            truncated_by_limit,
+        } => {
+            if !indices
+                .iter()
+                .all(|&i| cached.media.get(i).is_some_and(CachedMedia::is_replayable))
+            {
+                return None;
+            }
+            let sliced: Vec<MediaItemPayload> = indices
+                .iter()
+                .map(|&i| cached_media_payload(&cached.media[i], cached.sensitive))
+                .collect();
+            let page_truncation = truncated_by_limit.then_some((sliced.len(), *total));
+            Some(CachedPlanItems {
+                items: sliced,
+                selected_indices: Some(indices.clone()),
+                page_truncation,
+            })
+        }
+        PagePlan::OutOfRange { .. } => None,
+    }
+}
+
 async fn send_cached_post(
     ctx: &AppContext<'_>,
     target: SendTarget<'_>,
@@ -578,52 +676,46 @@ async fn send_cached_post(
     pages: Option<&PageSelection>,
     hint: &parking_lot::Mutex<ActionHint>,
     started: std::time::Instant,
-) {
-    log::debug!("link cache hit for [key={key}] chat={}", target.chat_id);
+) -> CachedSendResult {
     let reply_to = target.reply_to();
     let Some(chat_data) = settings_or_report(ctx, target.chat_id, reply_to, target.user_lang).await
     else {
-        return;
+        return CachedSendResult::Handled;
     };
     let locale = resolve_locale_from(
         chat_data.language,
         target.user_lang,
         ctx.config.default_language,
     );
+    let plan = resolve_page_plan(cached.media.len(), pages, chat_data.max_pages);
+    if let PagePlan::OutOfRange { total } = plan {
+        let _ = reply(
+            ctx.sender,
+            target.chat_id,
+            reply_to,
+            crate::tr!(locale, "pages.out_of_range", total = total),
+        )
+        .await;
+        return CachedSendResult::Handled;
+    }
+    let Some(CachedPlanItems {
+        items,
+        selected_indices,
+        page_truncation,
+    }) = cached_items_for_plan(&cached, &plan)
+    else {
+        log::debug!(
+            "link cache entry for [key={key}] chat={} has unreplayable selected slot(s); falling through to fresh fetch",
+            target.chat_id
+        );
+        return CachedSendResult::CacheMiss;
+    };
+    log::debug!("link cache hit for [key={key}] chat={}", target.chat_id);
     // Cache keys are prefixed with the site id ("twitter:…"), matching the
     // value a fresh fetch would read from Fetched::site_id.
     let site = key.split(':').next().unwrap_or("");
     let format = chat_data.format_for(site);
     let caption = cached.render_caption(&format);
-    let all_items: Vec<MediaItemPayload> = cached
-        .media
-        .iter()
-        .map(|m| cached_media_payload(m, cached.sensitive))
-        .collect();
-    let (items, selected_indices, page_truncation) =
-        match resolve_page_plan(all_items.len(), pages, chat_data.max_pages) {
-            PagePlan::All => (all_items, None, None),
-            PagePlan::OutOfRange { total } => {
-                let _ = reply(
-                    ctx.sender,
-                    target.chat_id,
-                    reply_to,
-                    crate::tr!(locale, "pages.out_of_range", total = total),
-                )
-                .await;
-                return;
-            }
-            PagePlan::Subset {
-                indices,
-                total,
-                truncated_by_limit,
-            } => {
-                let sliced: Vec<MediaItemPayload> =
-                    indices.iter().map(|&i| all_items[i].clone()).collect();
-                let truncation = truncated_by_limit.then_some((sliced.len(), total));
-                (sliced, Some(indices), truncation)
-            }
-        };
     *hint.lock() = ActionHint::for_items(&items);
     let task = build_send_task(
         &chat_data,
@@ -639,6 +731,7 @@ async fn send_cached_post(
         locale,
     );
     dispatch_send(ctx, target.chat_id, reply_to, &task, key, locale, started).await;
+    CachedSendResult::Handled
 }
 
 async fn send_fetched_post(
@@ -726,14 +819,15 @@ async fn send_fetched_post(
         page_truncation,
         locale,
     );
-    // Hand the keep-alive temp dirs (ugoira / bsky remux / misskey transcode)
-    // to the retry registry so queued retries can still read the local files
-    // after `fetched` drops. Shared (`Arc`), so concurrent duplicates hold
-    // their own ref.
-    let keep_alive = fetched.keep_alive_dirs();
+    // Hand only the keep-alive temp dirs actually backing this task's local
+    // media to the retry registry so partial slices that exclude local files
+    // never leak TempDirs; drop unreferenced dirs off the async runtime.
+    let local_paths = task.local_media_paths();
+    let (keep_alive, unused) = partition_keep_alive_dirs(fetched.keep_alive_dirs(), &local_paths);
     if !keep_alive.is_empty() {
         ctx.keep_alive.extend(keep_alive);
     }
+    drop_keep_alive_bg(unused);
     dispatch_send(ctx, target.chat_id, reply_to, &task, &key, locale, started).await;
 }
 
@@ -763,8 +857,12 @@ async fn url_media_inner(
             Some(cached) => Some(cached),
             None => ctx.link_cache.get(key, ctx.config.link_cache_ttl).await,
         };
-        if let Some(cached) = cached {
-            send_cached_post(ctx, target, key, cached, pages, hint, started).await;
+        if let Some(cached) = cached
+            && matches!(
+                send_cached_post(ctx, target, key, cached, pages, hint, started).await,
+                CachedSendResult::Handled
+            )
+        {
             return;
         }
     }
@@ -1665,6 +1763,274 @@ mod tests {
             oob_sender.messages()[0].contains("5 page"),
             "{:?}",
             oob_sender.messages()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_cache_with_unreplayable_local_slot_falls_through_to_fresh_fetch() {
+        let stores = TestStores::new();
+
+        // Build a mixed [RemotePhoto, LocalVideo] post as `cached_snapshot_with_media`
+        // produces when a `#p1` / `max_pages = 1` send succeeds: slot 0 has a
+        // Telegram file_id + remote URL, slot 1 has empty file_id and empty URL.
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let local_video = dir.path().join("clip.mp4");
+        std::fs::write(&local_video, b"mp4").unwrap();
+        let fetched = x_media::site::Fetched::from_meta(
+            "misskey",
+            "https://misskey.io/notes/abc123".into(),
+            "cap".into(),
+            x_media::site::PostMeta::default(),
+            vec![
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote("https://cdn.example/p0.png"),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                Media::Video {
+                    source: x_media::media::MediaSource::local(
+                        local_video,
+                        std::sync::Arc::clone(&dir),
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+            ],
+            false,
+        );
+        let all_items: Vec<MediaItemPayload> = fetched
+            .media
+            .iter()
+            .filter_map(|m| media_to_payload_with_key(m, false, None))
+            .collect();
+        let mut partial_entry = cached_snapshot_with_media(&fetched, &all_items);
+        partial_entry.media[0].file_id = "AgAC-p0".into();
+        assert!(partial_entry.media[0].is_replayable());
+        assert!(!partial_entry.media[1].is_replayable());
+        stores
+            .link_cache()
+            .put("misskey:abc123", &partial_entry)
+            .await;
+
+        // 1. `#p1` selects only the replayable slot -> cache hit succeeds.
+        let p1_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let p1_ctx = stores.ctx(&p1_sender);
+        let p1 = PageSelection::parse("#p1").unwrap();
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        let target = SendTarget {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            post_send: PostSend::FromChat,
+            user_lang: None,
+        };
+        assert_eq!(
+            send_cached_post(
+                &p1_ctx,
+                target,
+                "misskey:abc123",
+                partial_entry.clone(),
+                Some(&p1),
+                &hint,
+                std::time::Instant::now(),
+            )
+            .await,
+            CachedSendResult::Handled
+        );
+        assert_eq!(p1_sender.calls(), vec!["send_media_group"]);
+
+        // 2. `#p2` and full-post requests select the empty local slot -> must be
+        //    treated as a cache miss (never calling send_media_group with
+        //    MediaRef::Source("") or failing with "local media file missing: ").
+        let empty_sender = MockSender::empty();
+        let empty_ctx = stores.ctx(&empty_sender);
+        let p2 = PageSelection::parse("#p2").unwrap();
+        assert_eq!(
+            send_cached_post(
+                &empty_ctx,
+                target,
+                "misskey:abc123",
+                partial_entry.clone(),
+                Some(&p2),
+                &hint,
+                std::time::Instant::now(),
+            )
+            .await,
+            CachedSendResult::CacheMiss
+        );
+        assert_eq!(
+            send_cached_post(
+                &empty_ctx,
+                target,
+                "misskey:abc123",
+                partial_entry,
+                None,
+                &hint,
+                std::time::Instant::now(),
+            )
+            .await,
+            CachedSendResult::CacheMiss
+        );
+        assert!(empty_sender.calls().is_empty());
+
+        // 3. Through `url_media_with_cache`, the cache miss falls through to
+        //    the fetch branch cleanly without sending MediaRef::Source("") or
+        //    evicting the valid partial cache entry.
+        let fallthrough_sender = MockSender::empty();
+        let fallthrough_ctx = stores.ctx(&fallthrough_sender);
+        url_media_with_cache(
+            &fallthrough_ctx,
+            1,
+            2,
+            "https://example.com/not-a-post",
+            Some("misskey:abc123".into()),
+            None,
+            Some(&p2),
+            PostSend::FromChat,
+            None,
+        )
+        .await;
+        assert!(fallthrough_sender.calls().is_empty());
+        assert!(
+            stores
+                .link_cache()
+                .get("misskey:abc123", Duration::from_secs(3600))
+                .await
+                .is_some(),
+            "cache miss fallthrough must not evict the healthy #p1 slot"
+        );
+
+        // 4. The subsequent fresh fetch (`send_fetched_post`) for `#p2` or the
+        //    full post delivers the local video without permanent failure.
+        let refetch_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let refetch_ctx = stores.ctx(&refetch_sender);
+        send_fetched_post(
+            &refetch_ctx,
+            target,
+            Some("misskey:abc123"),
+            &fetched,
+            Some(&p2),
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(refetch_sender.calls(), vec!["send_media_group"]);
+        assert_eq!(refetch_sender.group_sizes(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn partial_slice_excluding_local_media_does_not_leak_keep_alive_tempdir() {
+        use teloxide::types::Seconds;
+
+        let stores = TestStores::new();
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.max_pages = Some(1);
+            })
+            .await
+            .unwrap();
+
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let dir_path = dir.path().to_path_buf();
+        let local_video = dir.path().join("transcoded.mp4");
+        std::fs::write(&local_video, b"mp4").unwrap();
+        let fetched = x_media::site::Fetched::from_meta(
+            "misskey",
+            "https://misskey.io/notes/leak1".into(),
+            "cap".into(),
+            x_media::site::PostMeta::default(),
+            vec![
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote("https://cdn.example/p0.png"),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                Media::Video {
+                    source: x_media::media::MediaSource::local(
+                        local_video,
+                        std::sync::Arc::clone(&dir),
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+            ],
+            false,
+        );
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        let target = SendTarget {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            post_send: PostSend::FromChat,
+            user_lang: None,
+        };
+
+        // 1. `max_pages = 1` selects only the remote photo; even when the send
+        //    is queued for retry (not settled), the unselected local video's
+        //    TempDir must NOT be registered in `ctx.keep_alive`.
+        let retry_sender =
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+                teloxide::RequestError::RetryAfter(Seconds::from_seconds(5))
+            });
+        let retry_ctx = stores.ctx(&retry_sender);
+        send_fetched_post(
+            &retry_ctx,
+            target,
+            Some("misskey:leak1"),
+            &fetched,
+            None,
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(stores.queued_tasks().await, 1);
+        assert_eq!(
+            retry_ctx.keep_alive.count_path(&dir_path),
+            0,
+            "unselected local video TempDir must not leak into keep_alive on max_pages=1"
+        );
+
+        // 2. Explicit `#p1` also excludes the local video and registers nothing.
+        let ok_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let ok_ctx = stores.ctx(&ok_sender);
+        let p1 = PageSelection::parse("#p1").unwrap();
+        send_fetched_post(
+            &ok_ctx,
+            target,
+            Some("misskey:leak1"),
+            &fetched,
+            Some(&p1),
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            ok_ctx.keep_alive.count_path(&dir_path),
+            0,
+            "unselected local video TempDir must not leak into keep_alive on #p1"
+        );
+
+        // 3. Explicit `#p2` selects the local video: a retryable failure keeps
+        //    the referenced TempDir alive in `ctx.keep_alive`.
+        let p2_retry_sender =
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+                teloxide::RequestError::RetryAfter(Seconds::from_seconds(5))
+            });
+        let p2_retry_ctx = stores.ctx(&p2_retry_sender);
+        let p2 = PageSelection::parse("#p2").unwrap();
+        send_fetched_post(
+            &p2_retry_ctx,
+            target,
+            Some("misskey:leak1"),
+            &fetched,
+            Some(&p2),
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            p2_retry_ctx.keep_alive.count_path(&dir_path),
+            1,
+            "selected local video TempDir must be retained while retry is queued"
         );
     }
 }

@@ -62,6 +62,15 @@ impl CachedMedia {
     pub fn is_degraded(&self) -> bool {
         self.file_id.is_empty()
     }
+
+    /// True when this slot can be replayed from cache without re-fetching the
+    /// source site: either it carries a Telegram `file_id` or a valid HTTP(S)
+    /// source URL. Slots created for unsent local media (empty `file_id` and
+    /// empty/non-HTTP `url`) return `false` so callers fall through to a fresh
+    /// fetch instead of attempting `MediaRef::Source("")`.
+    pub fn is_replayable(&self) -> bool {
+        self.has_file_id() || crate::send::is_http_url(&self.url)
+    }
 }
 
 fn default_pre_escaped() -> bool {
@@ -105,11 +114,11 @@ impl CachedPost {
         self.media.iter().any(CachedMedia::has_file_id)
     }
 
-    /// True when file ids can be cleared while keeping replayable source URLs
-    /// for every item.
+    /// True when file ids can be cleared while keeping replayable HTTP(S) source
+    /// URLs for every item.
     pub fn is_degradable(&self) -> bool {
         !self.media.is_empty()
-            && self.media.iter().all(|m| !m.url.is_empty())
+            && self.media.iter().all(|m| crate::send::is_http_url(&m.url))
             && self.has_file_ids()
     }
 
@@ -605,5 +614,33 @@ mod tests {
         raw_post.title = "T <1>".into();
         let rendered = raw_post.render_caption("{author}: {title}");
         assert_eq!(rendered, "A &amp; B &lt;C&gt;: T &lt;1&gt;");
+    }
+
+    #[test]
+    fn is_replayable_requires_file_id_or_http_url() {
+        assert!(CachedMedia::new(CachedMediaKind::Photo, "fid", "").is_replayable());
+        assert!(
+            CachedMedia::new(CachedMediaKind::Photo, "", "https://cdn.example/1.jpg")
+                .is_replayable()
+        );
+        assert!(
+            CachedMedia::new(CachedMediaKind::Video, "", "http://cdn.example/1.mp4")
+                .is_replayable()
+        );
+        assert!(
+            !CachedMedia::new(CachedMediaKind::Video, "", "").is_replayable(),
+            "empty file_id and empty url must not be replayable"
+        );
+        assert!(
+            !CachedMedia::new(CachedMediaKind::Video, "", "/tmp/tgxmb-1/video.mp4").is_replayable(),
+            "local filesystem path without file_id must not be replayable"
+        );
+
+        let mut local_only = cached_photo();
+        local_only.media[0].url = "/tmp/tgxmb-1/video.mp4".into();
+        assert!(
+            !local_only.is_degradable(),
+            "non-HTTP url must not be treated as degradable"
+        );
     }
 }
