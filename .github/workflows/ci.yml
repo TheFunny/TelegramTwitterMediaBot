@@ -191,20 +191,44 @@ jobs:
       - name: Validate docker-compose.yml
         shell: bash
         run: docker compose config --quiet
-      - name: Verify compose env vars are documented in .env.example
+      - name: Verify compose, config.rs, and .env.example env var parity
         shell: bash
         run: |
           set -euo pipefail
           python3 -c '
           import re, sys
+
           compose_lines = [line for line in open("docker-compose.yml") if not line.lstrip().startswith("#")]
-          compose_vars = sorted(set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(compose_lines))))
-          env_example = open(".env.example").read()
-          missing = [v for v in compose_vars if not re.search(rf"^#?\s*{re.escape(v)}=", env_example, re.M)]
-          if missing:
-              print(f"::error file=.env.example::Variables referenced in docker-compose.yml missing from .env.example: {missing}")
+          compose_vars = set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(compose_lines)))
+
+          config_src = open("crates/xmedia-bot/src/config.rs").read().split("#[cfg(test)]", 1)[0]
+          config_code = "\n".join(line for line in config_src.splitlines() if not line.lstrip().startswith("//"))
+          config_vars = set(re.findall(r"\"([A-Z][A-Z0-9_]{2,})\"", config_code))
+          if not config_vars:
+              print("::error file=crates/xmedia-bot/src/config.rs::Failed to extract any env vars from config.rs")
               sys.exit(1)
-          print(f"Verified {len(compose_vars)} compose env vars in .env.example")
+
+          # Intentionally omitted from docker-compose.yml (nginx-proxy + acme-companion
+          # terminate TLS; see .env.example).
+          compose_optional = {"WEBHOOK_CERT"}
+
+          env_example = open(".env.example").read()
+          documented_vars = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", env_example, re.M))
+
+          errors = []
+          missing_in_env = sorted((compose_vars | config_vars) - documented_vars)
+          if missing_in_env:
+              errors.append(f"::error file=.env.example::Env vars missing from .env.example: {missing_in_env}")
+
+          missing_in_compose = sorted((config_vars - compose_optional) - compose_vars)
+          if missing_in_compose:
+              errors.append(f"::error file=docker-compose.yml::config.rs env vars missing from docker-compose.yml: {missing_in_compose}")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+
+          print(f"Verified {len(compose_vars)} compose env vars and {len(config_vars)} config.rs env vars")
           '
 
   # Line/region/function coverage summary for PRs and manual runs; skipped on

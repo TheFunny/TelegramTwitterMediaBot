@@ -48,9 +48,9 @@ coverage:
 deny:
     cargo deny --locked check
 
-# Validate docker-compose.yml syntax and .env.example parity
+# Validate docker-compose.yml, config.rs, and .env.example env var parity
 env-parity:
-    python3 -c 'import re, sys; lines = [l for l in open("docker-compose.yml") if not l.lstrip().startswith("#")]; vars = sorted(set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(lines)))); env = open(".env.example").read(); missing = [v for v in vars if not re.search(rf"^#?\s*{re.escape(v)}=", env, re.M)]; sys.exit(f"missing in .env.example: {missing}") if missing else print(f"OK: {len(vars)} compose env vars documented")'
+    python3 -c 'import re, sys; compose = set(re.findall(r"\$\{([A-Z0-9_]+)", "\n".join(l for l in open("docker-compose.yml") if not l.lstrip().startswith("#")))); cfg_src = open("crates/xmedia-bot/src/config.rs").read().split("#[cfg(test)]", 1)[0]; cfg = set(re.findall(r"\"([A-Z][A-Z0-9_]{2,})\"", "\n".join(l for l in cfg_src.splitlines() if not l.lstrip().startswith("//")))); env = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", open(".env.example").read(), re.M)); opt = {"WEBHOOK_CERT"}; miss_env = sorted((compose | cfg) - env); miss_cmp = sorted((cfg - opt) - compose); errs = (["extracted 0 vars from config.rs"] if not cfg else []) + ([f"missing in .env.example: {miss_env}"] if miss_env else []) + ([f"config.rs vars missing in docker-compose.yml: {miss_cmp}"] if miss_cmp else []); sys.exit("; ".join(errs)) if errs else print(f"OK: {len(compose)} compose and {len(cfg)} config.rs env vars verified")'
 
 # Run local infra checks (compose syntax, shellcheck, hadolint, actionlint if installed)
 infra: env-parity
