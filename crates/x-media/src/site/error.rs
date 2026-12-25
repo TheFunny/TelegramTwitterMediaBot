@@ -78,18 +78,16 @@ pub const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 impl From<reqwest::Error> for FetchError {
     fn from(err: reqwest::Error) -> Self {
-        // Custom redirect policies reject unsafe targets with
-        // `attempt.error(FetchError::Blocked)`, which reqwest wraps in a
-        // redirect error. Unwrap it so blocked redirects stay permanent
-        // instead of retrying as transient HTTP errors.
-        if err.is_redirect() {
-            let mut source = std::error::Error::source(&err);
-            while let Some(s) = source {
-                if matches!(s.downcast_ref::<FetchError>(), Some(FetchError::Blocked)) {
-                    return FetchError::Blocked;
-                }
-                source = s.source();
+        // Custom redirect policies and `PublicDnsResolver` reject unsafe
+        // targets with `FetchError::Blocked`, which reqwest wraps in a
+        // redirect or connect error. Walk the source chain so blocked targets
+        // stay permanent instead of retrying as transient HTTP errors.
+        let mut source = std::error::Error::source(&err);
+        while let Some(s) = source {
+            if matches!(s.downcast_ref::<FetchError>(), Some(FetchError::Blocked)) {
+                return FetchError::Blocked;
             }
+            source = s.source();
         }
         FetchError::Http(err)
     }

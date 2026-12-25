@@ -57,26 +57,161 @@ fn download_too_slow(total: Duration) -> FetchError {
 fn is_local_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
+            let [a, b, c, _] = v4.octets();
+            // "This host on this network" (RFC 1122: 0.0.0.0/8, covers 0.0.0.0)
+            a == 0
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
                 // Shared address space (CGNAT, RFC 6598: 100.64.0.0/10)
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                || (a == 100 && (b & 0b1100_0000) == 64)
+                // IETF Protocol Assignments (RFC 6890: 192.0.0.0/24)
+                || (a == 192 && b == 0 && c == 0)
+                // 6to4 Relay Anycast (deprecated, RFC 7526: 192.88.99.0/24)
+                || (a == 192 && b == 88 && c == 99)
+                // Benchmarking (RFC 2544: 198.18.0.0/15)
+                || (a == 198 && (b & 0xfe) == 18)
+                // Reserved for future use (RFC 1112: 240.0.0.0/4, covers broadcast)
+                || a >= 240
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_local_ip(std::net::IpAddr::V4(v4));
             }
+            let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                // Deprecated IPv4-compatible addresses (RFC 4291: ::/96)
+                || s[..6] == [0, 0, 0, 0, 0, 0]
+                // IPv4-translated addresses (RFC 2765: ::ffff:0:0:0/96)
+                || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+                // Discard-only prefix (RFC 6666: 100::/64)
+                || s[..4] == [0x0100, 0, 0, 0]
+                // NAT64 well-known prefix (RFC 6052: 64:ff9b::/96)
+                || s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                // NAT64 local-use prefix (RFC 8215: 64:ff9b:1::/48)
+                || s[..3] == [0x0064, 0xff9b, 0x0001]
+                // Teredo (RFC 4380: 2001::/32)
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                // Benchmarking (RFC 5180: 2001:2::/48)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+                // ORCHID / ORCHIDv2 (RFC 4843 / RFC 7343: 2001:10::/28 & 2001:20::/28)
+                || (s[0] == 0x2001 && matches!(s[1] & 0xfff0, 0x0010 | 0x0020))
+                // Documentation (RFC 3849: 2001:db8::/32)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                // 6to4 (RFC 3056: 2002::/16)
+                || s[0] == 0x2002
+                // Deprecated site-local (RFC 3879: fec0::/10)
+                || (s[0] & 0xffc0) == 0xfec0
         }
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn extract_proxy_host(proxy_url: &str) -> Option<String> {
+    url::Url::parse(proxy_url)
+        .ok()
+        .and_then(|u| u.host_str().map(normalize_host))
+        .filter(|h| !h.is_empty())
+}
+
+/// DNS resolver that rejects any host resolving to a local or non-global IP
+/// address, closing DNS-rebinding and redirect-to-internal-DNS SSRF gaps.
+///
+/// Operator-configured proxy hosts (from `TELOXIDE_PROXY` or standard proxy
+/// env vars) may legitimately live on loopback or private Docker networks, so
+/// their exact hostnames are exempted here while redirects to local targets
+/// remain blocked by [`redirect_url_allowed`].
+struct PublicDnsResolver {
+    allowed_proxy_hosts: Vec<String>,
+}
+
+impl PublicDnsResolver {
+    fn new(allowed_proxy_hosts: Vec<String>) -> Self {
+        let mut hosts: Vec<String> = allowed_proxy_hosts
+            .into_iter()
+            .map(|h| normalize_host(&h))
+            .filter(|h| !h.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        Self {
+            allowed_proxy_hosts: hosts,
+        }
+    }
+
+    fn is_allowed_proxy_host(&self, host: &str) -> bool {
+        let normalized = normalize_host(host);
+        self.allowed_proxy_hosts.binary_search(&normalized).is_ok()
+    }
+
+    fn validate_resolved(
+        &self,
+        host: &str,
+        addrs: Vec<std::net::SocketAddr>,
+    ) -> Result<Vec<std::net::SocketAddr>, FetchError> {
+        if addrs.is_empty() {
+            return Err(FetchError::Transient(format!(
+                "DNS resolution returned no addresses for {host}"
+            )));
+        }
+        if !self.is_allowed_proxy_host(host)
+            && let Some(local) = addrs.iter().find(|addr| is_local_ip(addr.ip()))
+        {
+            log::warn!(
+                "refusing connection to local/non-global IP {} resolved for host {host}",
+                local.ip()
+            );
+            return Err(FetchError::Blocked);
+        }
+        Ok(addrs)
+    }
+
+    fn resolve_host(&self, host: String) -> reqwest::dns::Resolving {
+        let allow_proxy = self.is_allowed_proxy_host(&host);
+        Box::pin(async move {
+            if !allow_proxy && is_local_name(&host) {
+                log::warn!("refusing DNS resolution for local hostname {host}");
+                return Err(
+                    Box::new(FetchError::Blocked) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            let lookup_host = host.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (lookup_host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+            })
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+
+            let checked = if allow_proxy {
+                resolved
+            } else {
+                PublicDnsResolver::new(Vec::new())
+                    .validate_resolved(&host, resolved)
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+            };
+            let addrs: reqwest::dns::Addrs = Box::new(checked.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.resolve_host(name.as_str().to_string())
     }
 }
 
@@ -134,12 +269,18 @@ fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -
     // Route site fetches through the same proxy the Bot API uses, so a
     // network that needs TELOXIDE_PROXY (e.g. behind the GFW) does not
     // leave site fetches dead while the bot itself works.
+    let mut allowed_proxy_hosts = Vec::new();
+    let mut explicit_proxy = false;
     if let Some(proxy) = std::env::var("TELOXIDE_PROXY")
         .ok()
         .filter(|s| !s.is_empty())
     {
         match reqwest::Proxy::all(&proxy) {
             Ok(p) => {
+                explicit_proxy = true;
+                if let Some(host) = extract_proxy_host(&proxy) {
+                    allowed_proxy_hosts.push(host);
+                }
                 builder = builder.proxy(p);
             }
             Err(_) => {
@@ -149,6 +290,25 @@ fn build_client(total_timeout: Option<Duration>, restrict_to_media_cdns: bool) -
             }
         }
     }
+    if !explicit_proxy {
+        for var in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            if let Ok(val) = std::env::var(var)
+                && let Some(host) = extract_proxy_host(val.trim())
+            {
+                allowed_proxy_hosts.push(host);
+            }
+        }
+    }
+    builder = builder.dns_resolver(std::sync::Arc::new(PublicDnsResolver::new(
+        allowed_proxy_hosts,
+    )));
     // Each `#[tokio::test]` runs on its own runtime; the connection pool is
     // bound to the runtime that created it, so cross-runtime reuse of idle
     // connections fails with DispatchGone. In test builds every request uses
@@ -864,5 +1024,165 @@ mod tests {
             crate::site::status_error("x", &resp),
             FetchError::Transient(_)
         ));
+    }
+
+    #[test]
+    fn is_local_ip_covers_all_non_global_ipv4_and_ipv6_ranges() {
+        let local_ips = [
+            // IPv4: 0.0.0.0/8, loopback, private, link-local, CGNAT
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.0.1",
+            // IPv4: IETF protocol, documentation, 6to4 relay, benchmarking, multicast, reserved
+            "192.0.0.1",
+            "192.0.0.254",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            // IPv6: unspecified, loopback, IPv4-compatible ::/96, IPv4-mapped, IPv4-translated
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::8.8.8.8",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.1",
+            "::ffff:198.18.0.1",
+            "::ffff:240.0.0.1",
+            "::ffff:0:127.0.0.1",
+            // IPv6: discard, NAT64 well-known & local-use, Teredo, benchmarking, ORCHID, doc, 6to4
+            "100::1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            // IPv6: ULA, link-local, site-local, multicast
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "feff::1",
+            "ff02::1",
+        ];
+        for raw in local_ips {
+            let ip: std::net::IpAddr = raw.parse().unwrap();
+            assert!(
+                is_local_ip(ip),
+                "expected {raw} to be rejected as local/non-global"
+            );
+        }
+
+        let public_ips = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.0",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.255",
+            "::ffff:8.8.8.8",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+            "2a00:1450:4001::1",
+        ];
+        for raw in public_ips {
+            let ip: std::net::IpAddr = raw.parse().unwrap();
+            assert!(!is_local_ip(ip), "expected {raw} to be allowed as global");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_dns_resolver_rejects_local_names_and_resolved_local_ips() {
+        use std::net::{IpAddr, SocketAddr};
+
+        let resolver = PublicDnsResolver::new(Vec::new());
+
+        // Local hostnames are rejected immediately without touching the network.
+        for host in ["localhost", "sub.localhost", "printer.local"] {
+            let err = resolver
+                .resolve_host(host.to_string())
+                .await
+                .err()
+                .expect("local hostname must be rejected");
+            assert!(
+                matches!(err.downcast_ref::<FetchError>(), Some(FetchError::Blocked)),
+                "{host}: got {err:?}"
+            );
+        }
+
+        // Any resolved local/non-global IP (including mixed public + local sets) is blocked.
+        let public_addr = SocketAddr::new(IpAddr::from([93, 184, 216, 34]), 443);
+        let local_addr = SocketAddr::new(IpAddr::from([169, 254, 169, 254]), 80);
+        let nat64_addr = SocketAddr::new("64:ff9b::127.0.0.1".parse().unwrap(), 443);
+
+        assert!(matches!(
+            resolver.validate_resolved("rebind.example", vec![local_addr]),
+            Err(FetchError::Blocked)
+        ));
+        assert!(matches!(
+            resolver.validate_resolved("rebind.example", vec![public_addr, local_addr]),
+            Err(FetchError::Blocked)
+        ));
+        assert!(matches!(
+            resolver.validate_resolved("nat64.example", vec![nat64_addr]),
+            Err(FetchError::Blocked)
+        ));
+        assert!(matches!(
+            resolver.validate_resolved("empty.example", vec![]),
+            Err(FetchError::Transient(_))
+        ));
+        assert_eq!(
+            resolver
+                .validate_resolved("public.example", vec![public_addr])
+                .unwrap(),
+            vec![public_addr]
+        );
+
+        // An operator-configured proxy host is exempted while other hosts remain blocked.
+        let proxy_resolver = PublicDnsResolver::new(vec!["proxy.internal.".to_string()]);
+        assert_eq!(
+            proxy_resolver
+                .validate_resolved("proxy.internal", vec![local_addr])
+                .unwrap(),
+            vec![local_addr]
+        );
+        assert!(matches!(
+            proxy_resolver.validate_resolved("evil.example", vec![local_addr]),
+            Err(FetchError::Blocked)
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_dns_block_unwraps_into_permanent_fetch_error_blocked() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(PublicDnsResolver::new(Vec::new())))
+            .build()
+            .unwrap();
+        let reqwest_err = client.get("http://localhost/").send().await.unwrap_err();
+        let fetch_err = FetchError::from(reqwest_err);
+        assert!(
+            matches!(fetch_err, FetchError::Blocked),
+            "expected FetchError::Blocked from DNS rejection, got {fetch_err:?}"
+        );
     }
 }
