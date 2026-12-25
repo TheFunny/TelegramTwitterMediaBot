@@ -21,6 +21,7 @@ pub(super) const INLINE_STATE_TTL: Duration = Duration::from_secs(INLINE_CACHE_S
 struct InlineDebounceState {
     query: String,
     generation: u64,
+    in_flight: bool,
     answered: bool,
     last_seen: Instant,
     pending_task: Option<tokio::task::AbortHandle>,
@@ -63,6 +64,7 @@ impl DebounceStates {
             InlineDebounceState {
                 query: query.to_string(),
                 generation,
+                in_flight: false,
                 answered: false,
                 last_seen: now,
                 pending_task: None,
@@ -89,6 +91,7 @@ impl DebounceStates {
             return;
         }
         if !state.answered
+            && !state.in_flight
             && let Some(prev) = state.pending_task.replace(handle)
         {
             prev.abort();
@@ -114,13 +117,28 @@ impl DebounceStates {
         let Some(state) = self.entries.get_mut(&user_id) else {
             return false;
         };
-        if state.query != query || state.generation != generation || state.answered {
+        if state.query != query
+            || state.generation != generation
+            || state.in_flight
+            || state.answered
+        {
             return false;
         }
-        state.answered = true;
+        state.in_flight = true;
         state.pending_task = None;
         state.last_seen = Instant::now();
         true
+    }
+
+    pub(super) fn mark_answered(&mut self, user_id: u64, query: &str, generation: u64) {
+        if let Some(state) = self.entries.get_mut(&user_id)
+            && state.query == query
+            && state.generation == generation
+        {
+            state.in_flight = false;
+            state.answered = true;
+            state.last_seen = Instant::now();
+        }
     }
 
     pub(super) fn release(&mut self, user_id: u64, query: &str, generation: u64) {
@@ -128,6 +146,7 @@ impl DebounceStates {
             && state.query == query
             && state.generation == generation
         {
+            state.in_flight = false;
             state.answered = false;
             state.last_seen = Instant::now();
         }
@@ -166,6 +185,12 @@ impl InlineDebounce {
 
     pub(super) fn claim(&self, user_id: u64, query: &str, generation: u64) -> bool {
         self.states.lock().claim(user_id, query, generation)
+    }
+
+    pub(super) fn mark_answered(&self, user_id: u64, query: &str, generation: u64) {
+        self.states
+            .lock()
+            .mark_answered(user_id, query, generation);
     }
 
     pub(super) fn release(&self, user_id: u64, query: &str, generation: u64) {
@@ -210,10 +235,22 @@ mod tests {
         assert!(states.note(1, URL_A).0);
         let (_, generation) = states.note(1, URL_A);
         assert!(states.claim(1, URL_A, generation));
+        assert!(
+            !states.claim(1, URL_A, generation),
+            "same in-flight generation must not claim twice"
+        );
+        assert!(
+            states.note(1, URL_A).0,
+            "an in-flight query has not sent a cached answer yet and must not suppress a repeat"
+        );
+        let (_, generation) = states.note(1, URL_A);
+        assert!(states.claim(1, URL_A, generation));
+        states.mark_answered(1, URL_A, generation);
         assert!(!states.note(1, URL_A).0);
         assert!(states.note(2, URL_A).0);
         let (_, generation) = states.note(2, URL_A);
         assert!(states.claim(2, URL_A, generation));
+        states.mark_answered(2, URL_A, generation);
     }
 
     #[test]
@@ -262,6 +299,7 @@ mod tests {
         let (should_answer, generation) = states.note(1, URL_A);
         assert!(should_answer);
         assert!(states.claim(1, URL_A, generation));
+        states.mark_answered(1, URL_A, generation);
         let claimed_at = states.entries[&1].last_seen;
 
         assert!(

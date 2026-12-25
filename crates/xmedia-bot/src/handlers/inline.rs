@@ -86,7 +86,10 @@ pub async fn inline_query_handler(bot: Bot, query: InlineQuery) -> Result<(), Re
             return;
         }
         match answer_inline_query(&ctx, query).await {
-            Ok(true) => {}
+            Ok(true) => {
+                ctx.inline_debounce
+                    .mark_answered(user_id, &debounce_key, generation);
+            }
             Ok(false) => {
                 ctx.inline_debounce
                     .release(user_id, &debounce_key, generation);
