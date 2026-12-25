@@ -103,10 +103,11 @@ pub(crate) enum Command {
 /// `<String as FromStr>::from_str(...).map_err(...)` call, which trips Rust
 /// 1.100's `unreachable_code` lint on `Infallible` (upstream teloxide#1485).
 fn parse_single_arg(s: String) -> Result<(String,), ParseError> {
-    let mut parts = s.split(' ');
+    let trimmed = s.trim();
+    let mut parts = trimmed.split(' ');
     let first = parts.next().unwrap_or_default().to_owned();
     if let Some(excess) = parts.next()
-        && !s.is_empty()
+        && !trimmed.is_empty()
     {
         return Err(ParseError::TooManyArguments {
             expected: 1,
@@ -811,6 +812,18 @@ mod tests {
         assert!(matches!(
             Command::parse("/set_template tpl", ""),
             Ok(Command::SetTemplate(arg)) if arg == "tpl"
+        ));
+        assert!(matches!(
+            Command::parse("/language zh-CN ", ""),
+            Ok(Command::Language(arg)) if arg == "zh-CN"
+        ));
+        assert!(matches!(
+            Command::parse("/max_pages 10  ", ""),
+            Ok(Command::MaxPages(arg)) if arg == "10"
+        ));
+        assert!(matches!(
+            Command::parse("/language   ", ""),
+            Ok(Command::Language(arg)) if arg.is_empty()
         ));
         assert!(matches!(
             Command::parse("/original_file attach extra", ""),
