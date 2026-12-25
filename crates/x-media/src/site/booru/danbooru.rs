@@ -273,7 +273,7 @@ async fn fetch_post(id: u64) -> Result<DanbooruPost, FetchError> {
     let response = req
         .send()
         .await
-        .map_err(|e| FetchError::Http(e.without_url()))?;
+        .map_err(|e| FetchError::from(e.without_url()))?;
     if !response.status().is_success() {
         return Err(classify_booru_status("danbooru", &response));
     }
