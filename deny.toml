@@ -13,12 +13,12 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# All security vulnerabilities fail the check; unmaintained/unsound warnings
-# are scoped to direct workspace dependencies (matching prior cargo-audit
-# behaviour for transitive chrono / proc-macro-error2 notices).
+# All security vulnerabilities and unsoundness advisories fail the check;
+# unmaintained warnings are scoped to direct workspace dependencies (matching
+# prior cargo-audit behaviour for transitive chrono / proc-macro-error2 notices).
 yanked = "warn"
 unmaintained = "workspace"
-unsound = "workspace"
+unsound = "all"
 ignore = []
 
 [licenses]
