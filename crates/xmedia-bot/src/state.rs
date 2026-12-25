@@ -297,6 +297,10 @@ impl ChatData {
         if self.forward_targets.remove(name).is_none() {
             return false;
         }
+        if self.forward_targets.is_empty() {
+            self.forward_channel_id = None;
+            self.edit_before_forward = false;
+        }
         if self.routing.default_target.as_deref() == Some(name) {
             self.routing.default_target = self.default_target_name();
         }
@@ -304,9 +308,6 @@ impl ChatData {
             self.routing.nsfw_target = None;
         }
         self.routing.site_targets.retain(|_, target| target != name);
-        if self.forward_targets.is_empty() {
-            self.edit_before_forward = false;
-        }
         self.sync_legacy_forward_id();
         true
     }
@@ -1477,6 +1478,7 @@ mod tests {
         assert!(!data.has_forward_targets());
         assert!(!data.edit_before_forward);
         assert_eq!(data.forward_channel_id, None);
+        assert_eq!(data.routing.default_target, None);
     }
 
     #[test]
