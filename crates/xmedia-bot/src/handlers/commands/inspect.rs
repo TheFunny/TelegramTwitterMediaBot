@@ -102,6 +102,10 @@ pub(super) async fn handle_debug(
     arg: String,
     locale: Locale,
 ) -> Result<(), RequestError> {
+    let is_admin = is_bot_admin(ctx, message);
+    if !message.chat.is_private() && !is_admin {
+        return reply_to_cmd(ctx, message, crate::tr!(locale, "hints.group_link_only")).await;
+    }
     let (url, pages) = split_url_and_selection(&arg);
     if url.is_empty() {
         return reply_to_cmd(ctx, message, crate::tr!(locale, "inspect.debug_usage")).await;
@@ -151,12 +155,7 @@ pub(super) async fn handle_debug(
                 message.chat.id.0,
                 crate::handlers::log_escape(&err_text)
             );
-            reply_to_cmd(
-                ctx,
-                message,
-                crate::tr!(locale, "inspect.fetch_failed", error = e),
-            )
-            .await?;
+            reply_to_cmd(ctx, message, debug_error_reply(locale, e, is_admin)).await?;
         }
         Ok(Some(fetched)) => {
             let chat_data = ctx.chat_store.get(message.chat.id.0).await;
@@ -199,6 +198,45 @@ pub(super) async fn handle_debug(
         }
     }
     Ok(())
+}
+
+fn site_title(site: &str) -> String {
+    if site == "yandere" {
+        return "Yande.re".to_string();
+    }
+    let mut chars = site.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Formats a `/debug` fetch failure: bot admins see the raw [`FetchError`]
+/// diagnostic, while non-admins receive the same sanitized user-facing error
+/// text as the URL pipeline so internal HTTP, proxy, ffmpeg, or filesystem
+/// details are never disclosed.
+fn debug_error_reply(locale: Locale, err: &x_media::site::FetchError, is_admin: bool) -> String {
+    if is_admin {
+        return crate::tr!(locale, "inspect.fetch_failed", error = err);
+    }
+    use x_media::site::FetchError;
+    match err {
+        FetchError::NotFound => crate::tr!(locale, "fetch_error.not_found"),
+        FetchError::Sensitive => crate::tr!(locale, "fetch_error.sensitive"),
+        FetchError::Restricted { site } => {
+            crate::tr!(locale, "fetch_error.restricted", site = site_title(site))
+        }
+        FetchError::Blocked => crate::tr!(locale, "fetch_error.blocked"),
+        FetchError::Disabled { site } => {
+            crate::tr!(locale, "fetch_error.disabled", site = site_title(site))
+        }
+        FetchError::RateLimited { .. }
+        | FetchError::RiskControl { .. }
+        | FetchError::Transient(_)
+        | FetchError::Http(_) => crate::tr!(locale, "fetch_error.unavailable"),
+        FetchError::MediaPrep(_) => crate::tr!(locale, "fetch_error.media_prep"),
+        _ => crate::tr!(locale, "fetch_error.generic"),
+    }
 }
 
 struct DebugReportInput<'a> {
@@ -254,11 +292,13 @@ fn debug_report(input: &DebugReportInput<'_>) -> String {
             x_media::media::Media::Video { .. } => "video",
             x_media::media::Media::Animated { .. } => "gif",
         };
-        lines.push(format!(
-            "  {}. {kind}: {}",
-            i + 1,
-            html_escape::encode_text(item.url())
-        ));
+        let display_source = match item.source() {
+            x_media::media::MediaSource::Remote(url) => html_escape::encode_text(url).into_owned(),
+            x_media::media::MediaSource::Local { .. } => {
+                html_escape::encode_text("<local temp media>").into_owned()
+            }
+        };
+        lines.push(format!("  {}. {kind}: {display_source}", i + 1));
     }
     let out = lines.join("\n");
     x_media::site::truncate_html(&out, MAX_DEBUG_REPORT_CHARS)
@@ -547,5 +587,102 @@ mod tests {
         .unwrap();
         assert!(sender.messages()[2].contains("Too many requests"));
         assert!(sender.messages()[3].contains("Too many requests"));
+    }
+
+    #[tokio::test]
+    async fn debug_command_refuses_non_admin_in_group() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
+        let mut stores = TestStores::new();
+        stores.config_mut().admin_ids = vec![5];
+        let ctx = stores.ctx(&sender);
+
+        let outsider = group_message(-100, Some(9), "/debug https://x.com/u/status/1");
+        execute_command(
+            &ctx,
+            &outsider,
+            Command::Debug("https://x.com/u/status/1".into()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sender.messages()[0].contains("private chat"),
+            "{:?}",
+            sender.messages()
+        );
+
+        let admin = group_message(-100, Some(5), "/debug");
+        execute_command(&ctx, &admin, Command::Debug(String::new()))
+            .await
+            .unwrap();
+        assert_eq!(sender.messages()[1], "Usage: /debug <post url>");
+    }
+
+    #[test]
+    fn debug_report_redacts_local_temp_media_paths() {
+        let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        let local_path = dir.path().join("ugoira.mp4");
+        let media = vec![
+            Media::Illustration {
+                source: x_media::media::MediaSource::remote("https://cdn.example/1.jpg"),
+                thumbnail_url: None,
+                fallback_url: None,
+            },
+            Media::Video {
+                source: x_media::media::MediaSource::local(local_path.clone(), dir.clone()),
+                thumbnail_url: None,
+                fallback_url: None,
+            },
+        ];
+        let report = debug_report(&sample_report_input("cap", &media));
+        assert!(
+            report.contains("1. image: https://cdn.example/1.jpg"),
+            "{report}"
+        );
+        assert!(
+            report.contains("2. video: &lt;local temp media&gt;"),
+            "{report}"
+        );
+        assert!(
+            !report.contains(local_path.to_string_lossy().as_ref()),
+            "local filesystem path must never appear in debug output: {report}"
+        );
+        assert!(
+            !report.contains(dir.path().to_string_lossy().as_ref()),
+            "temp directory path must never appear in debug output: {report}"
+        );
+    }
+
+    #[test]
+    fn debug_error_reply_sanitizes_internal_errors_for_non_admins() {
+        use super::debug_error_reply;
+        use crate::i18n::Locale;
+        use x_media::site::FetchError;
+
+        let internal = FetchError::MediaPrep(
+            "ffmpeg failed on /tmp/xmedia-bot-secret/ugoira.mp4 via http://user:pass@127.0.0.1:7890"
+                .into(),
+        );
+        let non_admin = debug_error_reply(Locale::En, &internal, false);
+        assert!(!non_admin.contains("/tmp/xmedia-bot-secret"), "{non_admin}");
+        assert!(!non_admin.contains("user:pass"), "{non_admin}");
+        assert!(non_admin.contains("Could not prepare"), "{non_admin}");
+
+        let admin = debug_error_reply(Locale::En, &internal, true);
+        assert!(admin.starts_with("Fetch failed:"), "{admin}");
+        assert!(admin.contains("ffmpeg failed"), "{admin}");
+
+        let transient = FetchError::Transient("upstream 502 from internal-node-4".into());
+        let non_admin_transient = debug_error_reply(Locale::En, &transient, false);
+        assert!(
+            !non_admin_transient.contains("internal-node-4"),
+            "{non_admin_transient}"
+        );
+        assert!(
+            non_admin_transient.contains("unavailable"),
+            "{non_admin_transient}"
+        );
+
+        let disabled = FetchError::Disabled { site: "pixiv" };
+        assert!(debug_error_reply(Locale::En, &disabled, false).contains("Pixiv"));
     }
 }
