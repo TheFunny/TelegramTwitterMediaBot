@@ -193,7 +193,9 @@ async fn recover_expired(pool: &std::sync::Arc<crate::db::DbPool>, notify: &Noti
     match pool.with_conn(move |conn| recover_update(conn)).await {
         Ok(recovered) if recovered > 0 => {
             log::warn!("queue: recovered {recovered} row(s) from an expired lease");
-            notify.notify_one();
+            for _ in 0..recovered.min(QUEUE_WORKERS) {
+                notify.notify_one();
+            }
         }
         Ok(_) => {}
         Err(e) => log::error!("queue recovery failed: {e}"),
