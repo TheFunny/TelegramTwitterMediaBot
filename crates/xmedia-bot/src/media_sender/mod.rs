@@ -538,7 +538,7 @@ impl MediaSender for Bot {
                         return Err(e);
                     }
                 };
-            if !admins.iter().any(|admin| admin.user.id == sender_id) {
+            if !sender_can_bind_forward_target(is_channel, &admins, sender_id) {
                 return Ok(ChannelValidation::SenderNotAdmin);
             }
             let bot_id = resolve_bot_id(&BOT_ID, || async {
@@ -559,6 +559,35 @@ impl MediaSender for Bot {
     }
 }
 
+/// True when `member` may publish posts in a channel: either the channel owner
+/// or an administrator explicitly granted `can_post_messages`.
+fn channel_member_can_post(member: &ChatMember) -> bool {
+    match &member.kind {
+        ChatMemberKind::Owner(_) => true,
+        ChatMemberKind::Administrator(_) => member.can_post_messages(),
+        _ => false,
+    }
+}
+
+/// True when `sender_id` has authority to bind the forward target: in channels
+/// the user must be the owner or an administrator with `can_post_messages` (so
+/// a limited channel admin cannot use the bot as a confused deputy to publish);
+/// in forum supergroups any owner/administrator suffices.
+fn sender_can_bind_forward_target(
+    is_channel: bool,
+    admins: &[ChatMember],
+    sender_id: UserId,
+) -> bool {
+    admins.iter().any(|member| {
+        member.user.id == sender_id
+            && if is_channel {
+                channel_member_can_post(member)
+            } else {
+                is_chat_admin_member(member)
+            }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_forward_channel(
     is_channel: bool,
@@ -577,7 +606,7 @@ fn evaluate_forward_channel(
     } else if !is_channel && !is_forum_supergroup {
         return ChannelValidation::NotChannel;
     }
-    if !admins.iter().any(|admin| admin.user.id == sender_id) {
+    if !sender_can_bind_forward_target(is_channel, admins, sender_id) {
         return ChannelValidation::SenderNotAdmin;
     }
     let bot_ok = if is_channel {
@@ -702,6 +731,14 @@ mod tests {
 
     #[test]
     fn evaluate_forward_channel_covers_every_validation_outcome() {
+        let owner_member = |uid: u64| -> teloxide::types::ChatMember {
+            serde_json::from_value(serde_json::json!({
+                "status": "creator",
+                "user": { "id": uid, "is_bot": false, "first_name": "u" },
+                "is_anonymous": false
+            }))
+            .unwrap()
+        };
         let admin_member = |uid: u64, can_post: bool| -> teloxide::types::ChatMember {
             serde_json::from_value(serde_json::json!({
                 "status": "administrator",
@@ -743,6 +780,37 @@ mod tests {
                 bot
             ),
             ChannelValidation::SenderNotAdmin
+        );
+        // Limited channel admin without `can_post_messages` cannot bind the channel.
+        assert_eq!(
+            evaluate_forward_channel(
+                true,
+                false,
+                false,
+                -1001,
+                Some("Ch".into()),
+                &[admin_member(10, false), admin_member(20, true)],
+                sender,
+                bot
+            ),
+            ChannelValidation::SenderNotAdmin
+        );
+        // Channel owner always has posting authority even without `can_post_messages`.
+        assert_eq!(
+            evaluate_forward_channel(
+                true,
+                false,
+                false,
+                -1001,
+                Some("Ch".into()),
+                &[owner_member(10), admin_member(20, true)],
+                sender,
+                bot
+            ),
+            ChannelValidation::Valid {
+                channel_id: -1001,
+                title: Some("Ch".into()),
+            }
         );
         assert_eq!(
             evaluate_forward_channel(
