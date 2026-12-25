@@ -27,7 +27,7 @@ pub fn is_media_fetch_failure(e: &ApiError) -> bool {
     if is_server_error_text(&description) {
         return false;
     }
-    const MARKERS: [&str; 7] = [
+    const MARKERS: [&str; 9] = [
         "webpage_media_empty",
         "media_empty",
         "empty_web_media",
@@ -41,8 +41,56 @@ pub fn is_media_fetch_failure(e: &ApiError) -> bool {
         // `webpage_*`/`media_empty` markers above), and it is exactly the
         // case the download-and-reupload fallback exists for.
         "failed to get http url content",
+        // Non-Pixiv `.webp` or `application/octet-stream` photo URLs are
+        // rejected by Telegram's URL fetcher; route them to the upload
+        // fallback so `photo::decode_and_process_webp` / magic-byte sniffing
+        // can re-encode them.
+        "wrong type of the web page content",
+        "photo_ext_invalid",
     ];
     MARKERS.iter().any(|marker| description.contains(marker))
+}
+
+/// True when a permanent send failure indicates that the cached Telegram
+/// `file_id` or cached media URL itself is stale, invalid, or rejected by
+/// Telegram — as opposed to an unrelated recipient, chat, caption, timeout, or
+/// retry-exhaustion error that must NOT degrade or evict a healthy shared
+/// `LinkCache` entry.
+pub(crate) fn is_cache_invalidating_error(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    const MARKERS: [&str; 25] = [
+        // Stale / invalid Telegram file_id or file reference.
+        "wrong file identifier",
+        "wrong remote file identifier",
+        "wrong file_id",
+        "invalid file_id",
+        "invalid file",
+        "wrong persistent file id",
+        "file_reference",
+        "file reference",
+        "type of file mismatch",
+        // Telegram media / URL fetch or media-validity rejections (including
+        // the `classify_to_send_error` label when upload fallback is skipped
+        // for all-`FileId` batches or fails on re-upload).
+        "media fetch failed",
+        "webpage_media_empty",
+        "media_empty",
+        "empty_web_media",
+        "webpage_curl_failed",
+        "failed to get http url content",
+        "wrong type of the web page content",
+        "photo_invalid_dimensions",
+        "photo_ext_invalid",
+        "photo_save_file_invalid",
+        "wrong http url",
+        "group send failed",
+        // Upload fallback / media-limit failures on degraded cached URLs.
+        "download failed:",
+        "local media",
+        "exceeds telegram",
+        "request entity too large",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// Telegram reported the media file as too large (HTTP 413 on multipart
@@ -232,9 +280,18 @@ mod tests {
             "Bad Request: request timeout",
             "Bad Request: PHOTO_INVALID_DIMENSIONS: width and height must be <= 10000",
             "Bad Request: failed to get HTTP URL content",
+            "Bad Request: wrong type of the web page content",
+            "Bad Request: PHOTO_EXT_INVALID",
         ] {
             let api = ApiError::Unknown(description.to_string());
             assert!(is_media_fetch_failure(&api), "{description}");
+            assert!(
+                matches!(
+                    classify_request_error(&RequestError::Api(api)),
+                    Classification::MediaFetchFailure
+                ),
+                "{description}"
+            );
         }
         for description in [
             "Bad Request: message is not modified",
@@ -458,5 +515,41 @@ mod tests {
             classify_request_error(&req_err),
             Classification::Retryable { .. }
         ));
+    }
+
+    #[test]
+    fn is_cache_invalidating_error_separates_media_failures_from_chat_and_timeout_errors() {
+        for invalidating in [
+            "Bad Request: wrong file identifier/HTTP URL specified",
+            "Bad Request: wrong remote file identifier specified: Wrong string length",
+            "Bad Request: FILE_REFERENCE_EXPIRED",
+            "Bad Request: WEBPAGE_MEDIA_EMPTY",
+            "Bad Request: wrong type of the web page content",
+            "Bad Request: PHOTO_EXT_INVALID",
+            "media fetch failed",
+            "download failed: post not found",
+            "local media file missing: /tmp/a.mp4",
+        ] {
+            assert!(
+                is_cache_invalidating_error(invalidating),
+                "expected cache-invalidating: {invalidating}"
+            );
+        }
+
+        for non_invalidating in [
+            "Forbidden: bot was blocked by the user",
+            "Forbidden: user is deactivated",
+            "Bad Request: chat not found",
+            "Bad Request: can't parse entities: Can't find end of the entity",
+            "Bad Request: message is not modified",
+            "Bad Request: message caption is too long",
+            POST_CONNECT_TIMEOUT_MESSAGE,
+            "task failed after 2 retries",
+        ] {
+            assert!(
+                !is_cache_invalidating_error(non_invalidating),
+                "must NOT invalidate healthy shared cache: {non_invalidating}"
+            );
+        }
     }
 }

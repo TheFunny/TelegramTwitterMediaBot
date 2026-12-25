@@ -223,6 +223,18 @@ pub struct SendMeta {
     /// `max_pages` cap so `post_send_actions` can reply with a separate notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_truncation: Option<(usize, usize)>,
+    /// True when this send originated from a `LinkCache` hit (healthy
+    /// `FileId`s or degraded source URLs). Distinguishes true cached sends
+    /// from fresh `PagePlan::Subset` fetches that carry an empty-`file_id`
+    /// snapshot in `cache_data` for merge-on-success.
+    #[serde(default)]
+    pub from_cache: bool,
+    /// Maps flattened delivery position to original 0-based source index when
+    /// `photos_first` reordered a full-post send (`selected_indices` is
+    /// `None`), so `cache_sent_task` persists `LinkCache.media` in original
+    /// source order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<usize>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -332,6 +344,7 @@ pub(crate) struct Delivery {
     pub locale: Option<Locale>,
     pub selected_indices: Option<Vec<usize>>,
     pub page_truncation: Option<(usize, usize)>,
+    pub from_cache: bool,
 }
 
 impl Task {
@@ -365,6 +378,8 @@ impl Task {
             locale: delivery.locale,
             selected_indices: delivery.selected_indices,
             page_truncation: delivery.page_truncation,
+            from_cache: delivery.from_cache,
+            source_order: None,
         };
         if items.len() == 1 && matches!(items[0], MediaItemPayload::Animation { .. }) {
             Task::SendAnimation {
@@ -388,10 +403,19 @@ impl Task {
                 })
                 .collect();
             // Keep `selected_indices` aligned 1-to-1 with the photo-first order
-            // so `cache_sent_task` merges each sent file_id into its true page.
-            let (ordered, aligned_indices) =
-                photos_first_with_indices(items, meta.selected_indices.take());
-            meta.selected_indices = aligned_indices;
+            // on partial sends, and record `source_order` on full sends when
+            // `photos_first` reorders mixed photo+video media so
+            // `cache_sent_task` restores original source order in `LinkCache`.
+            let ordered = if meta.selected_indices.is_some() {
+                let (ordered, aligned_indices) =
+                    photos_first_with_indices(items, meta.selected_indices.take());
+                meta.selected_indices = aligned_indices;
+                ordered
+            } else {
+                let (ordered, source_order) = photos_first_tracking_order(items);
+                meta.source_order = source_order;
+                ordered
+            };
             Task::SendMediaSequence {
                 meta,
                 // Photos first so a mixed photo+video group starts with a photo
@@ -433,6 +457,7 @@ impl Task {
             locale: meta.locale,
             selected_indices: meta.selected_indices.clone(),
             page_truncation: meta.page_truncation,
+            from_cache: meta.from_cache,
         })
     }
 
@@ -477,11 +502,32 @@ impl Task {
         }
     }
 
-    /// True when the media payloads are Telegram file ids from the link cache
-    /// (a cached file id that goes permanently bad should be dropped so the
-    /// next request re-fetches).
+    /// True when this send originated from the link cache (a cached file id or
+    /// degraded URL that goes permanently bad should be degraded/dropped so
+    /// the next request re-fetches, whereas a fresh `PagePlan::Subset` fetch
+    /// carrying an empty-`file_id` snapshot must NOT invalidate cache).
     fn is_cached_send(&self) -> bool {
-        self.cache_data().is_some_and(|c| !c.media.is_empty())
+        let Some(meta) = self.send_meta() else {
+            return false;
+        };
+        if meta.from_cache {
+            return true;
+        }
+        // Fallback for legacy queued tasks serialized before `from_cache`
+        // existed: carrying any Telegram `FileId` proves the task came from
+        // cache, while a fresh `PagePlan::Subset` fetch carries only `Source`s.
+        match self {
+            Task::SendMediaSequence { media_batches, .. } => media_batches
+                .iter()
+                .flatten()
+                .any(|item| matches!(item.media_ref(), MediaRef::FileId(_))),
+            Task::SendAnimation { animation, .. } => {
+                matches!(animation.media_ref(), MediaRef::FileId(_))
+            }
+            Task::ForwardMessages { .. }
+            | Task::ForwardMedia { .. }
+            | Task::ForwardOriginals { .. } => false,
+        }
     }
 
     /// The chat this task delivers media to (`None` for a channel copy, which
@@ -748,6 +794,15 @@ pub(super) fn collect_file_ids_indexed(
 /// 9) means a 10-image post arrives as one album instead of two messages.
 pub const MAX_MEDIA_GROUP: usize = 10;
 
+/// Maximum number of message IDs per `copyMessages` call in
+/// [`forward_messages`]. Telegram allows up to 100 IDs per call, but
+/// `Bot::copy_messages` charges one token per copied message against the
+/// per-chat burst (`rate_limit::CAPACITY = 20`) and global burst (`30`).
+/// Chunking at 20 lets the first batch dispatch immediately without an upfront
+/// multi-minute sleep and prevents a single acquire from driving the global
+/// rate-limit bucket negative.
+pub const FORWARD_BATCH_SIZE: usize = 20;
+
 /// Splits media into batches of at most [`MAX_MEDIA_GROUP`] items, moving the
 /// items out (no per-item clone).
 pub fn chunk_media_items<T>(items: Vec<T>) -> Vec<Vec<T>> {
@@ -774,6 +829,20 @@ pub fn photos_first(mut items: Vec<MediaItemPayload>) -> Vec<MediaItemPayload> {
         | MediaItemPayload::Document { .. } => 1,
     });
     items
+}
+
+fn photos_first_tracking_order(
+    items: Vec<MediaItemPayload>,
+) -> (Vec<MediaItemPayload>, Option<Vec<usize>>) {
+    let orig_indices: Vec<usize> = (0..items.len()).collect();
+    let (ordered, aligned) = photos_first_with_indices(items, Some(orig_indices));
+    let source_order = aligned.filter(|indices| {
+        indices
+            .iter()
+            .enumerate()
+            .any(|(pos, &orig_idx)| pos != orig_idx)
+    });
+    (ordered, source_order)
 }
 
 fn photos_first_with_indices(
@@ -1350,7 +1419,7 @@ pub async fn forward_messages(ctx: &AppContext<'_>, task: &Task) -> Result<(), S
     };
     let mut offset = (*forward_offset).min(message_ids.len());
     while offset < message_ids.len() {
-        let end = (offset + 100).min(message_ids.len());
+        let end = (offset + FORWARD_BATCH_SIZE).min(message_ids.len());
         let ids = message_ids[offset..end]
             .iter()
             .copied()
@@ -1646,6 +1715,7 @@ pub(super) mod fixtures {
         meta.notify_chat_id = None;
         meta.notify_message_id = None;
         meta.cache_data = Some(cached_photo());
+        meta.from_cache = true;
         Task::SendMediaSequence {
             meta,
             media_batches: vec![vec![photo_item("AgAC-file-id", false, true)]],
@@ -2163,21 +2233,27 @@ mod tests {
 
     #[tokio::test]
     async fn long_forward_is_split_into_telegram_batches() {
+        const { assert!(FORWARD_BATCH_SIZE <= 20) };
         let sender = MockSender::ok(vec![Outcome::CopyOk; 3]);
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let task = forward_task((1..=201).collect());
+        let task = forward_task((1..=41).collect());
         forward_messages(&ctx, &task).await.unwrap();
         assert_eq!(
             sender.calls(),
             vec!["copy_messages", "copy_messages", "copy_messages"]
         );
+        let batches = sender.copied_batches();
+        assert!(
+            batches.iter().all(|b| b.len() <= FORWARD_BATCH_SIZE),
+            "every copy_messages batch must fit within per-chat burst capacity: {batches:?}"
+        );
         assert_eq!(
-            sender.copied_batches(),
+            batches,
             vec![
-                (1..=100).collect::<Vec<_>>(),
-                (101..=200).collect::<Vec<_>>(),
-                vec![201],
+                (1..=20).collect::<Vec<_>>(),
+                (21..=40).collect::<Vec<_>>(),
+                vec![41],
             ]
         );
     }
@@ -2190,24 +2266,21 @@ mod tests {
         });
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
-        let task = forward_task((1..=201).collect());
+        let task = forward_task((1..=41).collect());
 
         let retry_task = match forward_messages(&ctx, &task).await {
             Err(SendError::Retryable { task, .. }) => {
                 let Task::ForwardMessages { forward_offset, .. } = *task else {
                     panic!("retry task is not a forward");
                 };
-                assert_eq!(forward_offset, 100);
+                assert_eq!(forward_offset, FORWARD_BATCH_SIZE);
                 *task
             }
             other => panic!("expected retryable forward, got {other:?}"),
         };
         assert_eq!(
             sender.copied_batches(),
-            vec![
-                (1..=100).collect::<Vec<_>>(),
-                (101..=200).collect::<Vec<_>>(),
-            ],
+            vec![(1..=20).collect::<Vec<_>>(), (21..=40).collect::<Vec<_>>()],
             "first batch completed and second batch failed"
         );
 
@@ -2216,9 +2289,56 @@ mod tests {
         forward_messages(&resume_ctx, &retry_task).await.unwrap();
         assert_eq!(
             resume_sender.copied_batches(),
-            vec![(101..=200).collect::<Vec<_>>(), vec![201]],
-            "resumed forward must skip the already-copied 1..=100 batch"
+            vec![(21..=40).collect::<Vec<_>>(), vec![41]],
+            "resumed forward must skip the already-copied 1..=20 batch"
         );
+    }
+
+    #[test]
+    fn task_from_items_tracks_source_order_only_when_photos_first_reorders() {
+        let video = MediaItemPayload::Video {
+            media: MediaRef::Source("https://v/0.mp4".into()),
+            has_spoiler: false,
+            thumbnail: None,
+            fallback_url: None,
+        };
+        let photo = photo_item("https://p/1.jpg", false, false);
+
+        // [Video0, Photo1] is reordered to [Photo1, Video0], recording source_order = [1, 0].
+        let reordered = Task::from_items(
+            Delivery::default(),
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            vec![video.clone(), photo.clone()],
+            None,
+        );
+        let Task::SendMediaSequence {
+            meta,
+            media_batches,
+            ..
+        } = reordered
+        else {
+            panic!("expected SendMediaSequence");
+        };
+        assert!(matches!(
+            media_batches[0][0],
+            MediaItemPayload::Photo { .. }
+        ));
+        assert!(matches!(
+            media_batches[0][1],
+            MediaItemPayload::Video { .. }
+        ));
+        assert_eq!(meta.source_order, Some(vec![1, 0]));
+
+        // Already photos-first [Photo0, Video1] needs no source_order field.
+        let already_ordered = Task::from_items(
+            Delivery::default(),
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            vec![photo, video],
+            None,
+        );
+        assert_eq!(already_ordered.send_meta().unwrap().source_order, None);
     }
 
     #[test]

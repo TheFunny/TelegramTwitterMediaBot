@@ -593,62 +593,111 @@ pub(super) async fn handle_remove_forward_channel(
     if !require_chat_admin(ctx, message, locale).await? {
         return Ok(());
     }
+    let chat_id = message.chat.id.0;
     let name = arg.trim().to_string();
-    let text = match ctx
+    let (text, mut expired_prompts) = match ctx
         .chat_store
-        .update_with_edits(message.chat.id.0, |data, edits| {
+        .update_with_edits(chat_id, |data, edits| {
             let targets = data.resolved_targets();
             if targets.is_empty() {
-                return crate::tr!(locale, "forward_channel.none_to_remove");
+                return (
+                    crate::tr!(locale, "forward_channel.none_to_remove"),
+                    Vec::new(),
+                );
             }
             if name.eq_ignore_ascii_case("all") {
                 data.clear_all_targets();
-                edits.clear();
-                return crate::tr!(locale, "forward_channel.removed_all");
+                let expired: Vec<(i64, Option<Locale>)> = edits
+                    .drain()
+                    .map(|(prompt_id, edit)| (prompt_id, edit.locale))
+                    .collect();
+                return (crate::tr!(locale, "forward_channel.removed_all"), expired);
             }
             if name.is_empty() {
                 if targets.len() == 1 {
                     data.clear_all_targets();
-                    edits.clear();
-                    return crate::tr!(locale, "forward_channel.removed");
+                    let expired: Vec<(i64, Option<Locale>)> = edits
+                        .drain()
+                        .map(|(prompt_id, edit)| (prompt_id, edit.locale))
+                        .collect();
+                    return (crate::tr!(locale, "forward_channel.removed"), expired);
                 }
                 let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
-                return crate::tr!(
-                    locale,
-                    "forward_channel.remove_specify",
-                    names = names.join(", ")
+                return (
+                    crate::tr!(
+                        locale,
+                        "forward_channel.remove_specify",
+                        names = names.join(", ")
+                    ),
+                    Vec::new(),
                 );
             }
+            let prev_default = data.default_target_name();
             if data.remove_target(&name) {
-                if !data.has_forward_targets() {
-                    edits.clear();
+                let expired: Vec<(i64, Option<Locale>)> = if !data.has_forward_targets() {
+                    edits
+                        .drain()
+                        .map(|(prompt_id, edit)| (prompt_id, edit.locale))
+                        .collect()
                 } else {
-                    // Re-point any live prompt that targeted the deleted alias.
-                    let fallback = data.default_target_name();
-                    for edit in edits.values_mut() {
-                        if edit.target_name.as_deref() == Some(name.as_str()) {
-                            edit.target_name = fallback.clone();
-                            edit.route_reason = None;
+                    // Fail closed: remove live edit prompts bound to the deleted
+                    // target instead of silently re-pointing them (e.g. NSFW → SFW).
+                    let mut removed = Vec::new();
+                    edits.retain(|&prompt_id, edit| {
+                        let affected = edit.target_name.as_deref() == Some(name.as_str())
+                            || (edit.target_name.is_none()
+                                && prev_default.as_deref() == Some(name.as_str()));
+                        if affected {
+                            removed.push((prompt_id, edit.locale));
+                            false
+                        } else {
+                            true
                         }
-                    }
-                }
-                crate::tr!(locale, "forward_channel.target_removed", name = name)
+                    });
+                    removed
+                };
+                (
+                    crate::tr!(locale, "forward_channel.target_removed", name = name),
+                    expired,
+                )
             } else {
                 let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
-                crate::tr!(
-                    locale,
-                    "forward_channel.target_not_found",
-                    name = name,
-                    names = names.join(", ")
+                (
+                    crate::tr!(
+                        locale,
+                        "forward_channel.target_not_found",
+                        name = name,
+                        names = names.join(", ")
+                    ),
+                    Vec::new(),
                 )
             }
         })
         .await
     {
-        Ok((text, true)) => text,
-        Ok((_, false)) => chat_state_save_error(locale),
-        Err(()) => chat_state_read_error(locale),
+        Ok(((text, expired), true)) => (text, expired),
+        Ok((_, false)) => (chat_state_save_error(locale), Vec::new()),
+        Err(()) => (chat_state_read_error(locale), Vec::new()),
     };
+    expired_prompts.sort_unstable_by_key(|(prompt_id, _)| *prompt_id);
+    for (prompt_id, prompt_locale) in expired_prompts {
+        let card_locale = prompt_locale.unwrap_or(locale);
+        if let Err(e) = ctx
+            .sender
+            .edit_message_text(
+                ChatId(chat_id),
+                teloxide::types::MessageId(prompt_id as i32),
+                crate::send::edit_prompt_expired_text(card_locale),
+                None,
+            )
+            .await
+        {
+            log::debug!(
+                "failed to expire edit prompt {prompt_id} after target removal chat={chat_id}: {}",
+                super::super::log_escape(&e.to_string())
+            );
+        }
+    }
     reply_to_cmd(ctx, message, text).await
 }
 
@@ -1782,5 +1831,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stores.chat_store().get(1).await.max_pages, None);
+    }
+
+    #[tokio::test]
+    async fn removing_target_expires_affected_edit_cards_without_repointing_to_default() {
+        use crate::state::{EditMessage, ForwardTarget};
+
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let now = crate::db::unix_now();
+
+        ctx.chat_store
+            .update_with_edits(1, |data, edits| {
+                data.upsert_target(
+                    "sfw".into(),
+                    ForwardTarget {
+                        chat_id: -1001,
+                        thread_id: None,
+                        title: Some("SFW".into()),
+                    },
+                );
+                data.upsert_target(
+                    "nsfw".into(),
+                    ForwardTarget {
+                        chat_id: -1002,
+                        thread_id: None,
+                        title: Some("NSFW".into()),
+                    },
+                );
+                data.routing.default_target = Some("sfw".into());
+                data.routing.nsfw_target = Some("nsfw".into());
+                data.edit_before_forward = true;
+
+                // Prompt 100 targets `nsfw` (must be removed & expired in Telegram UI).
+                edits.insert(
+                    100,
+                    EditMessage {
+                        url: "https://x.com/u/status/100".into(),
+                        chat_id: 1,
+                        forward_message_ids: vec![10],
+                        created_at: now,
+                        target_name: Some("nsfw".into()),
+                        route_reason: Some("nsfw".into()),
+                        ..EditMessage::default()
+                    },
+                );
+                // Prompt 200 targets `sfw` (unaffected; must remain live).
+                edits.insert(
+                    200,
+                    EditMessage {
+                        url: "https://x.com/u/status/200".into(),
+                        chat_id: 1,
+                        forward_message_ids: vec![20],
+                        created_at: now,
+                        target_name: Some("sfw".into()),
+                        route_reason: Some("default".into()),
+                        ..EditMessage::default()
+                    },
+                );
+            })
+            .await
+            .unwrap();
+
+        let msg = message_from(5, "/remove_forward_channel nsfw");
+        execute_command(&ctx, &msg, Command::RemoveForwardChannel("nsfw".into()))
+            .await
+            .unwrap();
+
+        let (data, edits) = stores.chat_store().debug_snapshot(1).await;
+        assert!(data.get_target("nsfw").is_none());
+        assert!(data.get_target("sfw").is_some());
+        assert!(
+            !edits.contains_key(&100),
+            "nsfw edit card must be removed, never re-pointed to sfw"
+        );
+        assert_eq!(
+            edits.get(&200).and_then(|e| e.target_name.as_deref()),
+            Some("sfw"),
+            "unaffected sfw edit card must remain live"
+        );
+        assert_eq!(
+            sender.edited_texts(),
+            vec![(1, 100, crate::send::edit_prompt_expired_text(Locale::En))],
+            "removed target's Telegram card must be expired in place"
+        );
+        assert_eq!(
+            sender.markups()[0],
+            None,
+            "expired card must clear its inline keyboard"
+        );
     }
 }

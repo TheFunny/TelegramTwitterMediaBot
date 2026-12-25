@@ -149,7 +149,14 @@ async fn dispatch_send(
             task,
         }) => {
             ctx.telemetry.record_send_error(&err_message);
-            send::settle_task(ctx, &task, send::Settled::Failed).await;
+            send::settle_task(
+                ctx,
+                &task,
+                send::Settled::Failed {
+                    reason: &err_message,
+                },
+            )
+            .await;
             log::error!(
                 "send for [key={key}] chat={chat_id} failed permanently after {ms}ms: {}",
                 super::log_escape(&err_message)
@@ -348,6 +355,7 @@ fn build_send_task(
     cache_data: Option<CachedPost>,
     selected_indices: Option<Vec<usize>>,
     page_truncation: Option<(usize, usize)>,
+    from_cache: bool,
     locale: Locale,
 ) -> Task {
     // Notification ids stay set in both modes: a queued retry that
@@ -405,6 +413,7 @@ fn build_send_task(
             locale: Some(locale),
             selected_indices,
             page_truncation,
+            from_cache,
         },
         source_url,
         caption,
@@ -728,6 +737,7 @@ async fn send_cached_post(
         Some(cached),
         selected_indices,
         page_truncation,
+        true,
         locale,
     );
     dispatch_send(ctx, target.chat_id, reply_to, &task, key, locale, started).await;
@@ -817,6 +827,7 @@ async fn send_fetched_post(
         cache_data,
         selected_indices,
         page_truncation,
+        false,
         locale,
     );
     // Hand only the keep-alive temp dirs actually backing this task's local
@@ -930,10 +941,11 @@ mod tests {
     #[tokio::test]
     async fn cache_hit_sends_file_ids_and_degrades_on_permanent_failure() {
         let stores = TestStores::new();
-        let sender = MockSender::scripted(
-            vec![Outcome::GroupErr, Outcome::MessageErr],
-            permanent_error,
-        );
+        let sender = MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageErr], || {
+            crate::ctx::test_support::api_error(
+                "Bad Request: wrong file identifier/HTTP URL specified",
+            )
+        });
         let ctx = stores.ctx(&sender);
         stores.link_cache().put("twitter:1", &cached_photo()).await;
 
@@ -1332,6 +1344,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             Locale::En,
         );
         let Task::SendMediaSequence { meta, .. } = with_chat else {
@@ -1356,6 +1369,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             Locale::En,
         );
         let Task::SendMediaSequence { meta, .. } = suppressed else {
@@ -1479,6 +1493,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             Locale::En,
         );
         assert!(
@@ -1633,12 +1648,16 @@ mod tests {
         assert_eq!(fwd_sender.calls(), vec!["send_animation", "copy_messages"]);
         assert_eq!(fwd_sender.captions(), vec!["Alice | Body"]);
 
-        // 4. Degraded entry failing permanently is evicted completely from link_cache.
+        // 4. Degraded entry failing permanently on media error is evicted completely from link_cache.
         let mut degraded = cached_photo();
         degraded.media[0].file_id.clear();
         fwd_stores.link_cache().put("twitter:1", &degraded).await;
         let evict_sender =
-            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], permanent_error);
+            MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+                crate::ctx::test_support::api_error(
+                    "Bad Request: wrong file identifier/HTTP URL specified",
+                )
+            });
         let evict_ctx = fwd_stores.ctx(&evict_sender);
         url_media(
             &evict_ctx,
@@ -2031,6 +2050,225 @@ mod tests {
             p2_retry_ctx.keep_alive.count_path(&dir_path),
             1,
             "selected local video TempDir must be retained while retry is queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_permanent_errors_and_fresh_subset_failures_do_not_evict_link_cache() {
+        let stores = TestStores::new();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+
+        // 1. Blocked user, chat not found, entity parse error on a cached send
+        //    must leave the shared healthy LinkCache entry untouched.
+        for err_msg in [
+            "Forbidden: bot was blocked by the user",
+            "Bad Request: chat not found",
+            "Bad Request: can't parse entities: Can't find end of the entity",
+        ] {
+            let sender =
+                MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], move || {
+                    crate::ctx::test_support::api_error(err_msg)
+                });
+            let ctx = stores.ctx(&sender);
+            url_media(
+                &ctx,
+                1,
+                2,
+                "https://x.com/u/status/1",
+                PostSend::FromChat,
+                None,
+            )
+            .await;
+
+            let entry = stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .expect("unrelated permanent error must not evict shared cache");
+            assert_eq!(
+                entry.media[0].file_id, "AgAC-file-id",
+                "unrelated error {err_msg:?} must not degrade healthy file_id"
+            );
+        }
+
+        // 2. A fresh `PagePlan::Subset` fetch failing permanently with a media
+        //    error must NOT degrade or evict an existing shared LinkCache entry.
+        let fetched = x_media::site::Fetched::from_meta(
+            "twitter",
+            "https://x.com/u/status/1".into(),
+            "cap".into(),
+            x_media::site::PostMeta::default(),
+            vec![
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote(
+                        "https://pbs.twimg.com/media/photo.jpg",
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote(
+                        "https://pbs.twimg.com/media/photo2.jpg",
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+            ],
+            false,
+        );
+        let fail_sender = MockSender::scripted(vec![Outcome::GroupErr, Outcome::MessageOk], || {
+            crate::ctx::test_support::api_error(
+                "Bad Request: wrong file identifier/HTTP URL specified",
+            )
+        });
+        let fail_ctx = stores.ctx(&fail_sender);
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        let target = SendTarget {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            post_send: PostSend::FromChat,
+            user_lang: None,
+        };
+        let p1 = PageSelection::parse("#p1").unwrap();
+        send_fetched_post(
+            &fail_ctx,
+            target,
+            Some("twitter:1"),
+            &fetched,
+            Some(&p1),
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        let entry = stores
+            .link_cache()
+            .get("twitter:1", Duration::from_secs(3600))
+            .await
+            .expect("fresh subset fetch failure must not evict shared cache");
+        assert_eq!(
+            entry.media[0].file_id, "AgAC-file-id",
+            "fresh subset fetch failure must not degrade healthy file_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_send_of_mixed_video_then_photo_preserves_source_order_for_page_selection() {
+        let stores = TestStores::new();
+        let fetched = x_media::site::Fetched::from_meta(
+            "twitter",
+            "https://x.com/u/status/9001".into(),
+            "cap".into(),
+            x_media::site::PostMeta::default(),
+            vec![
+                Media::Video {
+                    source: x_media::media::MediaSource::remote("https://video.twimg.com/v0.mp4"),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+                Media::Illustration {
+                    source: x_media::media::MediaSource::remote(
+                        "https://pbs.twimg.com/media/p1.jpg",
+                    ),
+                    thumbnail_url: None,
+                    fallback_url: None,
+                },
+            ],
+            false,
+        );
+        let hint = parking_lot::Mutex::new(ActionHint::Typing);
+        let target = SendTarget {
+            chat_id: 1,
+            reply_to_message_id: 2,
+            post_send: PostSend::FromChat,
+            user_lang: None,
+        };
+
+        // 1. Full send (`PagePlan::All`) delivers [Photo1, Video0] due to `photos_first`,
+        //    but persists `LinkCache.media` in original [Video0, Photo1] source order.
+        let full_sender = MockSender::ok(vec![Outcome::GroupOkTyped]);
+        let full_ctx = stores.ctx(&full_sender);
+        send_fetched_post(
+            &full_ctx,
+            target,
+            Some("twitter:9001"),
+            &fetched,
+            None,
+            &hint,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            full_sender.group_media(),
+            vec![vec![
+                "https://pbs.twimg.com/media/p1.jpg".to_string(),
+                "https://video.twimg.com/v0.mp4".to_string(),
+            ]],
+            "Telegram media group must still send photos before videos"
+        );
+
+        let cached = stores
+            .link_cache()
+            .get("twitter:9001", Duration::from_secs(3600))
+            .await
+            .expect("full send must populate LinkCache");
+        assert_eq!(cached.media.len(), 2);
+        assert_eq!(cached.media[0].kind, CachedMediaKind::Video);
+        assert_eq!(cached.media[0].url, "https://video.twimg.com/v0.mp4");
+        assert_eq!(cached.media[0].file_id, "video-fid-101");
+        assert_eq!(cached.media[1].kind, CachedMediaKind::Photo);
+        assert_eq!(cached.media[1].url, "https://pbs.twimg.com/media/p1.jpg");
+        assert_eq!(cached.media[1].file_id, "photo-fid-100");
+
+        // 2. Subsequent `#p1` selects `Video0` (index 0), NOT `Photo1`.
+        let p1_sender = MockSender::ok(vec![Outcome::GroupOk]);
+        let p1_ctx = stores.ctx(&p1_sender);
+        let p1 = PageSelection::parse("#p1").unwrap();
+        assert_eq!(
+            send_cached_post(
+                &p1_ctx,
+                target,
+                "twitter:9001",
+                cached.clone(),
+                Some(&p1),
+                &hint,
+                std::time::Instant::now(),
+            )
+            .await,
+            CachedSendResult::Handled
+        );
+        assert_eq!(
+            p1_sender.group_media(),
+            vec![vec!["video-fid-101".to_string()]],
+            "#p1 must select Video0"
+        );
+
+        // 3. Subsequent `max_pages = 1` also selects `Video0`, NOT `Photo1`.
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.max_pages = Some(1);
+            })
+            .await
+            .unwrap();
+        let cap_sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
+        let cap_ctx = stores.ctx(&cap_sender);
+        assert_eq!(
+            send_cached_post(
+                &cap_ctx,
+                target,
+                "twitter:9001",
+                cached,
+                None,
+                &hint,
+                std::time::Instant::now(),
+            )
+            .await,
+            CachedSendResult::Handled
+        );
+        assert_eq!(
+            cap_sender.group_media(),
+            vec![vec!["video-fid-101".to_string()]],
+            "max_pages=1 must select Video0"
         );
     }
 }

@@ -34,13 +34,15 @@ enum ClaimResult {
 }
 
 fn resolve_edit_target(data: &ChatData, edit: &EditMessage) -> Option<ForwardTarget> {
-    edit.target_name
-        .as_deref()
-        .and_then(|name| data.get_target(name))
-        .or_else(|| {
-            data.default_target_name()
-                .and_then(|name| data.get_target(&name))
-        })
+    match edit.target_name.as_deref() {
+        // Fail closed when the prompt was bound to an explicit target alias
+        // that has since been removed: never silently fall back to the default
+        // target (which could mis-route an NSFW card into an SFW channel).
+        Some(name) => data.get_target(name),
+        None => data
+            .default_target_name()
+            .and_then(|name| data.get_target(&name)),
+    }
 }
 
 /// Atomically validates and claims an edit-before-forward prompt under the
@@ -417,12 +419,12 @@ async fn settle_forward_prompt(
     let mut restored = false;
     if !outcome.settled {
         // Nothing was copied yet; restore the prompt so the user can retry,
-        // unless edit-before-forward or the forward channel was disabled while
-        // the copy was in flight (which cleared pending prompts).
+        // unless edit-before-forward or the prompt's target was removed while
+        // the copy was in flight.
         if let Ok((did_restore, true)) = ctx
             .chat_store
             .update_with_edits(chat_id, |data, edits| {
-                if data.edit_before_forward && data.has_forward_targets() {
+                if data.edit_before_forward && resolve_edit_target(data, &edit).is_some() {
                     edits.entry(prompt_message_id).or_insert(edit);
                     true
                 } else {
@@ -741,7 +743,7 @@ async fn handle_template_page(
                 .answer_callback_query(callback_query_id, None)
                 .await;
         }
-        Ok((chat_data, _, _)) => {
+        Ok((chat_data, None | Some((_, Err(()))), _)) => {
             let _ = ctx
                 .chat_store
                 .remove_edit_message(chat_id, prompt_message_id)
@@ -756,10 +758,25 @@ async fn handle_template_page(
                 )
                 .await;
         }
-        Err(()) => {
+        Ok((chat_data, Some((_, Ok(_))), false)) => {
+            let locale =
+                resolve_locale_from(chat_data.language, user_lang, ctx.config.default_language);
             let _ = ctx
                 .sender
-                .answer_callback_query(callback_query_id, None)
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_save_error")),
+                )
+                .await;
+        }
+        Err(()) => {
+            let locale = resolve_locale(ctx, chat_id, user_lang).await;
+            let _ = ctx
+                .sender
+                .answer_callback_query(
+                    callback_query_id,
+                    Some(crate::tr!(locale, "common.chat_state_read_error")),
+                )
                 .await;
         }
     }
@@ -1342,8 +1359,9 @@ mod tests {
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
-        // Two copy batches: the first (100) succeeds, the second fails, so the
-        // failed task's offset is non-zero — a partial copy reached the channel.
+        // Multiple copy batches: the first (`FORWARD_BATCH_SIZE`) succeeds, the
+        // second fails, so the failed task's offset is non-zero — a partial
+        // copy reached the channel.
         ctx.chat_store
             .update_with_edits(1, |_, edits| {
                 edits.get_mut(&PROMPT_ID).unwrap().forward_message_ids = (1..=150).collect();
@@ -1934,5 +1952,153 @@ mod tests {
             1
         );
         assert_eq!(sender.edited_texts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn template_pagination_save_failure_preserves_live_prompt_and_reports_save_error() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER block_tp_edit_save BEFORE INSERT ON edit_messages \
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+            })
+            .await
+            .unwrap();
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "tp|1", None).await;
+
+        assert_eq!(
+            sender.answers(),
+            vec![Some(
+                "Couldn't save chat settings. Please try again.".to_string()
+            )],
+            "transient DB save failure must report save error, not Expired"
+        );
+        assert!(
+            sender.edited_texts().is_empty(),
+            "card must not be refreshed when save failed"
+        );
+        let prompt = ctx
+            .chat_store
+            .get_edit_message(1, PROMPT_ID)
+            .await
+            .expect("live edit prompt must NOT be deleted on DB save failure");
+        assert_eq!(prompt.template_page, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleted_named_target_fails_closed_even_after_concurrent_failed_forward() {
+        // 1. A prompt whose `target_name` points to a removed target ("nsfw")
+        //    must fail closed with NoChannel rather than falling back to "sfw".
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "", crate::db::unix_now()).await;
+        ctx.chat_store
+            .update_with_edits(1, |data, edits| {
+                data.clear_all_targets();
+                data.edit_before_forward = true;
+                data.upsert_target(
+                    "sfw".into(),
+                    ForwardTarget {
+                        chat_id: -1001,
+                        thread_id: None,
+                        title: Some("SFW".into()),
+                    },
+                );
+                data.routing.default_target = Some("sfw".into());
+                let edit = edits.get_mut(&PROMPT_ID).unwrap();
+                edit.target_name = Some("nsfw".into());
+            })
+            .await
+            .unwrap();
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "forward", None).await;
+
+        assert!(
+            sender.copied_batches().is_empty(),
+            "stale nsfw prompt must never forward into sfw"
+        );
+        assert_eq!(
+            sender.answers(),
+            vec![Some("No forward channel set.".to_string())]
+        );
+
+        // 2. If `nsfw` is removed while a forward to `nsfw` is in flight and
+        //    that forward fails before partial progress, `settle_forward_prompt`
+        //    must close (not restore) the prompt instead of leaving a card that
+        //    could be mis-routed to `sfw`.
+        let copy_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let race_sender = MockSender::scripted(vec![Outcome::CopyErr], permanent_error)
+            .with_copy_delay(std::time::Duration::from_secs(1))
+            .with_copy_started_notify(std::sync::Arc::clone(&copy_started));
+        let race_stores = TestStores::new();
+        let race_ctx = race_stores.ctx(&race_sender);
+        seed_prompt(&race_ctx, "", crate::db::unix_now()).await;
+        race_ctx
+            .chat_store
+            .update_with_edits(1, |data, edits| {
+                data.clear_all_targets();
+                data.edit_before_forward = true;
+                data.upsert_target(
+                    "sfw".into(),
+                    ForwardTarget {
+                        chat_id: -1001,
+                        thread_id: None,
+                        title: Some("SFW".into()),
+                    },
+                );
+                data.upsert_target(
+                    "nsfw".into(),
+                    ForwardTarget {
+                        chat_id: -1002,
+                        thread_id: None,
+                        title: Some("NSFW".into()),
+                    },
+                );
+                data.routing.default_target = Some("sfw".into());
+                let edit = edits.get_mut(&PROMPT_ID).unwrap();
+                edit.target_name = Some("nsfw".into());
+            })
+            .await
+            .unwrap();
+
+        let forward = handle_callback(&race_ctx, callback_id(), 1, PROMPT_ID, "forward", None);
+        let remove_nsfw = async {
+            copy_started.notified().await;
+            race_ctx
+                .chat_store
+                .update(1, |data| {
+                    data.remove_target("nsfw");
+                })
+                .await
+                .unwrap();
+        };
+        tokio::join!(forward, remove_nsfw);
+
+        assert!(
+            race_ctx
+                .chat_store
+                .get_edit_message(1, PROMPT_ID)
+                .await
+                .is_none(),
+            "prompt bound to removed nsfw target must not be restored on failure"
+        );
+        assert_eq!(
+            race_sender.calls(),
+            vec!["copy_messages", "delete_message", "answer_callback_query"]
+        );
+        assert_eq!(race_sender.copied_targets().len(), 1);
+        assert_eq!(
+            race_sender.copied_targets()[0].0,
+            -1002,
+            "the only copy attempt must have targeted nsfw (-1002), never sfw (-1001)"
+        );
     }
 }

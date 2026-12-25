@@ -49,6 +49,35 @@ fn merge_cached_slot(slot: &mut CachedMedia, incoming: CachedMedia) -> bool {
     changed
 }
 
+/// Restores `media` from `photos_first` delivery order back into the post's
+/// original source order using `source_order` (where `source_order[pos]` is
+/// the original 0-based index of `media[pos]`). Returns `media` unchanged when
+/// `source_order` is absent or not a valid permutation of `0..media.len()`.
+fn restore_source_order(
+    media: Vec<CachedMedia>,
+    source_order: Option<&[usize]>,
+) -> Vec<CachedMedia> {
+    let Some(order) = source_order else {
+        return media;
+    };
+    let len = media.len();
+    if order.len() != len {
+        return media;
+    }
+    let mut seen = vec![false; len];
+    for &orig_idx in order {
+        if orig_idx >= len || seen[orig_idx] {
+            return media;
+        }
+        seen[orig_idx] = true;
+    }
+    let mut slots: Vec<Option<CachedMedia>> = vec![None; len];
+    for (&orig_idx, item) in order.iter().zip(media) {
+        slots[orig_idx] = Some(item);
+    }
+    slots.into_iter().map(Option::unwrap).collect()
+}
+
 /// Persists a successful send under the post's cache key.
 ///
 /// - For **partial sends** (`meta.selected_indices = Some(indices)`), merges
@@ -125,7 +154,10 @@ pub(super) async fn cache_sent_task(ctx: &AppContext<'_>, task: &Task, media: Ve
         return;
     }
     let mut post = cache_data.clone();
-    post.media = media;
+    post.media = restore_source_order(
+        media,
+        task.send_meta().and_then(|m| m.source_order.as_deref()),
+    );
     ctx.link_cache.put_post(&key, &post).await;
     log::debug!("cached send for [key={key}]");
 }
@@ -153,9 +185,9 @@ pub(super) async fn cache_animation_send(
 
 /// How a task ended. The two states differ only in whether a link-cache entry
 /// may still be holding the (now unusable) media.
-pub(crate) enum Settled {
+pub(crate) enum Settled<'a> {
     Sent,
-    Failed,
+    Failed { reason: &'a str },
 }
 
 /// Every path that ends a task's life — sent, permanently failed, or
@@ -163,9 +195,13 @@ pub(crate) enum Settled {
 /// settled task owes cannot be forgotten by a new path: release the keep-alive
 /// temp media (retryable tasks keep it, they will be resent) and deal with the
 /// link-cache entry a failed send's stale file ids would keep poisoning
-/// (degraded to its source URLs, dropped once those fail too).
-pub(crate) async fn settle_task(ctx: &AppContext<'_>, task: &Task, outcome: Settled) {
-    if matches!(outcome, Settled::Failed) {
+/// (degraded to its source URLs, dropped once those fail too — only when the
+/// failure actually indicates bad media/`file_id`, not chat/user/timeout
+/// errors).
+pub(crate) async fn settle_task(ctx: &AppContext<'_>, task: &Task, outcome: Settled<'_>) {
+    if let Settled::Failed { reason } = outcome
+        && super::error::is_cache_invalidating_error(reason)
+    {
         invalidate_cache(ctx, task).await;
     }
     ctx.keep_alive.release(task).await;
@@ -379,12 +415,13 @@ pub(crate) fn render_edit_card(
     edit: &EditMessage,
 ) -> (String, InlineKeyboardMarkup) {
     let targets = chat_data.resolved_targets();
-    let selected_name = edit
-        .target_name
-        .as_deref()
-        .filter(|name| targets.iter().any(|(n, _)| n == name))
-        .map(str::to_string)
-        .or_else(|| chat_data.default_target_name());
+    let selected_name = match edit.target_name.as_deref() {
+        Some(name) => targets
+            .iter()
+            .any(|(n, _)| n == name)
+            .then(|| name.to_string()),
+        None => chat_data.default_target_name(),
+    };
     let selected_target = selected_name
         .as_deref()
         .and_then(|name| chat_data.get_target(name));
@@ -1213,11 +1250,20 @@ fn payload_source_url(payload: &serde_json::Value) -> Option<&str> {
 /// read straight off the JSON — the unparsable case still has to know whether
 /// a link-cache entry may be holding the media that failed.
 fn payload_is_cached_send(payload: &serde_json::Value) -> bool {
+    if payload.get("from_cache").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
     payload
         .get("cache_data")
         .and_then(|data| data.get("media"))
         .and_then(|media| media.as_array())
-        .is_some_and(|media| !media.is_empty())
+        .is_some_and(|media| {
+            media.iter().any(|item| {
+                item.get("file_id")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| !id.is_empty())
+            })
+        })
 }
 
 /// Dead-letter callback wired to the queue in main: settles the task and
@@ -1234,7 +1280,7 @@ pub(crate) async fn dead_letter_notify(
     use serde::Deserialize;
     let task = Task::deserialize(&payload).ok();
     if let Some(task) = &task {
-        settle_task(ctx, task, Settled::Failed).await;
+        settle_task(ctx, task, Settled::Failed { reason: &message }).await;
     } else {
         // A payload that no longer parses (an older version's row shape, a
         // corrupted one) still says which post it was about: drop the stale
@@ -1747,8 +1793,17 @@ mod tests {
         let mut cached_task = task.clone();
         if let Task::SendMediaSequence { meta, .. } = &mut cached_task {
             meta.cache_data = Some(alias_hit);
+            meta.from_cache = true;
         }
-        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        let stale_file_id_err = "Bad Request: wrong file identifier/HTTP URL specified";
+        settle_task(
+            &ctx,
+            &cached_task,
+            Settled::Failed {
+                reason: stale_file_id_err,
+            },
+        )
+        .await;
         let degraded = stores
             .link_cache()
             .get("bsky:did:plc:abc123/3abc", Duration::from_secs(3600))
@@ -1756,7 +1811,14 @@ mod tests {
             .unwrap();
         assert!(degraded.media[0].file_id.is_empty());
 
-        settle_task(&ctx, &cached_task, Settled::Failed).await;
+        settle_task(
+            &ctx,
+            &cached_task,
+            Settled::Failed {
+                reason: stale_file_id_err,
+            },
+        )
+        .await;
         assert!(
             stores
                 .link_cache()
@@ -1801,7 +1863,8 @@ mod tests {
         let task = cached_sequence_task();
         stores.link_cache().put("twitter:1", &cached_photo()).await;
 
-        settle_task(&ctx, &task, Settled::Failed).await;
+        let stale_err = "Bad Request: wrong file identifier/HTTP URL specified";
+        settle_task(&ctx, &task, Settled::Failed { reason: stale_err }).await;
 
         let entry = stores
             .link_cache()
@@ -1813,7 +1876,7 @@ mod tests {
         assert_eq!(entry.media[0].url, "https://pbs.twimg.com/media/photo.jpg");
         assert_eq!(entry.caption, "cap", "the text is still good");
 
-        settle_task(&ctx, &task, Settled::Failed).await;
+        settle_task(&ctx, &task, Settled::Failed { reason: stale_err }).await;
         assert!(
             stores
                 .link_cache()
@@ -1822,6 +1885,135 @@ mod tests {
                 .is_none(),
             "a degraded entry that fails again must be dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn settled_failed_preserves_cache_on_unrelated_errors_and_fresh_subset_fetches() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        let cached_task = cached_sequence_task();
+        stores.link_cache().put("twitter:1", &cached_photo()).await;
+
+        // 1. Unrelated permanent errors (blocked user, chat not found, entity
+        //    parse, post-connect timeout, retry exhaustion) must NOT degrade
+        //    or evict a healthy shared LinkCache entry.
+        for reason in [
+            "Forbidden: bot was blocked by the user",
+            "Bad Request: chat not found",
+            "Bad Request: can't parse entities: Can't find end of the entity",
+            super::super::error::POST_CONNECT_TIMEOUT_MESSAGE,
+            "task failed after 2 retries",
+        ] {
+            settle_task(&ctx, &cached_task, Settled::Failed { reason }).await;
+            let entry = stores
+                .link_cache()
+                .get("twitter:1", Duration::from_secs(3600))
+                .await
+                .expect("healthy shared cache entry must not be evicted");
+            assert_eq!(
+                entry.media[0].file_id, "AgAC-file-id",
+                "healthy file_id must not be degraded for unrelated error: {reason}"
+            );
+        }
+
+        // 2. A fresh `PagePlan::Subset` fetch (`from_cache: false`, `Source`
+        //    items, non-empty empty-`file_id` snapshot) failing even with a
+        //    media error must NOT invalidate an existing shared cache entry.
+        let mut fresh_snapshot = cached_photo();
+        fresh_snapshot.media[0].file_id.clear();
+        let mut subset_meta = default_meta("cap");
+        subset_meta.cache_data = Some(fresh_snapshot);
+        subset_meta.selected_indices = Some(vec![0]);
+        subset_meta.from_cache = false;
+        let fresh_subset_task = Task::SendMediaSequence {
+            meta: subset_meta,
+            media_batches: vec![vec![photo_item(
+                "https://pbs.twimg.com/media/photo.jpg",
+                false,
+                false,
+            )]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        assert!(!fresh_subset_task.is_cached_send());
+        settle_task(
+            &ctx,
+            &fresh_subset_task,
+            Settled::Failed {
+                reason: "media fetch failed",
+            },
+        )
+        .await;
+        let entry = stores
+            .link_cache()
+            .get("twitter:1", Duration::from_secs(3600))
+            .await
+            .expect("fresh subset fetch failure must not evict shared cache");
+        assert_eq!(
+            entry.media[0].file_id, "AgAC-file-id",
+            "fresh subset fetch failure must not degrade shared cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_send_restores_original_source_order_in_link_cache() {
+        let sender = MockSender::empty();
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let mut snapshot = cached_photo();
+        snapshot.url = "https://x.com/u/status/555".into();
+        snapshot.media.clear();
+
+        // Source order is [Video0, Photo1]; Task::from_items sends [Photo1, Video0].
+        let task = Task::from_items(
+            super::super::Delivery::default(),
+            snapshot.url.clone(),
+            "cap".into(),
+            vec![
+                MediaItemPayload::Video {
+                    media: MediaRef::Source("https://video.twimg.com/v0.mp4".into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+                photo_item("https://pbs.twimg.com/media/p1.jpg", false, false),
+            ],
+            Some(snapshot),
+        );
+        assert_eq!(task.send_meta().unwrap().source_order, Some(vec![1, 0]));
+
+        // `send_media_sequence` collects file_ids in delivery order: [Photo1, Video0].
+        cache_sent_task(
+            &ctx,
+            &task,
+            vec![
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "fid-photo-1",
+                    "https://pbs.twimg.com/media/p1.jpg",
+                ),
+                CachedMedia::new(
+                    CachedMediaKind::Video,
+                    "fid-video-0",
+                    "https://video.twimg.com/v0.mp4",
+                ),
+            ],
+        )
+        .await;
+
+        let persisted = stores
+            .link_cache()
+            .get("twitter:555", Duration::from_secs(3600))
+            .await
+            .expect("full send must persist to link cache");
+        assert_eq!(persisted.media.len(), 2);
+        assert_eq!(persisted.media[0].kind, CachedMediaKind::Video);
+        assert_eq!(persisted.media[0].file_id, "fid-video-0");
+        assert_eq!(persisted.media[1].kind, CachedMediaKind::Photo);
+        assert_eq!(persisted.media[1].file_id, "fid-photo-1");
     }
 
     #[tokio::test]
