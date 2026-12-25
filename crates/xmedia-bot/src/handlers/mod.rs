@@ -191,6 +191,12 @@ async fn apply_caption_edit(
             Ok(()) => return EditOutcome::Applied,
             Err(e) => {
                 let reason = e.to_string();
+                if reason
+                    .to_ascii_lowercase()
+                    .contains("message is not modified")
+                {
+                    return EditOutcome::Applied;
+                }
                 if attempt == 0
                     && let crate::send::Classification::Retryable { delay_seconds } =
                         crate::send::classify_request_error(&e)

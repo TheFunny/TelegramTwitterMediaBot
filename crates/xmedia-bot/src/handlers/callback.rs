@@ -237,6 +237,11 @@ async fn handle_callback(
                 user_lang,
             )
             .await;
+        } else {
+            let _ = ctx
+                .sender
+                .answer_callback_query(callback_query_id, None)
+                .await;
         }
     } else if data == CALLBACK_ACTION_RESTORE {
         handle_restore_caption(
@@ -274,6 +279,12 @@ async fn handle_callback(
             user_lang,
         )
         .await;
+    } else {
+        log::debug!("ignoring unknown callback chat={chat_id} prompt={prompt_message_id}");
+        let _ = ctx
+            .sender
+            .answer_callback_query(callback_query_id, None)
+            .await;
     }
 }
 
@@ -2100,5 +2111,225 @@ mod tests {
             -1002,
             "the only copy attempt must have targeted nsfw (-1002), never sfw (-1001)"
         );
+    }
+
+    #[tokio::test]
+    async fn unknown_and_malformed_callbacks_are_acknowledged() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "unknown:action", None).await;
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "tplpage|notanumber", None).await;
+        assert_eq!(
+            sender.calls(),
+            vec!["answer_callback_query", "answer_callback_query"]
+        );
+        assert_eq!(sender.answers(), vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn repeated_template_not_modified_is_treated_as_applied() {
+        let sender = MockSender::ok(vec![Outcome::EditOk, Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+        seed_prompt(&ctx, "tpl", crate::db::unix_now()).await;
+        stores
+            .chat_store()
+            .update(1, |data| {
+                data.template.insert("tpl".into(), "<b>[]</b>".into());
+            })
+            .await
+            .unwrap();
+
+        let err = crate::ctx::test_support::api_error("Bad Request: message is not modified");
+        assert!(matches!(
+            super::super::apply_caption_edit(
+                &NotModifiedSender {
+                    inner: &sender,
+                    err_msg: "Bad Request: message is not modified",
+                },
+                ChatId(1),
+                MessageId(FORWARDED_ID as i32),
+                "<b>[]</b>".into(),
+            )
+            .await,
+            super::super::EditOutcome::Applied
+        ));
+        let _ = err;
+
+        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "template|tpl", None).await;
+        assert_eq!(
+            sender.answers(),
+            vec![None],
+            "not-modified must not surface a failure toast"
+        );
+    }
+
+    struct NotModifiedSender<'a> {
+        inner: &'a MockSender,
+        err_msg: &'static str,
+    }
+
+    impl crate::media_sender::MediaSender for NotModifiedSender<'_> {
+        fn send_media_group(
+            &self,
+            chat_id: ChatId,
+            reply_to: Option<MessageId>,
+            opts: crate::media_sender::ForwardOptions,
+            items: Vec<teloxide::types::InputMedia>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<teloxide::types::Message>, RequestError>> + Send + '_>,
+        > {
+            self.inner.send_media_group(chat_id, reply_to, opts, items)
+        }
+
+        fn send_animation<'a>(
+            &'a self,
+            chat_id: ChatId,
+            reply_to: Option<MessageId>,
+            opts: crate::media_sender::ForwardOptions,
+            caption: &'a str,
+            spoiler: bool,
+            file: teloxide::types::InputFile,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>> + Send + 'a>,
+        > {
+            self.inner
+                .send_animation(chat_id, reply_to, opts, caption, spoiler, file)
+        }
+
+        fn send_document<'a>(
+            &'a self,
+            chat_id: ChatId,
+            reply_to: Option<MessageId>,
+            opts: crate::media_sender::ForwardOptions,
+            caption: Option<&'a str>,
+            file: teloxide::types::InputFile,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>> + Send + 'a>,
+        > {
+            self.inner
+                .send_document(chat_id, reply_to, opts, caption, file)
+        }
+
+        fn copy_messages(
+            &self,
+            to: ChatId,
+            from: ChatId,
+            ids: Vec<MessageId>,
+            opts: crate::media_sender::ForwardOptions,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<MessageId>, RequestError>> + Send + '_>,
+        > {
+            self.inner.copy_messages(to, from, ids, opts)
+        }
+
+        fn send_message(
+            &self,
+            chat_id: ChatId,
+            text: String,
+            reply_to: Option<MessageId>,
+            reply_markup: Option<teloxide::types::InlineKeyboardMarkup>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>>
+        {
+            self.inner.send_message(chat_id, text, reply_to, reply_markup)
+        }
+
+        fn send_html_message(
+            &self,
+            chat_id: ChatId,
+            text: String,
+            reply_to: Option<MessageId>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>>
+        {
+            self.inner.send_html_message(chat_id, text, reply_to)
+        }
+
+        fn answer_inline_query(
+            &self,
+            id: teloxide::types::InlineQueryId,
+            results: Vec<teloxide::types::InlineQueryResult>,
+            opts: crate::media_sender::InlineAnswerOptions,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            self.inner.answer_inline_query(id, results, opts)
+        }
+
+        fn answer_callback_query(
+            &self,
+            id: CallbackQueryId,
+            text: Option<String>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            self.inner.answer_callback_query(id, text)
+        }
+
+        fn edit_message_text(
+            &self,
+            chat_id: ChatId,
+            message_id: MessageId,
+            text: String,
+            reply_markup: Option<teloxide::types::InlineKeyboardMarkup>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            self.inner
+                .edit_message_text(chat_id, message_id, text, reply_markup)
+        }
+
+        fn edit_message_caption(
+            &self,
+            _chat_id: ChatId,
+            _message_id: MessageId,
+            _caption: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            let err = crate::ctx::test_support::api_error(self.err_msg);
+            Box::pin(async move { Err(err) })
+        }
+
+        fn delete_message(
+            &self,
+            chat_id: ChatId,
+            message_id: MessageId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            self.inner.delete_message(chat_id, message_id)
+        }
+
+        fn send_chat_action(
+            &self,
+            chat_id: ChatId,
+            action: teloxide::types::ChatAction,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
+        {
+            self.inner.send_chat_action(chat_id, action)
+        }
+
+        fn is_chat_admin(
+            &self,
+            chat_id: ChatId,
+            user_id: teloxide::types::UserId,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RequestError>> + Send + '_>>
+        {
+            self.inner.is_chat_admin(chat_id, user_id)
+        }
+
+        fn validate_forward_channel(
+            &self,
+            channel: teloxide::types::Recipient,
+            require_forum: bool,
+            sender_id: teloxide::types::UserId,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::media_sender::ChannelValidation, RequestError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            self.inner
+                .validate_forward_channel(channel, require_forum, sender_id)
+        }
     }
 }

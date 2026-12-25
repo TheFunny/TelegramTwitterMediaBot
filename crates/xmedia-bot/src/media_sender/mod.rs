@@ -199,7 +199,7 @@ pub trait MediaSender: Send + Sync {
         action: ChatAction,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
 
-    /// Checks whether `user_id` is an owner or administrator of `chat_id`.
+        /// Checks whether `user_id` is an owner or administrator of `chat_id`.
     fn is_chat_admin(
         &self,
         chat_id: ChatId,
@@ -215,6 +215,21 @@ pub trait MediaSender: Send + Sync {
         require_forum: bool,
         sender_id: UserId,
     ) -> BoxFuture<'_, Result<ChannelValidation, RequestError>>;
+}
+
+/// Telegram's `answerCallbackQuery.text` limit (characters). Sending a longer
+/// toast fails with HTTP 400 and drops the user's feedback completely.
+const MAX_CALLBACK_TOAST_CHARS: usize = 200;
+
+/// Truncates callback toast text to at most [`MAX_CALLBACK_TOAST_CHARS`]
+/// Unicode scalar values (appending `…` when truncated).
+fn truncate_callback_toast(text: String) -> String {
+    if text.chars().count() <= MAX_CALLBACK_TOAST_CHARS {
+        return text;
+    }
+    let mut out: String = text.chars().take(MAX_CALLBACK_TOAST_CHARS - 1).collect();
+    out.push('…');
+    out
 }
 
 impl MediaSender for Bot {
@@ -405,7 +420,7 @@ impl MediaSender for Bot {
         Box::pin(async move {
             let mut request = <Bot as Requester>::answer_callback_query(self, id);
             if let Some(text) = text {
-                request = request.text(text);
+                request = request.text(truncate_callback_toast(text));
             }
             request.await.map(|_| ())
         })
@@ -858,5 +873,16 @@ mod tests {
                 title: Some("Forum".into()),
             }
         );
+    }
+
+    #[test]
+    fn truncate_callback_toast_caps_at_200_chars() {
+        let exact = "a".repeat(MAX_CALLBACK_TOAST_CHARS);
+        assert_eq!(truncate_callback_toast(exact.clone()), exact);
+
+        let long_cjk = "错".repeat(MAX_CALLBACK_TOAST_CHARS + 20);
+        let truncated = truncate_callback_toast(long_cjk);
+        assert_eq!(truncated.chars().count(), MAX_CALLBACK_TOAST_CHARS);
+        assert!(truncated.ends_with('…'));
     }
 }
