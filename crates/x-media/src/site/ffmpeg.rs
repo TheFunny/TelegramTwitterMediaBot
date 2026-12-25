@@ -15,6 +15,7 @@ use std::time::Duration;
 static FFMPEG_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
     std::process::Command::new("ffmpeg")
         .arg("-version")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -98,6 +99,7 @@ async fn run_command_with_timeout(
     let _permit = gate.acquire().await.expect("ffmpeg gate closed");
     let mut child = tokio::process::Command::new(program)
         .args(args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -313,6 +315,7 @@ pub(crate) async fn probe_duration_secs_ffmpeg(path: &Path) -> Option<f64> {
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new("ffmpeg")
         .args(["-nostdin", "-i", &path.to_string_lossy()])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
