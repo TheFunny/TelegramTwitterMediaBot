@@ -32,12 +32,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const QUEUE_STATE_REPAIRING: u8 = 0;
 const QUEUE_STATE_READY: u8 = 1;
 const QUEUE_STATE_STOPPED: u8 = 2;
+const QUEUE_STATE_FAILED: u8 = 3;
 static QUEUE_STATE: AtomicU8 = AtomicU8::new(QUEUE_STATE_REPAIRING);
 
 pub(crate) fn queue_state_label() -> &'static str {
     match QUEUE_STATE.load(Ordering::Relaxed) {
         QUEUE_STATE_REPAIRING => "repairing",
         QUEUE_STATE_READY => "ready",
+        QUEUE_STATE_FAILED => "failed",
         _ => "stopped",
     }
 }
@@ -228,7 +230,10 @@ fn spawn_queue_bootstrap(mut stop: watch::Receiver<bool>) -> tokio::task::JoinHa
             }
             Ok(_) => {}
             Err(e) => {
-                log::error!("startup repair failed: {e}; refusing to start queue workers");
+                QUEUE_STATE.store(QUEUE_STATE_FAILED, Ordering::Relaxed);
+                let notice = format!("startup repair failed: {e}; refusing to start queue workers");
+                log::error!("{notice}");
+                CONTEXT.notify_admins(&notice).await;
                 return;
             }
         }
@@ -246,7 +251,21 @@ fn spawn_queue_bootstrap(mut stop: watch::Receiver<bool>) -> tokio::task::JoinHa
     })
 }
 
-async fn run_dispatcher(bot: &Bot) {
+async fn await_webhook_server(
+    server_handle: tokio::task::JoinHandle<std::io::Result<()>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(10), server_handle).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(e))) => Err(format!("webhook server error: {e}")),
+        Ok(Err(e)) => Err(format!("webhook server task failed: {e}")),
+        Err(_) => {
+            log::warn!("webhook server did not finish shutdown within 10s");
+            Ok(())
+        }
+    }
+}
+
+async fn run_dispatcher(bot: &Bot) -> Result<(), String> {
     let handler = dptree::entry()
         .branch(Update::filter_message().branch(endpoint(handlers::message_handler)))
         .branch(Update::filter_inline_query().branch(endpoint(handlers::inline_query_handler)))
@@ -258,8 +277,8 @@ async fn run_dispatcher(bot: &Bot) {
 
     if CONFIG.webhook_enabled {
         let url = CONFIG.webhook_url.clone().expect("WEBHOOK_URL is not set");
-        // `webhooks::axum` calls set_webhook itself (with the full options,
-        // secret token included) — no explicit registration here.
+        // `webhooks::axum_to_router` calls set_webhook itself (with the full
+        // options, secret token included) — no explicit registration here.
         let listen = CONFIG.webhook_listen.expect("WEBHOOK_LISTEN is not set");
         let port = CONFIG.webhook_port.expect("WEBHOOK_PORT is not set");
         // No secret, no webhook: without one the axum listener accepts any
@@ -270,6 +289,14 @@ async fn run_dispatcher(bot: &Bot) {
             .expect("WEBHOOK_SECRET_TOKEN is not set (required in webhook mode)");
         let addr: std::net::SocketAddr = (listen, port).into();
         log::info!("running in webhook mode on {addr}");
+
+        // Bind the listening socket before calling `setWebhook` so a port
+        // conflict or permission failure aborts startup with a non-zero exit
+        // code instead of pointing Telegram at an unlistening address.
+        let tcp_listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("failed to bind webhook listener on {addr}: {e}"))?;
+
         let mut options = webhooks::Options::new(addr, url).secret_token(secret);
         if let Some(cert) = &CONFIG.webhook_cert {
             options = options.certificate(InputFile::file(cert));
@@ -280,20 +307,18 @@ async fn run_dispatcher(bot: &Bot) {
         // with `/health` before serving.
         let (mut listener, stop_flag, router) = webhooks::axum_to_router(bot.clone(), options)
             .await
-            .expect("Failed to create webhook listener");
+            .map_err(|e| format!("failed to create webhook listener: {e}"))?;
         let app = router.route("/health", axum::routing::get(health_handler));
         let stop_token = listener.stop_token();
         let server_stop = stop_token.clone();
-        tokio::spawn(async move {
-            let tcp_listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .inspect_err(|_| server_stop.stop())
-                .expect("Failed to bind webhook listener");
-            axum::serve(tcp_listener, app)
+        let server_handle = tokio::spawn(async move {
+            let res = axum::serve(tcp_listener, app)
                 .with_graceful_shutdown(stop_flag)
-                .await
-                .inspect_err(|_| server_stop.stop())
-                .expect("Webhook server error");
+                .await;
+            if res.is_err() {
+                server_stop.stop();
+            }
+            res
         });
         spawn_sigterm_handler(stop_token);
 
@@ -303,6 +328,8 @@ async fn run_dispatcher(bot: &Bot) {
                 LoggingErrorHandler::with_custom_text("Error from update listener"),
             )
             .await;
+
+        await_webhook_server(server_handle).await
     } else {
         log::info!("running in polling mode");
         // Keep teloxide's default 17 s client strictly for `getUpdates`
@@ -319,6 +346,7 @@ async fn run_dispatcher(bot: &Bot) {
                 LoggingErrorHandler::with_custom_text("Error from update listener"),
             )
             .await;
+        Ok(())
     }
 }
 
@@ -352,7 +380,7 @@ async fn graceful_shutdown(
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     dotenv().ok();
     let log_filter = init_logging();
     log::info!("{}", startup_banner());
@@ -414,8 +442,15 @@ async fn main() {
     }
     let queue_bootstrap = spawn_queue_bootstrap(stop_rx);
 
-    run_dispatcher(&bot).await;
+    let dispatch_result = run_dispatcher(&bot).await;
     graceful_shutdown(&ctx, stop_tx, queue_bootstrap).await;
+    match dispatch_result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("fatal dispatcher error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// How often [`periodic_sweep`] runs.
@@ -547,7 +582,7 @@ fn build_health_response(
     workers_running: bool,
     queue_state: &'static str,
 ) -> (axum::http::StatusCode, String) {
-    let healthy = db_ok && workers_running && queue_state != "stopped";
+    let healthy = db_ok && workers_running && !matches!(queue_state, "stopped" | "failed");
     let status = if healthy {
         axum::http::StatusCode::OK
     } else {
@@ -829,6 +864,42 @@ mod tests {
         assert!(
             stopped_body.contains(r#""status":"unhealthy""#),
             "{stopped_body}"
+        );
+
+        let (failed, failed_body) = build_health_response(true, true, "failed");
+        assert_eq!(failed, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            failed_body.contains(r#""status":"unhealthy""#),
+            "{failed_body}"
+        );
+        assert!(failed_body.contains(r#""queue":"failed""#), "{failed_body}");
+    }
+
+    #[tokio::test]
+    async fn await_webhook_server_propagates_errors_and_panics() {
+        assert!(
+            await_webhook_server(tokio::spawn(async { Ok(()) }))
+                .await
+                .is_ok()
+        );
+
+        let err_handle = tokio::spawn(async {
+            Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"))
+        });
+        assert!(
+            await_webhook_server(err_handle)
+                .await
+                .unwrap_err()
+                .contains("webhook server error")
+        );
+
+        let panic_handle: tokio::task::JoinHandle<std::io::Result<()>> =
+            tokio::spawn(async { panic!("boom") });
+        assert!(
+            await_webhook_server(panic_handle)
+                .await
+                .unwrap_err()
+                .contains("webhook server task failed")
         );
     }
 

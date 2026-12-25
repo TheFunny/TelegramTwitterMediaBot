@@ -376,10 +376,21 @@ pub(crate) async fn repair_lost_local_media(
         return Ok(0);
     };
     let mut repaired = 0;
+    let mut failed = 0;
     for outcome in outcomes {
-        if outcome? {
-            repaired += 1;
+        match outcome {
+            Ok(true) => repaired += 1,
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                log::warn!("startup repair: per-row DB error (continuing): {e}");
+            }
         }
+    }
+    if failed > 0 {
+        log::warn!(
+            "startup repair finished with {repaired} repaired and {failed} per-row DB error(s)"
+        );
     }
     Ok(repaired)
 }
@@ -1044,5 +1055,62 @@ mod tests {
             "user must be notified about out-of-range pages: {:?}",
             sender.messages()
         );
+    }
+
+    #[tokio::test]
+    async fn per_row_db_error_does_not_abort_remaining_repair_rows() {
+        let stores = TestStores::new();
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let ctx = stores.ctx(&sender);
+
+        enqueue_lost_task(
+            &stores,
+            "/nonexistent-1.mp4",
+            "https://example.invalid/post/1",
+            None,
+        )
+        .await;
+        enqueue_lost_task(
+            &stores,
+            "/nonexistent-2.mp4",
+            "https://example.invalid/post/2",
+            None,
+        )
+        .await;
+
+        let rows = stores.task_queue().runnable_rows().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let blocked_id = rows[0].0.clone();
+        let surviving_id = rows[1].0.clone();
+
+        // Fail DELETE only for the first row; the second row must still finish
+        // and `repair_lost_local_media` must return Ok so queue workers start.
+        ctx.db
+            .with_conn({
+                let blocked_id = blocked_id.clone();
+                move |conn| {
+                    let sql = format!(
+                        "CREATE TRIGGER block_one_delete BEFORE DELETE ON tasks \
+                         WHEN OLD.id = '{blocked_id}' \
+                         BEGIN SELECT RAISE(ABORT, 'simulated row error'); END;"
+                    );
+                    conn.execute_batch(&sql)
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(repair_lost_local_media(&ctx).await, Ok(0));
+        assert_eq!(sender.messages().len(), 1);
+        let remaining: Vec<String> = stores
+            .task_queue()
+            .runnable_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(remaining, vec![blocked_id]);
+        assert!(!remaining.contains(&surviving_id));
     }
 }
