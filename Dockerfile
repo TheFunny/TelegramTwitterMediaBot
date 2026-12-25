@@ -111,10 +111,13 @@ COPY --from=builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
 
 WORKDIR /app
 COPY --from=builder /usr/local/bin/xmedia-bot /usr/local/bin/xmedia-bot
-COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod a+x /app/docker-entrypoint.sh
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chown root:root /usr/local/bin/docker-entrypoint.sh \
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /app/data
 
 # State lives in /app/data (SQLite task queue + chat state); mount a volume
-# there to keep it across restarts.
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+# there to keep it across restarts. /app itself stays root:root so the
+# unprivileged bot user can only write to /app/data.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["xmedia-bot"]

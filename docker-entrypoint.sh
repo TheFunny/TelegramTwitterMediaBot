@@ -32,14 +32,16 @@ then
    else
       usermod -u "${USER_ID}" -o user > /dev/null 2>&1 || true
    fi
-   # Bind-mounted volumes may not support chown; a failure here must not kill
-   # the container either.
-   chown -R "$(id -u user):$(id -g user)" /app > /dev/null 2>&1 || true
+   # Only /app/data is writable by the unprivileged bot user; keep /app and
+   # the entrypoint owned by root. Bind-mounted volumes may not support chown,
+   # so a failure here must not kill the container either.
+   mkdir -p /app/data
+   chown -R "$(id -u user):$(id -g user)" /app/data > /dev/null 2>&1 || true
 
    export HOME=/home/user
    # setpriv (util-linux, present in bookworm-slim) replaces gosu: drop to the
    # target user and exec, keeping the process as PID 1.
-   exec setpriv --reuid="$(id -u user)" --regid="$(id -g user)" --init-groups "$@"
+   exec setpriv --reuid="$(id -u user)" --regid="$(id -g user)" --init-groups --no-new-privs "$@"
 fi
 
 exec "$@"
