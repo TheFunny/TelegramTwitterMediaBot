@@ -209,16 +209,21 @@ impl DanbooruPost {
                 return Err(FetchError::Restricted { site: "danbooru" });
             }
         } else {
-            let primary = self
+            let orig_primary = self
                 .file_url
                 .as_deref()
-                .or_else(|| self.variant_url("original"))
-                .or(self.large_file_url.as_deref());
-            let Some(primary) = primary else {
-                if self.is_banned || self.file_ext.is_some() {
-                    return Err(FetchError::Restricted { site: "danbooru" });
-                }
-                return Err(FetchError::NotFound);
+                .or_else(|| self.variant_url("original"));
+            let (primary, ext_hint) = match orig_primary {
+                Some(url) => (url, self.file_ext.as_deref()),
+                None => match self.large_file_url.as_deref() {
+                    Some(url) => (url, None),
+                    None => {
+                        if self.is_banned || self.file_ext.is_some() {
+                            return Err(FetchError::Restricted { site: "danbooru" });
+                        }
+                        return Err(FetchError::NotFound);
+                    }
+                },
             };
             let fallback = self
                 .large_file_url
@@ -230,7 +235,7 @@ impl DanbooruPost {
                 .or_else(|| self.variant_url("360x360"))
                 .or_else(|| self.variant_url("180x180"));
             if let Some((item, is_webm)) =
-                media_from_urls(primary, fallback, thumbnail, self.file_ext.as_deref())
+                media_from_urls(primary, fallback, thumbnail, ext_hint)
             {
                 media.push(item);
                 webm_flags.push(is_webm);
@@ -457,6 +462,20 @@ mod tests {
             parse_post(gold),
             Err(FetchError::Restricted { site: "danbooru" })
         ));
+
+        // Falling back to large_file_url must infer extension from the sample URL,
+        // not the original post's file_ext (e.g. a gif/webm whose sample is .jpg).
+        let mut sample_only = base_post();
+        sample_only["file_ext"] = serde_json::json!("gif");
+        sample_only["file_url"] = serde_json::json!(null);
+        sample_only["large_file_url"] =
+            serde_json::json!("https://cdn.donmai.us/sample/ab/cd/sample-abcd.jpg");
+        let (fetched, flags) = parse_post(sample_only).unwrap();
+        assert_eq!(flags, vec![false]);
+        assert!(
+            matches!(fetched.media[0], Media::Illustration { .. }),
+            "sample .jpg fallback must not inherit original gif file_ext"
+        );
     }
 
     #[tokio::test]
