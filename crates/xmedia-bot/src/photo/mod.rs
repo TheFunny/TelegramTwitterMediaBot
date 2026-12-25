@@ -623,10 +623,13 @@ fn write_temp(bytes: &[u8], ext: &str) -> Result<NamedTempFile, String> {
 
 fn target_dims(w: u32, h: u32) -> (u32, u32) {
     let scale = PHOTO_TARGET_DIMENSION_SUM as f64 / ((w as u64) + (h as u64)) as f64;
-    (
-        ((w as f64 * scale).round() as u32).max(1),
-        ((h as f64 * scale).round() as u32).max(1),
-    )
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    if nw >= nh {
+        (nw.min(nh.saturating_mul(PHOTO_MAX_ASPECT_RATIO)), nh)
+    } else {
+        (nw, nh.min(nw.saturating_mul(PHOTO_MAX_ASPECT_RATIO)))
+    }
 }
 
 /// Resolves header-only [`PhotoPlan`] outcomes (`AsIs`, `SendAsDocument`,
@@ -1548,6 +1551,18 @@ mod tests {
                 assert_eq!(color, png::ColorType::GrayscaleAlpha);
             }
             other => panic!("expected Upload for GrayscaleAlpha PNG, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn target_dims_clamps_exact_20_to_1_rounding_within_telegram_limit() {
+        for (w, h) in [(10_000, 500), (500, 10_000), (12_000, 600), (600, 12_000)] {
+            let (nw, nh) = target_dims(w, h);
+            assert!(nw + nh <= PHOTO_MAX_DIMENSION_SUM, "{w}x{h} -> {nw}x{nh}");
+            assert!(
+                !is_extreme_aspect_ratio(nw, nh),
+                "{w}x{h} -> {nw}x{nh} exceeds 20:1 aspect ratio"
+            );
         }
     }
 }
