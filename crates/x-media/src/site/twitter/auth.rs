@@ -175,6 +175,16 @@ fn parse_tweet_result(mut json: Value, id: &str) -> Result<Value, FetchError> {
         return Err(err);
     }
 
+    if json
+        .pointer("/data/threaded_conversation_with_injections_v2/instructions")
+        .and_then(Value::as_array)
+        .is_none()
+    {
+        return Err(FetchError::Transient(
+            "twitter auth: missing instructions".into(),
+        ));
+    }
+
     Err(FetchError::NotFound)
 }
 
@@ -281,5 +291,27 @@ mod tests {
             parse_tweet_result(missing_focal, "999"),
             Err(FetchError::Blocked)
         ));
+    }
+
+    #[test]
+    fn missing_instructions_returns_transient_and_missing_entries_continues() {
+        assert!(matches!(
+            parse_tweet_result(json!({ "data": {} }), "1"),
+            Err(FetchError::Transient(_))
+        ));
+        let skipped = json!({
+            "data": {
+                "threaded_conversation_with_injections_v2": {
+                    "instructions": [
+                        { "type": "TimelineAddEntries" },
+                        { "type": "TimelineAddEntries", "entries": [
+                            { "entryId": "tweet-2083868672721039569",
+                              "content": { "itemContent": { "tweet_results": { "result": sample_tweet_result() } } } }
+                        ]}
+                    ]
+                }
+            }
+        });
+        assert!(parse_tweet_result(skipped, "2083868672721039569").is_ok());
     }
 }
