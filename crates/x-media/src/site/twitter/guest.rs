@@ -208,8 +208,12 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
 }
 
 /// Parses and classifies a `TweetResultByRestId` response body:
-/// - `errors` with `NsfwLoggedOut` → `Sensitive`; other GraphQL errors use
-///   [`classify_graphql_errors`].
+/// - Inspects `data.tweetResult.result` first so partial top-level GraphQL
+///   `errors` (e.g. a suspended quoted-tweet author) do not abort a valid
+///   focal tweet. Bad-guest-token errors are checked earlier in
+///   [`fetch_once_with_token`] so stale tokens still refresh.
+/// - When `data` yields no focal tweet, `errors` with `NsfwLoggedOut` →
+///   `Sensitive`; other GraphQL errors use [`classify_graphql_errors`].
 /// - `data.tweetResult` missing entirely → `Transient` (unexpected payload /
 ///   rotated query shape, not a deleted tweet).
 /// - `data.tweetResult` empty (`{}`) → `NotFound` (deleted / non-existent ID).
@@ -218,6 +222,25 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
 /// - `TweetTombstone` with a deletion/suspension reason or other
 ///   `TweetUnavailable` → `NotFound`.
 fn parse_guest_tweet_result(mut json: Value) -> Result<Value, FetchError> {
+    let partial_error_count = json
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    let has_tweet_result = json.pointer("/data/tweetResult").is_some();
+    if let Some(result) = json
+        .pointer_mut("/data/tweetResult/result")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        let outcome = normalize_tweet_result(result, TombstonePolicy::Guest);
+        if outcome.is_ok() && partial_error_count > 0 {
+            log::debug!(
+                "twitter guest fetch: ignoring {partial_error_count} partial GraphQL error(s) alongside focal tweet"
+            );
+        }
+        return outcome;
+    }
+
     if let Some(errors) = json.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
@@ -229,15 +252,13 @@ fn parse_guest_tweet_result(mut json: Value) -> Result<Value, FetchError> {
         return Err(err);
     }
 
-    let Some(tweet_result) = json.pointer_mut("/data/tweetResult") else {
-        return Err(FetchError::Transient(
+    if has_tweet_result {
+        Err(FetchError::NotFound)
+    } else {
+        Err(FetchError::Transient(
             "unexpected guest GraphQL body".to_string(),
-        ));
-    };
-    let Some(result) = tweet_result.get_mut("result") else {
-        return Err(FetchError::NotFound);
-    };
-    normalize_tweet_result(result, TombstonePolicy::Guest)
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +377,25 @@ mod tests {
             "code": 144,
             "message": "No status found"
         })]));
+    }
+
+    #[test]
+    fn partial_graphql_errors_do_not_abort_valid_guest_tweet() {
+        let mut json = envelope(sample_tweet_result());
+        json["errors"] = json!([{ "message": "User has been suspended." }]);
+        let result = parse_guest_tweet_result(json).unwrap();
+        let tweet = extract_tweet(result).unwrap();
+        let fetched: crate::site::Fetched = tweet.into();
+        assert_eq!(fetched.content, "nsfw content");
+        assert_eq!(fetched.media.len(), 2);
+
+        // Without a focal tweet in `data`, the same error still maps to Blocked.
+        assert!(matches!(
+            parse_guest_tweet_result(json!({
+                "data": { "tweetResult": {} },
+                "errors": [{ "message": "User has been suspended." }]
+            })),
+            Err(FetchError::Blocked)
+        ));
     }
 }

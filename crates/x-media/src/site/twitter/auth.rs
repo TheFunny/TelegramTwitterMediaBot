@@ -120,10 +120,54 @@ pub async fn fetch(id: &str) -> Result<Tweet, FetchError> {
     extract_tweet(result)
 }
 
+fn find_focal_tweet_result(json: &mut Value, id: &str) -> Option<Result<Value, FetchError>> {
+    let instructions = json
+        .pointer_mut("/data/threaded_conversation_with_injections_v2/instructions")
+        .and_then(Value::as_array_mut)?;
+    let wanted = format!("tweet-{id}");
+    for instruction in instructions {
+        if instruction.get("type").and_then(|t| t.as_str()) != Some("TimelineAddEntries") {
+            continue;
+        }
+        let Some(entries) = instruction.get_mut("entries").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries {
+            if entry.get("entryId").and_then(|i| i.as_str()) == Some(wanted.as_str()) {
+                let result = entry.pointer_mut("/content/itemContent/tweet_results/result")?;
+                if result.as_object().is_none_or(serde_json::Map::is_empty) {
+                    return None;
+                }
+                return Some(normalize_tweet_result(result, TombstonePolicy::Auth));
+            }
+        }
+    }
+    None
+}
+
 /// Locates the tweet for `id` in a `TweetDetail` response and unwraps
 /// visibility wrappers / retweets, mirroring nazurin's `_process_response`.
+///
+/// Inspects `data` for the focal tweet first so partial top-level GraphQL
+/// `errors` from unrelated replies or quoted tweets (e.g. "User has been
+/// suspended") do not abort a valid focal tweet; only falls back to
+/// [`classify_graphql_errors`] when `data` yields no focal tweet.
 fn parse_tweet_result(mut json: Value, id: &str) -> Result<Value, FetchError> {
-    if let Some(errors) = json.get("errors").and_then(|e| e.as_array())
+    let partial_error_count = json
+        .get("errors")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    if let Some(outcome) = find_focal_tweet_result(&mut json, id) {
+        if outcome.is_ok() && partial_error_count > 0 {
+            log::debug!(
+                "twitter auth fetch [key=twitter:{id}]: ignoring {partial_error_count} partial GraphQL error(s) alongside focal tweet"
+            );
+        }
+        return outcome;
+    }
+
+    if let Some(errors) = json.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
         let err = classify_graphql_errors(errors);
@@ -131,28 +175,6 @@ fn parse_tweet_result(mut json: Value, id: &str) -> Result<Value, FetchError> {
         return Err(err);
     }
 
-    let instructions = json
-        .pointer_mut("/data/threaded_conversation_with_injections_v2/instructions")
-        .and_then(Value::as_array_mut)
-        .ok_or(FetchError::NotFound)?;
-    for instruction in instructions {
-        if instruction.get("type").and_then(|t| t.as_str()) != Some("TimelineAddEntries") {
-            continue;
-        }
-        let entries = instruction
-            .get_mut("entries")
-            .and_then(Value::as_array_mut)
-            .ok_or(FetchError::NotFound)?;
-        let wanted = format!("tweet-{id}");
-        for entry in entries {
-            if entry.get("entryId").and_then(|i| i.as_str()) == Some(wanted.as_str()) {
-                let result = entry
-                    .pointer_mut("/content/itemContent/tweet_results/result")
-                    .ok_or(FetchError::NotFound)?;
-                return normalize_tweet_result(result, TombstonePolicy::Auth);
-            }
-        }
-    }
     Err(FetchError::NotFound)
 }
 
@@ -232,6 +254,31 @@ mod tests {
     fn top_level_graphql_errors_propagate_from_tweet_detail() {
         assert!(matches!(
             parse_tweet_result(json!({ "errors": [{ "message": "NsfwLoggedOut" }] }), "1"),
+            Err(FetchError::Blocked)
+        ));
+    }
+
+    #[test]
+    fn partial_graphql_errors_do_not_abort_valid_focal_tweet() {
+        let mut json = conversation(sample_tweet_result());
+        json["errors"] = json!([
+            {
+                "message": "User has been suspended.",
+                "code": 63,
+                "path": ["threaded_conversation_with_injections_v2", "instructions", 0, "entries", 1]
+            }
+        ]);
+        let result = parse_tweet_result(json, "2083868672721039569").unwrap();
+        let tweet = extract_tweet(result).unwrap();
+        let fetched: crate::site::Fetched = tweet.into();
+        assert_eq!(fetched.content, "nsfw content");
+        assert_eq!(fetched.media.len(), 2);
+
+        // When data yields no focal tweet, top-level errors still classify as Blocked.
+        let mut missing_focal = conversation(sample_tweet_result());
+        missing_focal["errors"] = json!([{ "message": "User has been suspended." }]);
+        assert!(matches!(
+            parse_tweet_result(missing_focal, "999"),
             Err(FetchError::Blocked)
         ));
     }
