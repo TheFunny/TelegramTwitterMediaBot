@@ -70,7 +70,12 @@ pub async fn fetch_from_url(url: &str) -> Result<Fetched, FetchError> {
     let note_id = caps.get(1).ok_or(FetchError::NotFound)?.as_str();
     let note = fetch(note_id).await?;
     let (mut fetched, flags) = note_to_fetched_with_webm_flags(note);
-    if !flags.iter().any(|&b| b) || crate::site::ffmpeg_missing() {
+    if !flags.iter().any(|&b| b) {
+        return Ok(fetched);
+    }
+    if crate::site::ffmpeg_missing() {
+        let mut iter = flags.into_iter();
+        fetched.media.retain(|_| !iter.next().unwrap_or(false));
         return Ok(fetched);
     }
 

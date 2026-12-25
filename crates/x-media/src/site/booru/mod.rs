@@ -381,7 +381,12 @@ pub(super) async fn finalize_media(
         }
         return Ok(());
     }
-    if !webm_flags.iter().any(|&b| b) || crate::site::ffmpeg_missing() {
+    if !webm_flags.iter().any(|&b| b) {
+        return Ok(());
+    }
+    if crate::site::ffmpeg_missing() {
+        let mut flags = webm_flags.iter().copied();
+        fetched.media.retain(|_| !flags.next().unwrap_or(false));
         return Ok(());
     }
     let transcode_label = format!("{site_label} webm");
