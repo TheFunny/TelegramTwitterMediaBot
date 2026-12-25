@@ -2,10 +2,10 @@
 //! `buvid4` + `bili_ticket`), and business-code / risk-control classification.
 
 use super::{model, ticket};
-use crate::site::FetchError;
-use std::sync::LazyLock;
+use crate::site::{ExpiringToken, FetchError};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::OnceCell;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 const API_URL: &str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail";
 
@@ -48,41 +48,68 @@ pub(crate) fn cookie_configured() -> bool {
     COOKIE.is_some()
 }
 
-/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`]. Populated once on
-/// the first successful fetch under single-flight initialization (lock-free
-/// atomic load thereafter) so a transient startup/network hiccup can recover on
-/// a later request while avoiding duplicate cold-start fingerprint calls.
-static BUVID: OnceCell<String> = OnceCell::const_new();
+/// TTL for cached anonymous `buvid3`/`buvid4` device cookies before routine
+/// rotation. Risk-control responses (`-352`/`-412`/HTTP 412) invalidate them
+/// immediately so retries obtain a fresh fingerprint instead of staying pinned.
+const BUVID_TTL: Duration = Duration::from_secs(6 * 3600);
+
+/// Cached `buvid3`/`buvid4` header value from [`SPI_URL`], expiring after
+/// [`BUVID_TTL`] and cleared on risk-control errors.
+static BUVID: ExpiringToken<Arc<str>> = ExpiringToken::new();
+
+struct UsedCookie {
+    header: Option<String>,
+    buvid: Option<Arc<str>>,
+    ticket: Option<Arc<str>>,
+}
+
+impl UsedCookie {
+    fn invalidate_on_risk_control(&self) {
+        if let Some(buvid) = &self.buvid {
+            BUVID.invalidate_if_eq(buvid);
+        }
+        if let Some(ticket) = &self.ticket {
+            ticket::invalidate_web_ticket(ticket);
+        }
+    }
+}
 
 /// `Cookie` header for bilibili requests: the operator's `BILIBILI_COOKIE`
 /// when set, otherwise the anonymous device cookies (`buvid3`/`buvid4`) paired
 /// with an auto-renewing `bili_ticket`.
-async fn cookie() -> Option<String> {
+async fn cookie() -> UsedCookie {
     if let Some(cookie) = COOKIE.as_deref() {
-        return Some(cookie.to_string());
+        return UsedCookie {
+            header: Some(cookie.to_string()),
+            buvid: None,
+            ticket: None,
+        };
     }
     let (buvid, web_ticket) = tokio::join!(
         cached_buvid(),
         ticket::cached_web_ticket(USER_AGENT, REFERER, ORIGIN)
     );
-    assemble_cookie(buvid, web_ticket.as_deref())
+    let header = assemble_cookie(buvid.as_deref(), web_ticket.as_deref());
+    UsedCookie {
+        header,
+        buvid,
+        ticket: web_ticket,
+    }
 }
 
-async fn cached_buvid() -> Option<&'static str> {
+async fn cached_buvid() -> Option<Arc<str>> {
     BUVID
-        .get_or_try_init(|| async {
+        .get_or_refresh_opt(|| async {
             match fetch_buvid().await {
-                Ok(Some(cookie)) => Ok(cookie),
-                Ok(None) => Err(()),
+                Ok(Some(cookie)) => Some((Arc::from(cookie), BUVID_TTL)),
+                Ok(None) => None,
                 Err(e) => {
                     log::debug!("bilibili fingerprint unavailable: {e}");
-                    Err(())
+                    None
                 }
             }
         })
         .await
-        .ok()
-        .map(String::as_str)
 }
 
 fn assemble_cookie(buvid: Option<&str>, web_ticket: Option<&str>) -> Option<String> {
@@ -128,16 +155,18 @@ fn buvid_cookie(fingerprint: &model::Fingerprint) -> Option<String> {
     Some(format!("buvid3={}; buvid4={}", data.buvid3, data.buvid4))
 }
 
-async fn request(url: &str) -> reqwest::RequestBuilder {
+async fn request(url: &str) -> (reqwest::RequestBuilder, UsedCookie) {
+    let used = cookie().await;
     let request = crate::site::CLIENT
         .get(url)
         .header("User-Agent", USER_AGENT)
         .header("Referer", REFERER)
         .header("Origin", ORIGIN);
-    match cookie().await {
+    let request = match used.header.as_deref() {
         Some(cookie) => request.header("Cookie", cookie),
         None => request,
-    }
+    };
+    (request, used)
 }
 
 /// Fetches one dynamic by id and returns its item.
@@ -145,20 +174,26 @@ async fn request(url: &str) -> reqwest::RequestBuilder {
 /// The API answers client-level failures with HTTP 200 + a business `code`
 /// (see [`code_error`]); HTTP 412 is bilibili's risk-control page.
 pub(super) async fn fetch(dynamic_id: &str) -> Result<model::Item, FetchError> {
-    let response = request(API_URL)
-        .await
+    let (req, used_cookie) = request(API_URL).await;
+    let response = req
         .query(&[("id", dynamic_id), ("features", OPUS_FEATURE)])
         .send()
         .await?;
     let status = response.status();
     if !status.is_success() {
         return Err(match status.as_u16() {
-            412 => risk_control("412"),
+            412 => {
+                used_cookie.invalidate_on_risk_control();
+                risk_control("412")
+            }
             _ => crate::site::status_error("bilibili", &response),
         });
     }
     let detail: model::Detail = crate::site::response_json(response, "bilibili").await?;
     if let Some(err) = code_error(detail.code, detail.message.as_deref().unwrap_or_default()) {
+        if matches!(err, FetchError::RiskControl { .. }) {
+            used_cookie.invalidate_on_risk_control();
+        }
         return Err(err);
     }
     let item = detail
@@ -308,6 +343,26 @@ mod tests {
             1000 + cooldown + 5,
             cooldown
         ));
+    }
+
+    #[test]
+    fn risk_control_invalidates_stale_buvid_without_evicting_fresher_one() {
+        let now = std::time::Instant::now();
+        let stale: Arc<str> = Arc::from("buvid3=old; buvid4=old");
+        BUVID.store_at(Arc::clone(&stale), now + BUVID_TTL);
+        let used = UsedCookie {
+            header: Some(stale.to_string()),
+            buvid: Some(Arc::clone(&stale)),
+            ticket: None,
+        };
+        used.invalidate_on_risk_control();
+        assert!(BUVID.read_at(now).is_none());
+
+        let fresher: Arc<str> = Arc::from("buvid3=new; buvid4=new");
+        BUVID.store_at(Arc::clone(&fresher), now + BUVID_TTL);
+        used.invalidate_on_risk_control();
+        assert_eq!(BUVID.read_at(now).as_deref(), Some("buvid3=new; buvid4=new"));
+        BUVID.clear();
     }
 
     #[tokio::test]

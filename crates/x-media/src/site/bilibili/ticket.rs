@@ -231,6 +231,12 @@ pub(super) async fn cached_web_ticket(
         .await
 }
 
+/// Drops the cached `bili_ticket` only if it matches `stale`, so a risk-control
+/// response on an older ticket does not evict a fresher refresh.
+pub(super) fn invalidate_web_ticket(stale: &Arc<str>) {
+    TICKET.invalidate_if_eq(stale);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
