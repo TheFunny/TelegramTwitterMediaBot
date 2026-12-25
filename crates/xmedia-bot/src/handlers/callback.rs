@@ -1601,13 +1601,14 @@ mod tests {
 
     #[tokio::test]
     async fn callback_edge_cases_unknown_data_skip_no_channel_template_and_zh_locale() {
-        // 1. Unknown callback data is ignored without API calls.
+        // 1. Unknown callback data is acknowledged empty so the spinner stops.
         let sender = MockSender::empty();
         let stores = TestStores::new();
         let ctx = stores.ctx(&sender);
         seed_prompt(&ctx, "", crate::db::unix_now()).await;
         handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "noop", None).await;
-        assert!(sender.calls().is_empty());
+        assert_eq!(sender.calls(), vec!["answer_callback_query"]);
+        assert_eq!(sender.answers(), vec![None]);
 
         // 2. Template button with unknown template name answers with None toast
         //    without editing the caption; expired prompt answers Expired.
@@ -1620,8 +1621,11 @@ mod tests {
             Some("zh-CN"),
         )
         .await;
-        assert_eq!(sender.calls(), vec!["answer_callback_query"]);
-        assert_eq!(sender.answers(), vec![None]);
+        assert_eq!(
+            sender.calls(),
+            vec!["answer_callback_query", "answer_callback_query"]
+        );
+        assert_eq!(sender.answers(), vec![None, None]);
 
         handle_callback(
             &ctx,
@@ -2120,7 +2124,15 @@ mod tests {
         let ctx = stores.ctx(&sender);
 
         handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "unknown:action", None).await;
-        handle_callback(&ctx, callback_id(), 1, PROMPT_ID, "tplpage|notanumber", None).await;
+        handle_callback(
+            &ctx,
+            callback_id(),
+            1,
+            PROMPT_ID,
+            "tplpage|notanumber",
+            None,
+        )
+        .await;
         assert_eq!(
             sender.calls(),
             vec!["answer_callback_query", "answer_callback_query"]
@@ -2179,7 +2191,12 @@ mod tests {
             opts: crate::media_sender::ForwardOptions,
             items: Vec<teloxide::types::InputMedia>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<teloxide::types::Message>, RequestError>> + Send + '_>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<teloxide::types::Message>, RequestError>,
+                    > + Send
+                    + '_,
+            >,
         > {
             self.inner.send_media_group(chat_id, reply_to, opts, items)
         }
@@ -2193,7 +2210,11 @@ mod tests {
             spoiler: bool,
             file: teloxide::types::InputFile,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>>
+                    + Send
+                    + 'a,
+            >,
         > {
             self.inner
                 .send_animation(chat_id, reply_to, opts, caption, spoiler, file)
@@ -2207,7 +2228,11 @@ mod tests {
             caption: Option<&'a str>,
             file: teloxide::types::InputFile,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = Result<teloxide::types::Message, RequestError>>
+                    + Send
+                    + 'a,
+            >,
         > {
             self.inner
                 .send_document(chat_id, reply_to, opts, caption, file)
@@ -2231,9 +2256,11 @@ mod tests {
             text: String,
             reply_to: Option<MessageId>,
             reply_markup: Option<teloxide::types::InlineKeyboardMarkup>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>>
-        {
-            self.inner.send_message(chat_id, text, reply_to, reply_markup)
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>,
+        > {
+            self.inner
+                .send_message(chat_id, text, reply_to, reply_markup)
         }
 
         fn send_html_message(
@@ -2241,8 +2268,9 @@ mod tests {
             chat_id: ChatId,
             text: String,
             reply_to: Option<MessageId>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<i64, RequestError>> + Send + '_>,
+        > {
             self.inner.send_html_message(chat_id, text, reply_to)
         }
 
@@ -2251,8 +2279,9 @@ mod tests {
             id: teloxide::types::InlineQueryId,
             results: Vec<teloxide::types::InlineQueryResult>,
             opts: crate::media_sender::InlineAnswerOptions,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             self.inner.answer_inline_query(id, results, opts)
         }
 
@@ -2260,8 +2289,9 @@ mod tests {
             &self,
             id: CallbackQueryId,
             text: Option<String>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             self.inner.answer_callback_query(id, text)
         }
 
@@ -2271,8 +2301,9 @@ mod tests {
             message_id: MessageId,
             text: String,
             reply_markup: Option<teloxide::types::InlineKeyboardMarkup>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             self.inner
                 .edit_message_text(chat_id, message_id, text, reply_markup)
         }
@@ -2282,8 +2313,9 @@ mod tests {
             _chat_id: ChatId,
             _message_id: MessageId,
             _caption: String,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             let err = crate::ctx::test_support::api_error(self.err_msg);
             Box::pin(async move { Err(err) })
         }
@@ -2292,8 +2324,9 @@ mod tests {
             &self,
             chat_id: ChatId,
             message_id: MessageId,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             self.inner.delete_message(chat_id, message_id)
         }
 
@@ -2301,8 +2334,9 @@ mod tests {
             &self,
             chat_id: ChatId,
             action: teloxide::types::ChatAction,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), RequestError>> + Send + '_>,
+        > {
             self.inner.send_chat_action(chat_id, action)
         }
 
@@ -2310,8 +2344,9 @@ mod tests {
             &self,
             chat_id: ChatId,
             user_id: teloxide::types::UserId,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RequestError>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, RequestError>> + Send + '_>,
+        > {
             self.inner.is_chat_admin(chat_id, user_id)
         }
 

@@ -197,8 +197,9 @@ impl Config {
             _ => Locale::En,
         };
 
-        let webhook_enabled = lookup("WEBHOOK")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
+        let webhook_enabled = lookup("WEBHOOK").is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
+        });
         // The webhook settings are consumed by `.expect()` in main when
         // WEBHOOK=true, so an unparseable value fails fast at startup with a
         // clear message; still log here for the WEBHOOK=false case.

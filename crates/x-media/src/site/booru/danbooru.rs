@@ -234,9 +234,7 @@ impl DanbooruPost {
                 .as_deref()
                 .or_else(|| self.variant_url("360x360"))
                 .or_else(|| self.variant_url("180x180"));
-            if let Some((item, is_webm)) =
-                media_from_urls(primary, fallback, thumbnail, ext_hint)
-            {
+            if let Some((item, is_webm)) = media_from_urls(primary, fallback, thumbnail, ext_hint) {
                 media.push(item);
                 webm_flags.push(is_webm);
             }

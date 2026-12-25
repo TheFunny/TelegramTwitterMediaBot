@@ -199,7 +199,7 @@ pub trait MediaSender: Send + Sync {
         action: ChatAction,
     ) -> BoxFuture<'_, Result<(), RequestError>>;
 
-        /// Checks whether `user_id` is an owner or administrator of `chat_id`.
+    /// Checks whether `user_id` is an owner or administrator of `chat_id`.
     fn is_chat_admin(
         &self,
         chat_id: ChatId,

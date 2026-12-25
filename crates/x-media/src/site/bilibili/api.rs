@@ -361,7 +361,10 @@ mod tests {
         let fresher: Arc<str> = Arc::from("buvid3=new; buvid4=new");
         BUVID.store_at(Arc::clone(&fresher), now + BUVID_TTL);
         used.invalidate_on_risk_control();
-        assert_eq!(BUVID.read_at(now).as_deref(), Some("buvid3=new; buvid4=new"));
+        assert_eq!(
+            BUVID.read_at(now).as_deref(),
+            Some("buvid3=new; buvid4=new")
+        );
         BUVID.clear();
     }
 

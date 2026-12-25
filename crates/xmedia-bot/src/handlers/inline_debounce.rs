@@ -188,9 +188,7 @@ impl InlineDebounce {
     }
 
     pub(super) fn mark_answered(&self, user_id: u64, query: &str, generation: u64) {
-        self.states
-            .lock()
-            .mark_answered(user_id, query, generation);
+        self.states.lock().mark_answered(user_id, query, generation);
     }
 
     pub(super) fn release(&self, user_id: u64, query: &str, generation: u64) {
