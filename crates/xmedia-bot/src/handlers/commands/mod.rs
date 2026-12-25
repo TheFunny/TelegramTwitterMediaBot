@@ -315,13 +315,20 @@ async fn handle_start(
         )
         .await;
         // Offer a one-tap button back to inline mode only when the link is now
-        // cached and servable.
-        if ctx
+        // cached with at least one valid Telegram file_id on the requested
+        // pages (a degraded URL-only entry would loop the user back to PM).
+        let ready = ctx
             .link_cache
             .get(&pending.cache_key, ctx.config.link_cache_ttl)
             .await
-            .is_some()
-        {
+            .is_some_and(|entry| match &pending.pages {
+                Some(sel) => sel
+                    .resolve(entry.media.len())
+                    .into_iter()
+                    .any(|idx| entry.media.get(idx).is_some_and(|m| m.has_file_id())),
+                None => entry.media.iter().any(|m| m.has_file_id()),
+            });
+        if ready {
             let switch_query = match &pending.pages {
                 Some(sel) => format!("{} {}", pending.url, sel.display()),
                 None => pending.url,
@@ -924,6 +931,41 @@ mod tests {
             replay_sender.messages()[0].contains("expired"),
             "{:?}",
             replay_sender.messages()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_cache_token_does_not_offer_return_button_for_degraded_entry() {
+        use crate::ctx::test_support::{MessageBuilder, cached_photo};
+        use crate::handlers::page_select::PageSelection;
+        use crate::link_cache::{CachedMedia, CachedMediaKind};
+
+        let sender = MockSender::ok(vec![Outcome::GroupOk, Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let mut entry = cached_photo();
+        entry.media = vec![
+            CachedMedia::new(CachedMediaKind::Photo, "file-1", "https://p/1.jpg"),
+            CachedMedia::new(CachedMediaKind::Photo, "", "https://p/2.jpg"),
+        ];
+        stores.link_cache().put("twitter:2", &entry).await;
+
+        let ctx = stores.ctx(&sender);
+        // Selecting page 2 (which has no file_id) must not claim it is ready.
+        let param = ctx.inline_cache_tokens.issue(
+            5,
+            "https://x.com/u/status/2",
+            "twitter:2",
+            Some(PageSelection::parse("#p2").unwrap()),
+        );
+        let owner_msg = MessageBuilder::private(5, &format!("/start {param}"))
+            .user(5)
+            .build();
+        execute_command(&ctx, &owner_msg, Command::Start(param))
+            .await
+            .unwrap();
+        assert!(
+            sender.markups().into_iter().flatten().next().is_none(),
+            "degraded target page must not offer switch_inline_query return button"
         );
     }
 }
