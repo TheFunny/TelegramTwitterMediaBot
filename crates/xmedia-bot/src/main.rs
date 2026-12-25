@@ -192,6 +192,8 @@ fn log_effective_config(log_filter: &str) {
             CONFIG.allowed_users.len(),
             CONFIG.allowed_chats.len()
         );
+    } else if CONFIG.allowlist_enforced {
+        log::warn!("allowlist: enforced with 0 valid user(s) and 0 valid chat(s) (admins only)");
     }
 }
 

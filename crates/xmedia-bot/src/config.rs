@@ -16,6 +16,11 @@ pub struct Config {
     /// ALLOWED_CHATS: comma-separated chat IDs; empty means unrestricted
     /// (unless `allowed_users` is set).
     pub allowed_chats: Vec<i64>,
+    /// True when either `ALLOWED_USERS` or `ALLOWED_CHATS` was configured as a
+    /// non-whitespace string. When true and both parsed lists are empty (e.g.
+    /// every token failed `i64` parsing), [`Config::is_allowed`] fails closed
+    /// to `admin_ids` only instead of silently opening the bot publicly.
+    pub allowlist_enforced: bool,
     /// EDIT_MESSAGE_TTL_SECONDS, default 86400 (24h).
     pub edit_message_ttl: Duration,
     /// LINK_CACHE_TTL_SECONDS, default 604800 (7 days).
@@ -47,6 +52,7 @@ impl Default for Config {
             admin_ids: Vec::new(),
             allowed_users: Vec::new(),
             allowed_chats: Vec::new(),
+            allowlist_enforced: false,
             edit_message_ttl: Duration::from_secs(DEFAULT_EDIT_MESSAGE_TTL_SECS),
             link_cache_ttl: Duration::from_secs(DEFAULT_LINK_CACHE_TTL_SECS),
             caption_quote_text_chars: DEFAULT_CAPTION_QUOTE_TEXT_CHARS,
@@ -84,9 +90,14 @@ fn parse_i64_list_str(raw: &str, name: &str) -> Vec<i64> {
 impl Config {
     /// True when the sender/chat may use the bot. When neither allowlist is
     /// configured, access is open; otherwise bot admins always pass and any
-    /// matching user ID or chat ID is permitted.
+    /// matching user ID or chat ID is permitted. When `allowlist_enforced` is
+    /// true and both lists are empty (all configured entries failed to parse),
+    /// access fails closed to bot admins only.
     pub fn is_allowed(&self, chat_id: Option<i64>, user_id: Option<i64>) -> bool {
-        if self.allowed_users.is_empty() && self.allowed_chats.is_empty() {
+        if !self.allowlist_enforced
+            && self.allowed_users.is_empty()
+            && self.allowed_chats.is_empty()
+        {
             return true;
         }
         if user_id.is_some_and(|uid| self.admin_ids.contains(&uid)) {
@@ -141,8 +152,26 @@ impl Config {
         }
 
         let admin_ids = parse_i64_list("BOT_ADMIN");
-        let allowed_users = parse_i64_list("ALLOWED_USERS");
-        let allowed_chats = parse_i64_list("ALLOWED_CHATS");
+        let raw_allowed_users = lookup("ALLOWED_USERS");
+        let raw_allowed_chats = lookup("ALLOWED_CHATS");
+        let allowlist_enforced = raw_allowed_users
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || raw_allowed_chats
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let allowed_users = raw_allowed_users
+            .map(|s| parse_i64_list_str(&s, "ALLOWED_USERS"))
+            .unwrap_or_default();
+        let allowed_chats = raw_allowed_chats
+            .map(|s| parse_i64_list_str(&s, "ALLOWED_CHATS"))
+            .unwrap_or_default();
+        if allowlist_enforced && allowed_users.is_empty() && allowed_chats.is_empty() {
+            log::error!(
+                "ALLOWED_USERS/ALLOWED_CHATS configured with no valid numeric IDs; \
+                 failing closed (admins only)"
+            );
+        }
 
         let edit_message_ttl = Duration::from_secs(parse_u64(
             "EDIT_MESSAGE_TTL_SECONDS",
@@ -185,6 +214,7 @@ impl Config {
             admin_ids,
             allowed_users,
             allowed_chats,
+            allowlist_enforced,
             edit_message_ttl,
             link_cache_ttl,
             caption_quote_text_chars,
@@ -341,6 +371,7 @@ mod tests {
         assert_eq!(from_empty.admin_ids, default.admin_ids);
         assert_eq!(from_empty.allowed_users, default.allowed_users);
         assert_eq!(from_empty.allowed_chats, default.allowed_chats);
+        assert_eq!(from_empty.allowlist_enforced, default.allowlist_enforced);
         assert_eq!(from_empty.edit_message_ttl, default.edit_message_ttl);
         assert_eq!(from_empty.link_cache_ttl, default.link_cache_ttl);
         assert_eq!(
@@ -392,5 +423,47 @@ mod tests {
             invalid.caption_quote_text_chars,
             def.caption_quote_text_chars
         );
+    }
+
+    #[test]
+    fn unparseable_allowlist_fails_closed_to_admins_only() {
+        for (var, val) in [
+            ("ALLOWED_USERS", "@alice"),
+            ("ALLOWED_CHATS", "bad"),
+            ("ALLOWED_USERS", " , , "),
+        ] {
+            let cfg = config_from(&[("BOT_ADMIN", "1"), (var, val)]);
+            assert!(
+                cfg.allowlist_enforced,
+                "{var}={val:?} must enforce allowlist"
+            );
+            assert!(cfg.allowed_users.is_empty());
+            assert!(cfg.allowed_chats.is_empty());
+            assert!(
+                cfg.is_allowed(Some(99), Some(1)),
+                "admin must still be permitted for {var}={val:?}"
+            );
+            assert!(
+                cfg.is_allowed(None, Some(1)),
+                "admin inline query must still be permitted for {var}={val:?}"
+            );
+            assert!(
+                !cfg.is_allowed(Some(99), Some(2)),
+                "regular user must be denied when {var}={val:?}"
+            );
+            assert!(
+                !cfg.is_allowed(None, Some(2)),
+                "regular user inline query must be denied when {var}={val:?}"
+            );
+            assert!(
+                !cfg.is_allowed(Some(-100), None),
+                "anonymous sender must be denied when {var}={val:?}"
+            );
+        }
+
+        // Whitespace-only or empty allowlist env vars remain unset (open access).
+        let blank = config_from(&[("ALLOWED_USERS", "  "), ("ALLOWED_CHATS", "")]);
+        assert!(!blank.allowlist_enforced);
+        assert!(blank.is_allowed(Some(-100), Some(99)));
     }
 }
