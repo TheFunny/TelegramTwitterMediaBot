@@ -103,7 +103,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "test '${WEBHOOK:-false}' != true || bash -c 'exec 3<>/dev/tcp/127.0.0.1/${WEBHOOK_PORT:-8443} && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'",
+          "case \"$(printf '%s' '${WEBHOOK:-false}' | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')\" in true|yes|1) bash -c 'exec 3<>/dev/tcp/127.0.0.1/${WEBHOOK_PORT:-8443} && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3' ;; *) exit 0 ;; esac",
         ]
       interval: 30s
       timeout: 5s
