@@ -583,6 +583,44 @@ fn resolve_item_source_url(item: &MediaItemPayload, cache_data: Option<&CachedPo
     }
 }
 
+fn sent_item_for(
+    message: &Message,
+    item: &MediaItemPayload,
+    cache_data: Option<&CachedPost>,
+) -> SentMediaItem {
+    let is_document =
+        message.document().is_some() || matches!(item, MediaItemPayload::Document { .. });
+    let file_id = if is_document {
+        message
+            .document()
+            .map(|d| d.file.id.to_string())
+            .or_else(|| match item.media_ref() {
+                MediaRef::FileId(id) => Some(id.clone()),
+                MediaRef::Source(_) => None,
+            })
+            .unwrap_or_default()
+    } else {
+        file_id_of_message(message, item)
+            .or_else(|| match item.media_ref() {
+                MediaRef::FileId(id) => Some(id.clone()),
+                MediaRef::Source(_) => None,
+            })
+            .unwrap_or_default()
+    };
+    let fallback_url = item
+        .fallback_url()
+        .filter(|u| is_http_url(u))
+        .map(str::to_string);
+    SentMediaItem {
+        message_id: message.id.0 as i64,
+        kind: kind_of_item(item),
+        file_id,
+        source_url: resolve_item_source_url(item, cache_data),
+        fallback_url,
+        is_document,
+    }
+}
+
 /// Captures [`SentMediaItem`] snapshots for a delivered batch so edit-before-
 /// forward can toggle spoiler (via `file_id` resend) or forward lossless
 /// originals (via `source_url` document upload).
@@ -593,33 +631,26 @@ fn collect_sent_items(
     out: &mut Vec<SentMediaItem>,
 ) {
     for (message, item) in messages.iter().zip(batch.iter()) {
-        let is_document =
-            message.document().is_some() || matches!(item, MediaItemPayload::Document { .. });
-        let file_id = if is_document {
-            message
-                .document()
-                .map(|d| d.file.id.to_string())
-                .unwrap_or_default()
-        } else {
-            file_id_of_message(message, item)
-                .or_else(|| match item.media_ref() {
-                    MediaRef::FileId(id) => Some(id.clone()),
-                    MediaRef::Source(_) => None,
-                })
-                .unwrap_or_default()
+        out.push(sent_item_for(message, item, cache_data));
+    }
+}
+
+/// Captures [`SentMediaItem`] snapshots for `(batch_index, message)` pairs in
+/// original batch order, matching each delivered message to `batch[idx]` even
+/// when upload delivery reorders documents around media groups.
+pub(super) fn collect_sent_items_indexed(
+    delivered: &[(usize, Message)],
+    batch: &[MediaItemPayload],
+    cache_data: Option<&CachedPost>,
+    out: &mut Vec<SentMediaItem>,
+) {
+    let mut ordered: Vec<(usize, &Message)> = delivered.iter().map(|(i, m)| (*i, m)).collect();
+    ordered.sort_by_key(|(idx, _)| *idx);
+    for (idx, message) in ordered {
+        let Some(item) = batch.get(idx) else {
+            continue;
         };
-        let fallback_url = item
-            .fallback_url()
-            .filter(|u| is_http_url(u))
-            .map(str::to_string);
-        out.push(SentMediaItem {
-            message_id: message.id.0 as i64,
-            kind: kind_of_item(item),
-            file_id,
-            source_url: resolve_item_source_url(item, cache_data),
-            fallback_url,
-            is_document,
-        });
+        out.push(sent_item_for(message, item, cache_data));
     }
 }
 
@@ -639,26 +670,76 @@ pub(super) fn replayable_cache_url(media: &str) -> String {
     }
 }
 
+fn cached_media_for(
+    message: &Message,
+    item: &MediaItemPayload,
+    cache_data: Option<&CachedPost>,
+) -> Option<CachedMedia> {
+    let file_id = file_id_of_message(message, item)?;
+    let cached_slot = match item.media_ref() {
+        MediaRef::FileId(id) => cache_data.and_then(|c| c.media.iter().find(|m| m.file_id == *id)),
+        MediaRef::Source(_) => None,
+    };
+    let fallback_url = item
+        .fallback_url()
+        .filter(|u| is_http_url(u))
+        .map(str::to_string)
+        .or_else(|| {
+            cached_slot
+                .and_then(|m| m.fallback_url.as_deref())
+                .filter(|u| is_http_url(u))
+                .map(str::to_string)
+        });
+    let thumbnail_url = item
+        .thumbnail_url()
+        .filter(|u| is_http_url(u))
+        .map(str::to_string)
+        .or_else(|| {
+            cached_slot
+                .and_then(|m| m.thumbnail_url.as_deref())
+                .filter(|u| is_http_url(u))
+                .map(str::to_string)
+        });
+    Some(CachedMedia {
+        kind: kind_of_item(item),
+        file_id,
+        url: resolve_item_source_url(item, cache_data),
+        fallback_url,
+        thumbnail_url,
+    })
+}
+
 /// Collects the Telegram file ids of a sent media group, aligned to the
 /// batch's items.
-fn collect_file_ids(messages: &[Message], batch: &[MediaItemPayload], out: &mut Vec<CachedMedia>) {
+fn collect_file_ids(
+    messages: &[Message],
+    batch: &[MediaItemPayload],
+    cache_data: Option<&CachedPost>,
+    out: &mut Vec<CachedMedia>,
+) {
     for (message, item) in messages.iter().zip(batch.iter()) {
-        if let Some(file_id) = file_id_of_message(message, item) {
-            let fallback_url = item
-                .fallback_url()
-                .filter(|u| is_http_url(u))
-                .map(str::to_string);
-            let thumbnail_url = item
-                .thumbnail_url()
-                .filter(|u| is_http_url(u))
-                .map(str::to_string);
-            out.push(CachedMedia {
-                kind: kind_of_item(item),
-                file_id,
-                url: replayable_cache_url(item_url(item)),
-                fallback_url,
-                thumbnail_url,
-            });
+        if let Some(media) = cached_media_for(message, item, cache_data) {
+            out.push(media);
+        }
+    }
+}
+
+/// Collects Telegram file ids for `(batch_index, message)` pairs in original
+/// batch order, matching each delivered message to `batch[idx]`.
+pub(super) fn collect_file_ids_indexed(
+    delivered: &[(usize, Message)],
+    batch: &[MediaItemPayload],
+    cache_data: Option<&CachedPost>,
+    out: &mut Vec<CachedMedia>,
+) {
+    let mut ordered: Vec<(usize, &Message)> = delivered.iter().map(|(i, m)| (*i, m)).collect();
+    ordered.sort_by_key(|(idx, _)| *idx);
+    for (idx, message) in ordered {
+        let Some(item) = batch.get(idx) else {
+            continue;
+        };
+        if let Some(media) = cached_media_for(message, item, cache_data) {
+            out.push(media);
         }
     }
 }
@@ -859,16 +940,17 @@ fn item_needs_direct_upload(item: &MediaItemPayload) -> bool {
     )
 }
 
-/// True when a batch contains a header-gated source URL and has no cached
-/// Telegram file ids (which `send_batch_via_upload` cannot re-upload).
+/// True when a batch contains at least one source item that requires direct
+/// upload (e.g. a header-gated `pximg.net` URL). Mixed batches carrying cached
+/// `MediaRef::FileId` items are supported because `prepare_upload_item` passes
+/// file ids through alongside uploaded files in the same media group.
 fn batch_needs_direct_upload(
     batch: &[MediaItemPayload],
     needs_upload: fn(&MediaItemPayload) -> bool,
 ) -> bool {
-    batch.iter().any(needs_upload)
-        && batch
-            .iter()
-            .all(|item| !matches!(item.media_ref(), MediaRef::FileId(_)))
+    batch
+        .iter()
+        .any(|item| matches!(item.media_ref(), MediaRef::Source(_)) && needs_upload(item))
 }
 
 /// Sends the media batches starting at `task.batch_index`, extending
@@ -894,11 +976,14 @@ async fn upload_and_record_batch(
     sent: &mut Vec<i64>,
     sent_items: &mut Vec<SentMediaItem>,
 ) -> Result<(), SendError> {
-    let messages =
+    let delivered =
         send_batch_via_upload(ctx.sender, chat_id, reply_to, batch, caption, resume_task).await?;
-    collect_file_ids(&messages, batch, cached_media);
-    collect_sent_items(&messages, batch, cache_data, sent_items);
-    sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
+    collect_file_ids_indexed(&delivered, batch, cache_data, cached_media);
+    collect_sent_items_indexed(&delivered, batch, cache_data, sent_items);
+    // Keep delivery order for `forward_message_ids` so `sent[0]` stays the
+    // captioned message (edit-before-forward edits caption on message 0) and
+    // ids stay monotonically ascending for `copyMessages`.
+    sent.extend(delivered.into_iter().map(|(_, m)| m.id.0 as i64));
     Ok(())
 }
 
@@ -970,6 +1055,9 @@ async fn send_media_sequence_with(
                 });
             }
         };
+        let has_source = batch
+            .iter()
+            .any(|item| matches!(item.media_ref(), MediaRef::Source(_)));
         match ctx
             .sender
             .send_media_group(
@@ -986,11 +1074,18 @@ async fn send_media_sequence_with(
                     media_batches.len(),
                     batch.len()
                 );
-                collect_file_ids(&messages, batch, &mut cached_media);
+                collect_file_ids(
+                    &messages,
+                    batch,
+                    meta.cache_data.as_ref(),
+                    &mut cached_media,
+                );
                 collect_sent_items(&messages, batch, meta.cache_data.as_ref(), &mut sent_items);
                 sent.extend(messages.into_iter().map(|m| m.id.0 as i64));
             }
-            Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
+            Err(RequestError::Api(api))
+                if has_source && (is_media_fetch_failure(&api) || is_size_error(&api)) =>
+            {
                 log::warn!(
                     "Telegram could not fetch media for batch {idx} [key={}] chat={chat_id} ({}), downloading and reuploading",
                     log_key(&meta.source_url),
@@ -1179,7 +1274,10 @@ async fn send_animation_with(
                 rendered_caption,
             })
         }
-        Err(RequestError::Api(api)) if is_media_fetch_failure(&api) || is_size_error(&api) => {
+        Err(RequestError::Api(api))
+            if matches!(animation.media_ref(), MediaRef::Source(_))
+                && (is_media_fetch_failure(&api) || is_size_error(&api)) =>
+        {
             log::warn!(
                 "Telegram could not fetch animation URL for [key={}] chat={chat_id} ({}), downloading and reuploading",
                 log_key(&meta.source_url),
@@ -2195,9 +2293,289 @@ mod tests {
             item_needs_direct_upload
         ));
         assert!(
-            !batch_needs_direct_upload(&[cached, pximg], item_needs_direct_upload),
-            "batches carrying Telegram file ids must never route into upload fallback"
+            batch_needs_direct_upload(&[cached.clone(), pximg], item_needs_direct_upload),
+            "mixed [FileId, Source(pximg.net)] batches must route to direct upload"
         );
+        assert!(
+            !batch_needs_direct_upload(std::slice::from_ref(&cached), item_needs_direct_upload),
+            "all-FileId batches must not route to direct upload"
+        );
+        assert!(
+            !batch_needs_direct_upload(std::slice::from_ref(&cached), |_| true),
+            "all-FileId batches must never route to direct upload even when predicate returns true"
+        );
+    }
+
+    /// H8 regression: mixed `[FileId, Source]` batches route directly to upload
+    /// when a source requires headers, recover via upload fallback on URL-fetch
+    /// failure, while all-`FileId` batches never enter upload fallback.
+    #[tokio::test]
+    async fn mixed_file_id_and_source_batches_succeed_and_all_file_id_skips_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_photo = dir.path().join("page1.jpg");
+        std::fs::write(&local_photo, b"jpg-bytes").unwrap();
+
+        let cached_post = CachedPost {
+            url: "https://www.pixiv.net/artworks/42".into(),
+            caption: "cap".into(),
+            title: String::new(),
+            content: String::new(),
+            author: "artist".into(),
+            author_url: "https://www.pixiv.net/users/1".into(),
+            tags: String::new(),
+            sensitive: false,
+            media: vec![
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "AgAC-p0",
+                    "https://i.pximg.net/img-original/p0.jpg",
+                ),
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    "",
+                    "https://i.pximg.net/img-original/p1.jpg",
+                ),
+            ],
+            alias_keys: vec![],
+            pre_escaped: false,
+        };
+
+        let mut meta = default_meta("cap");
+        meta.source_url = cached_post.url.clone();
+        meta.cache_data = Some(cached_post);
+        let mixed_task = Task::SendMediaSequence {
+            meta,
+            media_batches: vec![vec![
+                photo_item("AgAC-p0", true, true),
+                photo_item(local_photo.to_str().unwrap(), false, false),
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+
+        // 1. Direct upload path (e.g. mixed [FileId, Source(pximg.net)]):
+        //    succeeds on the first send_media_group call with both file_id and attach upload.
+        let direct_sender = MockSender::ok(vec![Outcome::GroupOkTyped]);
+        let stores = TestStores::new();
+        let direct_ctx = stores.ctx(&direct_sender);
+        let outcome = send_media_sequence_with(&direct_ctx, &mixed_task, |_| true)
+            .await
+            .expect("mixed [FileId, Source] direct upload must succeed");
+        assert_eq!(direct_sender.calls(), vec!["send_media_group"]);
+        assert_eq!(direct_sender.captions(), vec!["cap"]);
+        let sent_media = direct_sender.group_media();
+        assert_eq!(sent_media.len(), 1);
+        assert_eq!(sent_media[0][0], "AgAC-p0");
+        assert!(
+            sent_media[0][1].starts_with("attach://"),
+            "source item must be multipart-uploaded: {:?}",
+            sent_media[0]
+        );
+        assert_eq!(direct_sender.group_sends()[0].2, vec![true, false]);
+        assert_eq!(outcome.message_ids, vec![100, 101]);
+        assert_eq!(outcome.sent_items.len(), 2);
+        assert_eq!(
+            outcome.sent_items[0].source_url,
+            "https://i.pximg.net/img-original/p0.jpg"
+        );
+        // Full send of a partially-cached post must preserve the FileId slot's
+        // cached HTTP source URL in LinkCache instead of wiping it to "".
+        let persisted = stores
+            .link_cache()
+            .get("pixiv:42", std::time::Duration::from_secs(3600))
+            .await
+            .expect("full send of partially-cached post should persist to link_cache");
+        assert_eq!(persisted.media.len(), 2);
+        assert_eq!(persisted.media[0].file_id, "photo-fid-100");
+        assert_eq!(
+            persisted.media[0].url,
+            "https://i.pximg.net/img-original/p0.jpg"
+        );
+        assert_eq!(persisted.media[1].file_id, "photo-fid-101");
+
+        // 2. URL-failure upload fallback path: first send fails with WEBPAGE_MEDIA_EMPTY,
+        //    upload fallback preserves FileId and uploads Source, second call succeeds.
+        let fallback_sender = MockSender::scripted(
+            vec![Outcome::GroupErr, Outcome::GroupOkTyped],
+            media_fetch_error,
+        );
+        let fallback_ctx = stores.ctx(&fallback_sender);
+        let outcome = send_media_sequence(&fallback_ctx, &mixed_task)
+            .await
+            .expect("mixed [FileId, Source] must recover via upload fallback");
+        assert_eq!(
+            fallback_sender.calls(),
+            vec!["send_media_group", "send_media_group"]
+        );
+        assert_eq!(outcome.message_ids, vec![100, 101]);
+        assert_eq!(outcome.sent_items.len(), 2);
+
+        // 3. All-FileId batch must NOT enter upload fallback on media-fetch error.
+        let all_file_id_task = Task::SendMediaSequence {
+            meta: default_meta("cap"),
+            media_batches: vec![vec![
+                photo_item("AgAC-p0", false, true),
+                photo_item("AgAC-p1", false, true),
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        let file_id_sender = MockSender::scripted(
+            vec![Outcome::GroupErr, Outcome::GroupOkTyped],
+            media_fetch_error,
+        );
+        let file_id_ctx = stores.ctx(&file_id_sender);
+        let err = send_media_sequence(&file_id_ctx, &all_file_id_task)
+            .await
+            .expect_err("all-FileId batch must fail without upload fallback");
+        assert!(matches!(err, SendError::Permanent { .. }));
+        assert_eq!(file_id_sender.calls(), vec!["send_media_group"]);
+
+        // 4. All-FileId SendAnimation also skips upload fallback on media-fetch error.
+        let anim_task = Task::SendAnimation {
+            meta: default_meta("cap"),
+            animation: MediaItemPayload::Animation {
+                media: MediaRef::FileId("CgAC-anim".into()),
+                has_spoiler: false,
+            },
+        };
+        let anim_sender = MockSender::scripted(
+            vec![Outcome::AnimationErr, Outcome::AnimationOk],
+            media_fetch_error,
+        );
+        let anim_ctx = stores.ctx(&anim_sender);
+        let err = send_animation(&anim_ctx, &anim_task)
+            .await
+            .expect_err("cached animation must fail without upload fallback");
+        assert!(matches!(err, SendError::Permanent { .. }));
+        assert_eq!(anim_sender.calls(), vec!["send_animation"]);
+    }
+
+    /// H9 + H10 end-to-end regression through `send_media_sequence_with`:
+    /// verifies (1) mixed `[Photo0, Document1, Video2]` via upload keeps
+    /// `message_ids[0]` as captioned `Photo0` while `sent_items` pairs every
+    /// item by original index, and (2) a >45 MiB multipart split that fails
+    /// retryably on sub-batch 2 retains sub-batch 1's `sent_items` across
+    /// `send_batch_via_upload` -> `advance_partial_batch` -> retry.
+    #[tokio::test]
+    async fn upload_pipeline_preserves_reordered_pairing_and_split_partial_sent_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo_path = dir.path().join("p0.jpg");
+        let video_path = dir.path().join("v2.mp4");
+        std::fs::write(&photo_path, b"jpg").unwrap();
+        std::fs::write(&video_path, b"mp4").unwrap();
+
+        let stores = TestStores::new();
+
+        // 1. Reordered [Photo0, Document1(FileId), Video2] through upload_and_record_batch.
+        let reordered_task = Task::SendMediaSequence {
+            meta: default_meta("cap"),
+            media_batches: vec![vec![
+                photo_item(photo_path.to_str().unwrap(), false, false),
+                MediaItemPayload::Document {
+                    media: MediaRef::FileId("BQAC-doc1".into()),
+                },
+                MediaItemPayload::Video {
+                    media: MediaRef::Source(video_path.to_str().unwrap().into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        let sender = MockSender::ok(vec![Outcome::GroupOkTyped, Outcome::DocumentOkTyped]);
+        let ctx = stores.ctx(&sender);
+        let outcome = send_media_sequence_with(&ctx, &reordered_task, |_| true)
+            .await
+            .expect("mixed [Photo, Document, Video] upload should succeed");
+        assert_eq!(sender.calls(), vec!["send_media_group", "send_document"]);
+        assert_eq!(sender.doc_files(), vec!["BQAC-doc1"]);
+        assert_eq!(outcome.message_ids, vec![100, 101, 102]);
+        assert_eq!(outcome.sent_items.len(), 3);
+        assert_eq!(outcome.sent_items[0].message_id, 100);
+        assert_eq!(outcome.sent_items[0].kind, CachedMediaKind::Photo);
+        assert_eq!(outcome.sent_items[0].file_id, "photo-fid-100");
+        assert!(!outcome.sent_items[0].is_document);
+
+        assert_eq!(outcome.sent_items[1].message_id, 102);
+        assert_eq!(outcome.sent_items[1].kind, CachedMediaKind::Photo);
+        assert_eq!(outcome.sent_items[1].file_id, "doc-fid-102");
+        assert!(outcome.sent_items[1].is_document);
+
+        assert_eq!(outcome.sent_items[2].message_id, 101);
+        assert_eq!(outcome.sent_items[2].kind, CachedMediaKind::Video);
+        assert_eq!(outcome.sent_items[2].file_id, "video-fid-101");
+        assert!(!outcome.sent_items[2].is_document);
+
+        // 2. Split upload (>45 MiB across two 25 MiB sparse local files):
+        //    sub-batch 1 succeeds, sub-batch 2 fails retryably, retry completes with both sent_items.
+        let big1 = dir.path().join("big1.mp4");
+        let big2 = dir.path().join("big2.mp4");
+        for path in [&big1, &big2] {
+            let f = std::fs::File::create(path).unwrap();
+            f.set_len(25 * 1024 * 1024).unwrap();
+        }
+        let split_task = Task::SendMediaSequence {
+            meta: default_meta("split cap"),
+            media_batches: vec![vec![
+                MediaItemPayload::Video {
+                    media: MediaRef::Source(big1.to_str().unwrap().into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+                MediaItemPayload::Video {
+                    media: MediaRef::Source(big2.to_str().unwrap().into()),
+                    has_spoiler: false,
+                    thumbnail: None,
+                    fallback_url: None,
+                },
+            ]],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        let split_sender =
+            MockSender::scripted(vec![Outcome::GroupOkTyped, Outcome::GroupErr], || {
+                teloxide::RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(4))
+            });
+        let split_ctx = stores.ctx(&split_sender);
+        let retry_task = match send_media_sequence_with(&split_ctx, &split_task, |_| true).await {
+            Err(SendError::Retryable { task, .. }) => *task,
+            other => panic!("expected Retryable after sub-batch 2 failure, got {other:?}"),
+        };
+        match &retry_task {
+            Task::SendMediaSequence {
+                media_batches,
+                sent_message_ids,
+                sent_items,
+                ..
+            } => {
+                assert_eq!(media_batches[0].len(), 1);
+                assert_eq!(sent_message_ids, &vec![100]);
+                assert_eq!(sent_items.len(), 1);
+                assert_eq!(sent_items[0].message_id, 100);
+                assert_eq!(sent_items[0].file_id, "video-fid-100");
+                assert_eq!(sent_items[0].kind, CachedMediaKind::Video);
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
+
+        let resume_sender = MockSender::ok(vec![Outcome::GroupOkTyped]);
+        let resume_ctx = stores.ctx(&resume_sender);
+        let resumed = send_media_sequence_with(&resume_ctx, &retry_task, |_| true)
+            .await
+            .expect("retry of second split sub-batch should succeed");
+        assert!(resume_sender.captions().is_empty());
+        assert_eq!(resumed.message_ids, vec![100, 100]);
+        assert_eq!(resumed.sent_items.len(), 2);
+        assert_eq!(resumed.sent_items[0].file_id, "video-fid-100");
+        assert_eq!(resumed.sent_items[1].file_id, "video-fid-100");
     }
 
     #[tokio::test]
@@ -2434,6 +2812,7 @@ mod tests {
         collect_file_ids(
             &[photo_msg, video_msg, anim_msg, text_only_msg],
             &batch,
+            None,
             &mut out,
         );
         assert_eq!(out.len(), 3, "mismatched/text-only message must be skipped");

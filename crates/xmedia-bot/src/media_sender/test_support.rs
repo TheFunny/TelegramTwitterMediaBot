@@ -12,10 +12,16 @@ use teloxide::types::InlineQueryResult;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     GroupOk,
+    /// Succeeds like `GroupOk`, returning one typed `Message` per input item
+    /// with sequential message ids and per-kind `file_id`s.
+    GroupOkTyped,
     GroupErr,
     AnimationOk,
     AnimationErr,
     DocumentOk,
+    /// Succeeds like `DocumentOk`, returning a typed document `Message` with a
+    /// sequential message id and `doc-fid-<id>` file id.
+    DocumentOkTyped,
     DocumentErr,
     CopyOk,
     CopyErr,
@@ -249,8 +255,15 @@ pub(crate) struct MockSender {
     copied_targets: Mutex<Vec<(i64, ForwardOptions)>>,
     /// `(chat_id, ForwardOptions, has_spoiler_flags, doc_count)` per `send_media_group`.
     group_sends: Mutex<Vec<GroupSendRecord>>,
+    /// Serialized `media` strings (`file_id`, URL, or `attach://...`) passed to
+    /// each `send_media_group` call, in order.
+    group_media: Mutex<Vec<Vec<String>>>,
     /// `(chat_id, ForwardOptions)` per `send_document`.
     doc_sends: Mutex<Vec<(i64, ForwardOptions)>>,
+    /// Serialized `InputFile` strings passed to each `send_document` call.
+    doc_files: Mutex<Vec<String>>,
+    /// Monotonic message id counter used by `GroupOkTyped` and `DocumentOkTyped`.
+    next_message_id: Mutex<i64>,
     /// Inline keyboards passed to `send_message` / `edit_message_text`.
     markups: Mutex<Vec<Option<InlineKeyboardMarkup>>>,
     answers: Mutex<Vec<Option<String>>>,
@@ -327,6 +340,67 @@ pub(crate) fn mock_message(id: i64) -> Message {
     .expect("a minimal message deserializes")
 }
 
+/// Builds a typed document `Message` with `file_id = "doc-fid-<id>"`.
+fn mock_document_message(id: i64) -> Message {
+    serde_json::from_value(serde_json::json!({
+        "message_id": id,
+        "date": 0,
+        "chat": { "id": 1, "type": "private" },
+        "document": {
+            "file_id": format!("doc-fid-{id}"),
+            "file_unique_id": format!("u-{id}"),
+        }
+    }))
+    .expect("a document message deserializes")
+}
+
+/// Builds a typed `Message` matching `item`'s media kind with deterministic
+/// `file_id` (`photo-fid-<id>`, `video-fid-<id>`, `anim-fid-<id>`, `doc-fid-<id>`).
+fn mock_typed_message_for_media(id: i64, item: &InputMedia) -> Message {
+    let payload = match item {
+        InputMedia::Photo(_) => serde_json::json!({
+            "message_id": id,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "photo": [{
+                "file_id": format!("photo-fid-{id}"),
+                "file_unique_id": format!("u-{id}"),
+                "width": 100,
+                "height": 100,
+            }]
+        }),
+        InputMedia::Video(_) => serde_json::json!({
+            "message_id": id,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "video": {
+                "file_id": format!("video-fid-{id}"),
+                "file_unique_id": format!("u-{id}"),
+                "width": 640,
+                "height": 360,
+                "duration": 5,
+                "mime_type": "video/mp4",
+            }
+        }),
+        InputMedia::Animation(_) => serde_json::json!({
+            "message_id": id,
+            "date": 0,
+            "chat": { "id": 1, "type": "private" },
+            "animation": {
+                "file_id": format!("anim-fid-{id}"),
+                "file_unique_id": format!("u-{id}"),
+                "width": 320,
+                "height": 240,
+                "duration": 2,
+                "mime_type": "video/mp4",
+            }
+        }),
+        InputMedia::Document(_) => return mock_document_message(id),
+        _ => return mock_message(id),
+    };
+    serde_json::from_value(payload).expect("a typed media message deserializes")
+}
+
 impl MockSender {
     /// The message id a successful `send_message` reports.
     pub(crate) const SENT_ID: i64 = 1;
@@ -358,7 +432,10 @@ impl MockSender {
             copied_batches: Mutex::new(Vec::new()),
             copied_targets: Mutex::new(Vec::new()),
             group_sends: Mutex::new(Vec::new()),
+            group_media: Mutex::new(Vec::new()),
             doc_sends: Mutex::new(Vec::new()),
+            doc_files: Mutex::new(Vec::new()),
+            next_message_id: Mutex::new(100),
             markups: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             edited_texts: Mutex::new(Vec::new()),
@@ -444,10 +521,28 @@ impl MockSender {
         self.group_sends.lock().clone()
     }
 
+    /// Serialized `media` strings passed to each `send_media_group` call, in order.
+    pub(crate) fn group_media(&self) -> Vec<Vec<String>> {
+        self.group_media.lock().clone()
+    }
+
     /// `(chat_id, ForwardOptions)` for each `send_document`.
     #[allow(dead_code)]
     pub(crate) fn doc_sends(&self) -> Vec<(i64, ForwardOptions)> {
         self.doc_sends.lock().clone()
+    }
+
+    /// Serialized `InputFile` strings passed to each `send_document` call, in order.
+    #[allow(dead_code)]
+    pub(crate) fn doc_files(&self) -> Vec<String> {
+        self.doc_files.lock().clone()
+    }
+
+    fn alloc_message_id(&self) -> i64 {
+        let mut next = self.next_message_id.lock();
+        let id = *next;
+        *next += 1;
+        id
     }
 
     /// Inline keyboards passed to `send_message` and `edit_message_text`.
@@ -536,6 +631,17 @@ impl MediaSender for MockSender {
             self.group_sends
                 .lock()
                 .push((chat_id.0, opts, spoilers, docs));
+            self.group_media.lock().push(
+                items
+                    .iter()
+                    .map(|item| {
+                        serde_json::to_value(item)
+                            .ok()
+                            .and_then(|v| v["media"].as_str().map(str::to_string))
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
             // Record the captions exactly as Telegram receives them (only
             // the first item of a group carries one, or the last document), so
             // tests can assert what a recipient sees.
@@ -550,6 +656,10 @@ impl MediaSender for MockSender {
                 }));
             match self.next("send_media_group") {
                 Outcome::GroupOk => Ok(Vec::new()),
+                Outcome::GroupOkTyped => Ok(items
+                    .iter()
+                    .map(|item| mock_typed_message_for_media(self.alloc_message_id(), item))
+                    .collect()),
                 Outcome::GroupErr => Err(self.error()),
                 other => panic!("unexpected outcome {other:?} for send_media_group"),
             }
@@ -592,8 +702,14 @@ impl MediaSender for MockSender {
         _reply_to: Option<MessageId>,
         opts: ForwardOptions,
         caption: Option<&'a str>,
-        _file: InputFile,
+        file: InputFile,
     ) -> BoxFuture<'a, Result<Message, RequestError>> {
+        self.doc_files.lock().push(
+            serde_json::to_value(&file)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default(),
+        );
         Box::pin(async move {
             self.doc_sends.lock().push((chat_id.0, opts));
             if let Some(caption) = caption {
@@ -601,6 +717,7 @@ impl MediaSender for MockSender {
             }
             match self.next("send_document") {
                 Outcome::DocumentOk => Ok(mock_message(MockSender::SENT_ID)),
+                Outcome::DocumentOkTyped => Ok(mock_document_message(self.alloc_message_id())),
                 Outcome::DocumentErr => Err(self.error()),
                 other => panic!("unexpected outcome {other:?} for send_document"),
             }

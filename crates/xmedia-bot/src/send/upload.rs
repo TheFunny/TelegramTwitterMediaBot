@@ -256,14 +256,14 @@ fn media_from_url(
 
 /// Either an item ready for `sendMediaGroup` / `sendAnimation` (with the
 /// multipart file bytes it contributes toward Telegram's 50 MB request limit;
-/// `0` for remote URLs), or a file that must go out via `sendDocument` (e.g. a
-/// >20:1 aspect-ratio photo).
+/// `0` for remote URLs / cached file ids), or a file that must go out via
+/// `sendDocument` (e.g. a >20:1 aspect-ratio photo or a `Document` payload).
 pub(super) enum PreparedMedia {
     GroupItem {
         media: Box<InputMedia>,
         upload_bytes: u64,
     },
-    Document(std::path::PathBuf),
+    Document(InputFile),
 }
 
 /// Byte size of a locally attached video thumbnail, if any (`0` when absent or
@@ -340,7 +340,7 @@ async fn prepare_photo_bytes(
             let path = upload.path().to_path_buf();
             Ok(Some(PreparedItem {
                 index,
-                media: PreparedMedia::Document(path),
+                media: PreparedMedia::Document(InputFile::file(path)),
                 keep_alive: Some(upload),
             }))
         }
@@ -433,21 +433,35 @@ async fn prepare_fallback_item(
 }
 
 /// Downloads / processes one media item for the upload fallback (see
-/// [`send_batch_via_upload`]). Local files are uploaded directly; oversized
-/// items fall back to their smaller URL; photos are downscaled/transcoded.
+/// [`send_batch_via_upload`]). Cached `FileId` items pass straight through
+/// (Telegram natively mixes `file_id` and `attach://` uploads inside one
+/// `sendMediaGroup`), local files are uploaded directly, oversized items fall
+/// back to their smaller URL, and photos are downscaled/transcoded.
 pub(super) async fn prepare_upload_item(
     item: MediaItemPayload,
     index: usize,
     caption: Option<&str>,
     key: &str,
 ) -> Result<PreparedItem, FallbackError> {
-    // A file id is already Telegram's copy of an uploaded file: there is no
-    // URL to re-fetch, and without this guard `item_url` presents the id as
-    // a *path*, which fails at upload time with a confusing open error
-    // instead of a classification. Re-upload cannot apply to it.
-    if matches!(item.media_ref(), MediaRef::FileId(_)) {
-        return Err(FallbackError::Permanent {
-            message: "file id reached the upload fallback".into(),
+    if let MediaRef::FileId(id) = item.media_ref() {
+        let file = InputFile::file_id(id.clone().into());
+        if matches!(item, MediaItemPayload::Document { .. }) {
+            return Ok(PreparedItem {
+                index,
+                media: PreparedMedia::Document(file),
+                keep_alive: None,
+            });
+        }
+        let upload_bytes = local_thumbnail_bytes(&item).await;
+        let media = media_from(&item, file, caption)
+            .map_err(|message| FallbackError::Permanent { message })?;
+        return Ok(PreparedItem {
+            index,
+            media: PreparedMedia::GroupItem {
+                media: Box::new(media),
+                upload_bytes,
+            },
+            keep_alive: None,
         });
     }
     let media_url = item_url(&item);
@@ -466,6 +480,13 @@ pub(super) async fn prepare_upload_item(
         if size > MAX_MEDIA_UPLOAD_BYTES {
             return Err(FallbackError::Permanent {
                 message: "local media exceeds Telegram upload limit".into(),
+            });
+        }
+        if matches!(item, MediaItemPayload::Document { .. }) {
+            return Ok(PreparedItem {
+                index,
+                media: PreparedMedia::Document(InputFile::file(path.to_path_buf())),
+                keep_alive: None,
             });
         }
         let upload_bytes = size.saturating_add(local_thumbnail_bytes(&item).await);
@@ -516,6 +537,15 @@ pub(super) async fn prepare_upload_item(
             bytes_written,
         }) => {
             let path = file.path().to_path_buf();
+            if matches!(item, MediaItemPayload::Document { .. }) {
+                return Ok(PreparedItem {
+                    index,
+                    media: PreparedMedia::Document(
+                        InputFile::file(path).file_name(format!("media.{ext}")),
+                    ),
+                    keep_alive: Some(file),
+                });
+            }
             let upload_bytes = bytes_written.saturating_add(local_thumbnail_bytes(&item).await);
             let media = media_from_streamed_file(&item, path, ext, caption)
                 .map_err(|message| FallbackError::Permanent { message })?;
@@ -557,7 +587,7 @@ pub(super) async fn send_batch_via_upload(
     batch: &[MediaItemPayload],
     caption: Option<&str>,
     task: Task,
-) -> Result<Vec<Message>, SendError> {
+) -> Result<Vec<(usize, Message)>, SendError> {
     let key = task
         .source_url()
         .map(crate::handlers::log_key)
@@ -622,31 +652,36 @@ pub(super) async fn send_batch_via_upload(
     }
 }
 
-/// Failure from [`deliver_prepared_batch`] carrying any messages (and their
-/// positions inside the batch) that already reached Telegram before the error.
+/// Failure from [`deliver_prepared_batch`] carrying any `(batch_index, message)`
+/// pairs and delivered batch positions that already reached Telegram before the
+/// error.
 #[derive(Debug)]
 struct PartialDeliveryError {
     error: RequestError,
-    sent: Vec<Message>,
+    sent: Vec<(usize, Message)>,
     sent_indices: Vec<usize>,
 }
 
 /// Removes already-delivered items from the current batch and records their
-/// message ids on `task` so a queued retry resumes with only the remaining
-/// items instead of re-sending documents/albums that already arrived.
-fn advance_partial_batch(task: &mut Task, sent: &[Message], sent_indices: &[usize]) {
+/// message ids and [`SentMediaItem`](crate::state::SentMediaItem) snapshots on
+/// `task` so a queued retry resumes with only the remaining items without
+/// re-sending documents/albums that already arrived or losing forwarding
+/// metadata for them.
+fn advance_partial_batch(task: &mut Task, sent: &[(usize, Message)], sent_indices: &[usize]) {
     if sent_indices.is_empty() {
         return;
     }
     if let Task::SendMediaSequence {
+        meta,
         media_batches,
         batch_index,
         sent_message_ids,
-        ..
+        sent_items,
     } = task
     {
-        sent_message_ids.extend(sent.iter().map(|m| m.id.0 as i64));
+        sent_message_ids.extend(sent.iter().map(|(_, m)| m.id.0 as i64));
         if let Some(batch) = media_batches.get_mut(*batch_index) {
+            super::collect_sent_items_indexed(sent, batch, meta.cache_data.as_ref(), sent_items);
             let mut idx = 0usize;
             batch.retain(|_| {
                 let keep = !sent_indices.contains(&idx);
@@ -695,17 +730,20 @@ fn partition_group_by_bytes(
 /// Sends a prepared upload batch, splitting any >20:1 document items out of
 /// `sendMediaGroup` and partitioning multipart media groups so no single
 /// request exceeds [`MAX_MEDIA_GROUP_UPLOAD_BYTES`], while keeping the caption
-/// on `sent[0]` so `edit_before_forward` targets the captioned message.
+/// on `sent[0]` so `edit_before_forward` targets the captioned message. Returns
+/// `(batch_index, Message)` pairs in delivery order so callers can map each
+/// message back to its original `batch[idx]` item even when documents and
+/// albums are interleaved.
 async fn deliver_prepared_batch(
     sender: &dyn MediaSender,
     chat_id: i64,
     reply_to: i64,
     ordered: Vec<(usize, PreparedMedia)>,
     caption: Option<&str>,
-) -> Result<Vec<Message>, PartialDeliveryError> {
+) -> Result<Vec<(usize, Message)>, PartialDeliveryError> {
     let first_is_doc = matches!(ordered.first(), Some((_, PreparedMedia::Document(_))));
     let mut group_items = Vec::new();
-    let mut doc_paths = Vec::new();
+    let mut doc_files = Vec::new();
     for (index, item) in ordered {
         match item {
             PreparedMedia::GroupItem {
@@ -714,24 +752,24 @@ async fn deliver_prepared_batch(
             } => {
                 group_items.push((index, *media, upload_bytes));
             }
-            PreparedMedia::Document(path) => doc_paths.push((index, path)),
+            PreparedMedia::Document(file) => doc_files.push((index, file)),
         }
     }
 
     let chat = ChatId(chat_id);
     let reply = Some(MessageId(reply_to as i32));
     let opts = ForwardOptions::default();
-    let mut sent = Vec::with_capacity(group_items.len() + doc_paths.len());
-    let mut sent_indices = Vec::with_capacity(group_items.len() + doc_paths.len());
-    let mut docs = doc_paths.into_iter();
+    let mut sent = Vec::with_capacity(group_items.len() + doc_files.len());
+    let mut sent_indices = Vec::with_capacity(group_items.len() + doc_files.len());
+    let mut docs = doc_files.into_iter();
 
     if first_is_doc && let Some((index, first_doc)) = docs.next() {
         match sender
-            .send_document(chat, reply, opts, caption, InputFile::file(first_doc))
+            .send_document(chat, reply, opts, caption, first_doc)
             .await
         {
             Ok(message) => {
-                sent.push(message);
+                sent.push((index, message));
                 sent_indices.push(index);
             }
             Err(error) => {
@@ -757,7 +795,7 @@ async fn deliver_prepared_batch(
             .await
         {
             Ok(messages) => {
-                sent.extend(messages);
+                sent.extend(chunk_indices.iter().copied().zip(messages));
                 sent_indices.extend(chunk_indices);
             }
             Err(error) => {
@@ -769,13 +807,13 @@ async fn deliver_prepared_batch(
             }
         }
     }
-    for (index, doc_path) in docs {
+    for (index, doc_file) in docs {
         match sender
-            .send_document(chat, reply, opts, None, InputFile::file(doc_path))
+            .send_document(chat, reply, opts, None, doc_file)
             .await
         {
             Ok(message) => {
-                sent.push(message);
+                sent.push((index, message));
                 sent_indices.push(index);
             }
             Err(error) => {
@@ -1095,12 +1133,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_id_item_is_refused_before_any_download() {
-        let item = photo_item("AgACAgIAAx", false, true);
-        match prepare_upload_item(item, 0, None, "test:1").await {
-            Err(FallbackError::Permanent { .. }) => {}
-            Err(_) => panic!("expected a permanent classification, got a different error"),
-            Ok(_) => panic!("a file id must be refused, not prepared"),
+    async fn file_id_items_pass_through_prepare_upload_item_preserving_kind_caption_and_spoiler() {
+        // Photo with spoiler + caption -> GroupItem, upload_bytes = 0, no temp file.
+        let photo = photo_item("AgACAgIAAx", true, true);
+        let prepared = prepare_upload_item(photo, 2, Some("<b>cap</b>"), "test:1")
+            .await
+            .expect("photo file_id must pass through");
+        assert_eq!(prepared.index, 2);
+        assert!(prepared.keep_alive.is_none());
+        match prepared.media {
+            PreparedMedia::GroupItem {
+                media,
+                upload_bytes,
+            } => {
+                assert_eq!(upload_bytes, 0);
+                match *media {
+                    InputMedia::Photo(p) => {
+                        assert!(p.has_spoiler);
+                        assert_eq!(p.caption.as_deref(), Some("<b>cap</b>"));
+                        assert_eq!(p.parse_mode, Some(ParseMode::Html));
+                        assert_eq!(
+                            serde_json::to_value(&p.media).unwrap().as_str(),
+                            Some("AgACAgIAAx")
+                        );
+                    }
+                    other => panic!("expected InputMedia::Photo, got {other:?}"),
+                }
+            }
+            PreparedMedia::Document(_) => panic!("expected GroupItem for Photo"),
+        }
+
+        // Video with local thumbnail -> GroupItem preserving spoiler & local thumb size.
+        let dir = tempfile::tempdir().unwrap();
+        let thumb = dir.path().join("thumb.jpg");
+        std::fs::write(&thumb, b"12345").unwrap();
+        let video = MediaItemPayload::Video {
+            media: MediaRef::FileId("BAAC-video".into()),
+            has_spoiler: true,
+            thumbnail: Some(thumb.to_string_lossy().into_owned()),
+            fallback_url: None,
+        };
+        let prepared = prepare_upload_item(video, 1, None, "test:1")
+            .await
+            .expect("video file_id must pass through");
+        assert!(prepared.keep_alive.is_none());
+        match prepared.media {
+            PreparedMedia::GroupItem {
+                media,
+                upload_bytes,
+            } => {
+                assert_eq!(upload_bytes, 5);
+                match *media {
+                    InputMedia::Video(v) => {
+                        assert!(v.has_spoiler);
+                        assert!(v.caption.is_none());
+                        assert!(v.thumbnail.is_some());
+                        assert_eq!(
+                            serde_json::to_value(&v.media).unwrap().as_str(),
+                            Some("BAAC-video")
+                        );
+                    }
+                    other => panic!("expected InputMedia::Video, got {other:?}"),
+                }
+            }
+            PreparedMedia::Document(_) => panic!("expected GroupItem for Video"),
+        }
+
+        // Animation -> GroupItem preserving caption & spoiler.
+        let anim = MediaItemPayload::Animation {
+            media: MediaRef::FileId("CgAC-anim".into()),
+            has_spoiler: true,
+        };
+        let prepared = prepare_upload_item(anim, 0, Some("gif cap"), "test:1")
+            .await
+            .expect("animation file_id must pass through");
+        assert!(prepared.keep_alive.is_none());
+        match prepared.media {
+            PreparedMedia::GroupItem {
+                media,
+                upload_bytes,
+            } => {
+                assert_eq!(upload_bytes, 0);
+                match *media {
+                    InputMedia::Animation(a) => {
+                        assert!(a.has_spoiler);
+                        assert_eq!(a.caption.as_deref(), Some("gif cap"));
+                        assert_eq!(
+                            serde_json::to_value(&a.media).unwrap().as_str(),
+                            Some("CgAC-anim")
+                        );
+                    }
+                    other => panic!("expected InputMedia::Animation, got {other:?}"),
+                }
+            }
+            PreparedMedia::Document(_) => panic!("expected GroupItem for Animation"),
+        }
+
+        // Document -> PreparedMedia::Document(file_id) so it is never illegally
+        // mixed with photo/video items in one sendMediaGroup.
+        let doc = MediaItemPayload::Document {
+            media: MediaRef::FileId("BQAC-doc".into()),
+        };
+        let prepared = prepare_upload_item(doc, 3, Some("doc cap"), "test:1")
+            .await
+            .expect("document file_id must pass through");
+        assert_eq!(prepared.index, 3);
+        assert!(prepared.keep_alive.is_none());
+        match prepared.media {
+            PreparedMedia::Document(file) => {
+                assert_eq!(
+                    serde_json::to_value(&file).unwrap().as_str(),
+                    Some("BQAC-doc")
+                );
+            }
+            PreparedMedia::GroupItem { .. } => panic!("expected PreparedMedia::Document"),
         }
     }
 
@@ -1247,7 +1393,7 @@ mod tests {
             &sender,
             1,
             2,
-            vec![(0, PreparedMedia::Document(p1.clone()))],
+            vec![(0, PreparedMedia::Document(InputFile::file(p1.clone())))],
             Some("hello cap"),
         )
         .await
@@ -1269,7 +1415,7 @@ mod tests {
             1,
             2,
             vec![
-                (0, PreparedMedia::Document(p1.clone())),
+                (0, PreparedMedia::Document(InputFile::file(p1.clone()))),
                 (
                     1,
                     PreparedMedia::GroupItem {
@@ -1292,7 +1438,7 @@ mod tests {
             &err_sender,
             1,
             2,
-            vec![(0, PreparedMedia::Document(p1.clone()))],
+            vec![(0, PreparedMedia::Document(InputFile::file(p1.clone())))],
             Some("cap"),
         )
         .await
@@ -1318,7 +1464,7 @@ mod tests {
             1,
             2,
             vec![
-                (0, PreparedMedia::Document(p1)),
+                (0, PreparedMedia::Document(InputFile::file(p1))),
                 (
                     1,
                     PreparedMedia::GroupItem {
@@ -1544,7 +1690,7 @@ mod tests {
                         upload_bytes: 3,
                     },
                 ),
-                (1, PreparedMedia::Document(d1.clone())),
+                (1, PreparedMedia::Document(InputFile::file(d1.clone()))),
             ],
             Some("cap"),
         )
@@ -1580,7 +1726,7 @@ mod tests {
                         upload_bytes: 3,
                     },
                 ),
-                (1, PreparedMedia::Document(d1.clone())),
+                (1, PreparedMedia::Document(InputFile::file(d1.clone()))),
             ],
             Some("cap"),
         )
@@ -1595,8 +1741,8 @@ mod tests {
             1,
             2,
             vec![
-                (0, PreparedMedia::Document(d1)),
-                (1, PreparedMedia::Document(d2)),
+                (0, PreparedMedia::Document(InputFile::file(d1))),
+                (1, PreparedMedia::Document(InputFile::file(d2))),
             ],
             Some("doc cap"),
         )
@@ -1634,5 +1780,286 @@ mod tests {
             }
             other => panic!("expected SendMediaSequence, got {other:?}"),
         }
+    }
+
+    /// H9 regression: `deliver_prepared_batch` sends groups before trailing
+    /// documents (reordering `[Photo0, TallDoc1, Video2]` and
+    /// `[TallDoc0, TallDoc1, Photo2]`), yet indexed collection must pair every
+    /// delivered message with its original `batch[idx]` item while keeping the
+    /// captioned message at `forward_message_ids[0]`.
+    #[tokio::test]
+    async fn reordered_document_and_group_batches_preserve_item_pairing() {
+        use crate::link_cache::CachedMediaKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("p0.jpg");
+        let d1 = dir.path().join("tall1.png");
+        let v2 = dir.path().join("v2.mp4");
+        let d0 = dir.path().join("tall0.png");
+        let p2 = dir.path().join("p2.jpg");
+        for path in [&p0, &d1, &v2, &d0, &p2] {
+            std::fs::write(path, b"bytes").unwrap();
+        }
+
+        // Case 1: [Photo0, TallDoc1, Video2]
+        // Delivery order: group [Photo0 (id=100), Video2 (id=101)], then doc TallDoc1 (id=102).
+        let batch1 = vec![
+            MediaItemPayload::Photo {
+                media: MediaRef::Source("https://cdn/photo0.jpg".into()),
+                has_spoiler: false,
+                fallback_url: Some("https://cdn/photo0_small.jpg".into()),
+            },
+            MediaItemPayload::Photo {
+                media: MediaRef::Source("https://cdn/tall1.png".into()),
+                has_spoiler: false,
+                fallback_url: None,
+            },
+            MediaItemPayload::Video {
+                media: MediaRef::Source("https://cdn/video2.mp4".into()),
+                has_spoiler: false,
+                thumbnail: Some("https://cdn/video2_thumb.jpg".into()),
+                fallback_url: None,
+            },
+        ];
+        let ordered1 = vec![
+            (
+                0,
+                PreparedMedia::GroupItem {
+                    media: Box::new(
+                        media_from(&batch1[0], InputFile::file(p0.clone()), Some("cap")).unwrap(),
+                    ),
+                    upload_bytes: 5,
+                },
+            ),
+            (1, PreparedMedia::Document(InputFile::file(d1.clone()))),
+            (
+                2,
+                PreparedMedia::GroupItem {
+                    media: Box::new(
+                        media_from(&batch1[2], InputFile::file(v2.clone()), None).unwrap(),
+                    ),
+                    upload_bytes: 5,
+                },
+            ),
+        ];
+        let sender1 = MockSender::ok(vec![Outcome::GroupOkTyped, Outcome::DocumentOkTyped]);
+        let delivered1 = deliver_prepared_batch(&sender1, 1, 2, ordered1, Some("cap"))
+            .await
+            .unwrap();
+        assert_eq!(sender1.calls(), vec!["send_media_group", "send_document"]);
+        // Delivery order keeps the captioned Photo0 first (`id = 100`).
+        let delivered_indices1: Vec<usize> = delivered1.iter().map(|(i, _)| *i).collect();
+        let forward_ids1: Vec<i64> = delivered1.iter().map(|(_, m)| m.id.0 as i64).collect();
+        assert_eq!(delivered_indices1, vec![0, 2, 1]);
+        assert_eq!(forward_ids1, vec![100, 101, 102]);
+
+        let mut cached1 = Vec::new();
+        super::super::collect_file_ids_indexed(&delivered1, &batch1, None, &mut cached1);
+        assert_eq!(
+            cached1.len(),
+            2,
+            "TallDoc1 delivered as Document has no photo file_id and must not steal Video2"
+        );
+        assert_eq!(cached1[0].kind, CachedMediaKind::Photo);
+        assert_eq!(cached1[0].file_id, "photo-fid-100");
+        assert_eq!(cached1[0].url, "https://cdn/photo0.jpg");
+        assert_eq!(cached1[1].kind, CachedMediaKind::Video);
+        assert_eq!(cached1[1].file_id, "video-fid-101");
+        assert_eq!(cached1[1].url, "https://cdn/video2.mp4");
+        assert_eq!(
+            cached1[1].thumbnail_url.as_deref(),
+            Some("https://cdn/video2_thumb.jpg")
+        );
+
+        let mut sent_items1 = Vec::new();
+        super::super::collect_sent_items_indexed(&delivered1, &batch1, None, &mut sent_items1);
+        assert_eq!(sent_items1.len(), 3);
+        assert_eq!(sent_items1[0].message_id, 100);
+        assert_eq!(sent_items1[0].kind, CachedMediaKind::Photo);
+        assert_eq!(sent_items1[0].file_id, "photo-fid-100");
+        assert_eq!(sent_items1[0].source_url, "https://cdn/photo0.jpg");
+        assert!(!sent_items1[0].is_document);
+
+        assert_eq!(sent_items1[1].message_id, 102);
+        assert_eq!(sent_items1[1].kind, CachedMediaKind::Photo);
+        assert_eq!(sent_items1[1].file_id, "doc-fid-102");
+        assert_eq!(sent_items1[1].source_url, "https://cdn/tall1.png");
+        assert!(sent_items1[1].is_document);
+
+        assert_eq!(sent_items1[2].message_id, 101);
+        assert_eq!(sent_items1[2].kind, CachedMediaKind::Video);
+        assert_eq!(sent_items1[2].file_id, "video-fid-101");
+        assert_eq!(sent_items1[2].source_url, "https://cdn/video2.mp4");
+        assert!(!sent_items1[2].is_document);
+
+        // Case 2: [TallDoc0, TallDoc1, Photo2]
+        // Delivery order: leading doc TallDoc0 (id=100, captioned), group [Photo2 (id=101)],
+        // trailing doc TallDoc1 (id=102).
+        let batch2 = vec![
+            photo_item("https://cdn/tall0.png", false, false),
+            photo_item("https://cdn/tall1.png", false, false),
+            photo_item("https://cdn/photo2.jpg", false, false),
+        ];
+        let ordered2 = vec![
+            (0, PreparedMedia::Document(InputFile::file(d0))),
+            (1, PreparedMedia::Document(InputFile::file(d1))),
+            (
+                2,
+                PreparedMedia::GroupItem {
+                    media: Box::new(media_from(&batch2[2], InputFile::file(p2), None).unwrap()),
+                    upload_bytes: 5,
+                },
+            ),
+        ];
+        let sender2 = MockSender::ok(vec![
+            Outcome::DocumentOkTyped,
+            Outcome::GroupOkTyped,
+            Outcome::DocumentOkTyped,
+        ]);
+        let delivered2 = deliver_prepared_batch(&sender2, 1, 2, ordered2, Some("cap"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sender2.calls(),
+            vec!["send_document", "send_media_group", "send_document"]
+        );
+        assert_eq!(sender2.captions(), vec!["cap"]);
+        let delivered_indices2: Vec<usize> = delivered2.iter().map(|(i, _)| *i).collect();
+        let forward_ids2: Vec<i64> = delivered2.iter().map(|(_, m)| m.id.0 as i64).collect();
+        assert_eq!(delivered_indices2, vec![0, 2, 1]);
+        assert_eq!(forward_ids2, vec![100, 101, 102]);
+
+        let mut cached2 = Vec::new();
+        super::super::collect_file_ids_indexed(&delivered2, &batch2, None, &mut cached2);
+        assert_eq!(cached2.len(), 1);
+        assert_eq!(cached2[0].kind, CachedMediaKind::Photo);
+        assert_eq!(cached2[0].file_id, "photo-fid-101");
+        assert_eq!(cached2[0].url, "https://cdn/photo2.jpg");
+
+        let mut sent_items2 = Vec::new();
+        super::super::collect_sent_items_indexed(&delivered2, &batch2, None, &mut sent_items2);
+        assert_eq!(sent_items2.len(), 3);
+        assert_eq!(sent_items2[0].message_id, 100);
+        assert_eq!(sent_items2[0].file_id, "doc-fid-100");
+        assert_eq!(sent_items2[0].source_url, "https://cdn/tall0.png");
+        assert!(sent_items2[0].is_document);
+
+        assert_eq!(sent_items2[1].message_id, 102);
+        assert_eq!(sent_items2[1].file_id, "doc-fid-102");
+        assert_eq!(sent_items2[1].source_url, "https://cdn/tall1.png");
+        assert!(sent_items2[1].is_document);
+
+        assert_eq!(sent_items2[2].message_id, 101);
+        assert_eq!(sent_items2[2].file_id, "photo-fid-101");
+        assert_eq!(sent_items2[2].source_url, "https://cdn/photo2.jpg");
+        assert!(!sent_items2[2].is_document);
+    }
+
+    /// H10 regression: when a split upload batch succeeds on sub-batch 1 and
+    /// fails retryably on sub-batch 2, `advance_partial_batch` retains
+    /// sub-batch 1's `sent_items` so the subsequent retry completes with all
+    /// items' forwarding metadata intact.
+    #[tokio::test]
+    async fn split_batch_partial_failure_retains_sent_items_across_retry() {
+        use crate::ctx::test_support::TestStores;
+        use crate::link_cache::CachedMediaKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        const PHOTO_BYTES: u64 = 8_500_000;
+        let ordered: Vec<_> = (0..7)
+            .map(|i| {
+                let path = dir.path().join(format!("p{i}.jpg"));
+                std::fs::write(&path, b"jpg").unwrap();
+                let media = media_from(
+                    &photo_item(&format!("https://i.pximg.net/p{i}.jpg"), false, false),
+                    InputFile::file(path),
+                    (i == 0).then_some("pixiv cap"),
+                )
+                .unwrap();
+                (
+                    i,
+                    PreparedMedia::GroupItem {
+                        media: Box::new(media),
+                        upload_bytes: PHOTO_BYTES,
+                    },
+                )
+            })
+            .collect();
+
+        let partial_sender =
+            MockSender::scripted(vec![Outcome::GroupOkTyped, Outcome::GroupErr], || {
+                teloxide::RequestError::RetryAfter(teloxide::types::Seconds::from_seconds(5))
+            });
+        let partial = deliver_prepared_batch(&partial_sender, 1, 2, ordered, Some("pixiv cap"))
+            .await
+            .expect_err("second sub-group fails");
+        assert_eq!(partial.sent_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(partial.sent.len(), 5);
+
+        let mut meta = default_meta("pixiv cap");
+        meta.source_url = "https://www.pixiv.net/artworks/153106624".into();
+        let mut task = Task::SendMediaSequence {
+            meta,
+            media_batches: vec![
+                (0..7)
+                    .map(|i| photo_item(&format!("https://i.pximg.net/p{i}.jpg"), false, false))
+                    .collect(),
+            ],
+            batch_index: 0,
+            sent_message_ids: vec![],
+            sent_items: vec![],
+        };
+        advance_partial_batch(&mut task, &partial.sent, &partial.sent_indices);
+
+        match &task {
+            Task::SendMediaSequence {
+                media_batches,
+                batch_index,
+                sent_message_ids,
+                sent_items,
+                ..
+            } => {
+                assert_eq!(*batch_index, 0);
+                assert_eq!(sent_message_ids, &vec![100, 101, 102, 103, 104]);
+                assert_eq!(sent_items.len(), 5);
+                for (i, item) in sent_items.iter().enumerate() {
+                    assert_eq!(item.message_id, 100 + i as i64);
+                    assert_eq!(item.kind, CachedMediaKind::Photo);
+                    assert_eq!(item.file_id, format!("photo-fid-{}", 100 + i));
+                    assert_eq!(item.source_url, format!("https://i.pximg.net/p{i}.jpg"));
+                    assert!(!item.is_document);
+                }
+                assert_eq!(media_batches[0].len(), 2);
+            }
+            other => panic!("expected SendMediaSequence, got {other:?}"),
+        }
+
+        // Resuming the remaining 2 items appends them onto the retained 5.
+        let retry_sender = MockSender::ok(vec![Outcome::GroupOkTyped]);
+        let stores = TestStores::new();
+        let retry_ctx = stores.ctx(&retry_sender);
+        let outcome = super::super::send_media_sequence_with(&retry_ctx, &task, |_| false)
+            .await
+            .expect("retry of remaining sub-batch should succeed");
+        assert!(retry_sender.captions().is_empty());
+        assert_eq!(outcome.message_ids, vec![100, 101, 102, 103, 104, 100, 101]);
+        assert_eq!(outcome.sent_items.len(), 7);
+        let urls: Vec<&str> = outcome
+            .sent_items
+            .iter()
+            .map(|s| s.source_url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://i.pximg.net/p0.jpg",
+                "https://i.pximg.net/p1.jpg",
+                "https://i.pximg.net/p2.jpg",
+                "https://i.pximg.net/p3.jpg",
+                "https://i.pximg.net/p4.jpg",
+                "https://i.pximg.net/p5.jpg",
+                "https://i.pximg.net/p6.jpg",
+            ]
+        );
     }
 }
