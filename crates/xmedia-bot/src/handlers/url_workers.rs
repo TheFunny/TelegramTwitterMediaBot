@@ -30,12 +30,13 @@ pub(crate) struct UrlJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnqueueError {
     NotStarted,
+    Full,
     Stopped,
 }
 
 /// Worker count draining URL jobs; keeps the 8-permit concurrency cap while
 /// bounding how many jobs can be queued at all.
-const URL_WORKERS: usize = 8;
+pub(super) const URL_WORKERS: usize = 8;
 /// Bounded queue capacity for pending URL jobs.
 const URL_QUEUE_CAPACITY: usize = 256;
 
@@ -77,11 +78,28 @@ impl UrlWorkerPool {
         F: Fn(UrlJob) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.start_inner(URL_QUEUE_CAPACITY, handler).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_capacity<F, Fut>(&self, capacity: usize, handler: F)
+    where
+        F: Fn(UrlJob) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.start_inner(capacity, handler).await;
+    }
+
+    async fn start_inner<F, Fut>(&self, capacity: usize, handler: F)
+    where
+        F: Fn(UrlJob) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         if self.tx.lock().is_some() {
             return;
         }
         self.stop.store(false, Ordering::Release);
-        let (tx, rx) = tokio::sync::mpsc::channel::<UrlJob>(URL_QUEUE_CAPACITY);
+        let (tx, rx) = tokio::sync::mpsc::channel::<UrlJob>(capacity);
         *self.tx.lock() = Some(tx);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let handler = Arc::new(handler);
@@ -124,14 +142,18 @@ impl UrlWorkerPool {
         *self.handles.lock() = Some(handles);
     }
 
-    /// Enqueues a URL job onto the bounded channel.
-    pub(crate) async fn enqueue(&self, job: UrlJob) -> Result<(), EnqueueError> {
-        // Clone out of the lock: the parking_lot guard is !Send and must not
-        // be held across the await below.
+    /// Enqueues a URL job onto the bounded channel without blocking the
+    /// dispatcher task. Returns [`EnqueueError::Full`] immediately when the
+    /// queue is at capacity so callers can reply with backpressure instead of
+    /// stalling other chats.
+    pub(crate) fn enqueue(&self, job: UrlJob) -> Result<(), EnqueueError> {
         let Some(tx) = self.tx.lock().clone() else {
             return Err(EnqueueError::NotStarted);
         };
-        tx.send(job).await.map_err(|_| EnqueueError::Stopped)
+        tx.try_send(job).map_err(|err| match err {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => EnqueueError::Full,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => EnqueueError::Stopped,
+        })
     }
 
     /// `(running, queued_jobs)` for `/status` and `/health`.
@@ -186,7 +208,7 @@ mod tests {
         let pool = UrlWorkerPool::new();
         assert_eq!(pool.status(), (false, 0));
         assert_eq!(
-            pool.enqueue(sample_job("before-start")).await,
+            pool.enqueue(sample_job("before-start")),
             Err(EnqueueError::NotStarted)
         );
 
@@ -211,9 +233,9 @@ mod tests {
         }
         assert!(pool.status().0);
 
-        pool.enqueue(sample_job("panic")).await.unwrap();
-        pool.enqueue(sample_job("ok-1")).await.unwrap();
-        pool.enqueue(sample_job("ok-2")).await.unwrap();
+        pool.enqueue(sample_job("panic")).unwrap();
+        pool.enqueue(sample_job("ok-1")).unwrap();
+        pool.enqueue(sample_job("ok-2")).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
             .await
             .expect("workers must recover from panic and finish remaining jobs");
@@ -235,7 +257,7 @@ mod tests {
             .await;
         }
         assert!(pool.status().0);
-        pool.enqueue(sample_job("after-restart")).await.unwrap();
+        pool.enqueue(sample_job("after-restart")).unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             restarted_notify.notified(),
@@ -284,15 +306,13 @@ mod tests {
         // Fill all URL_WORKERS slots concurrently, then enqueue 2 extra jobs to
         // verify `status().1` reports pending queued items.
         for i in 0..URL_WORKERS {
-            pool.enqueue(sample_job(&format!("busy-{i}")))
-                .await
-                .unwrap();
+            pool.enqueue(sample_job(&format!("busy-{i}"))).unwrap();
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), all_busy.notified())
             .await
             .expect("all workers must run concurrently");
-        pool.enqueue(sample_job("queued-1")).await.unwrap();
-        pool.enqueue(sample_job("queued-2")).await.unwrap();
+        pool.enqueue(sample_job("queued-1")).unwrap();
+        pool.enqueue(sample_job("queued-2")).unwrap();
         assert_eq!(pool.status(), (true, 2));
 
         // Calling stop() must wait for in-flight jobs to finish before returning.
@@ -321,5 +341,47 @@ mod tests {
         // Idempotent second stop.
         pool.stop().await;
         assert_eq!(pool.status(), (false, 0));
+    }
+
+    #[tokio::test]
+    async fn enqueue_returns_full_without_blocking_when_queue_is_at_capacity() {
+        let pool = UrlWorkerPool::new();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        pool.start_with_capacity(2, move |_job| {
+            let entered_tx = entered_tx.clone();
+            let mut release_rx = release_rx.clone();
+            async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.wait_for(|&done| done).await;
+            }
+        })
+        .await;
+
+        // Occupy every worker one at a time so each dequeues its job before
+        // we fill the bounded 2-slot buffer.
+        for i in 0..URL_WORKERS {
+            pool.enqueue(sample_job(&format!("busy-{i}"))).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("worker must dequeue job")
+                .unwrap();
+        }
+
+        assert_eq!(pool.enqueue(sample_job("queued-1")), Ok(()));
+        assert_eq!(pool.enqueue(sample_job("queued-2")), Ok(()));
+        assert_eq!(pool.status(), (true, 2));
+        // Next enqueue must fail immediately with Full instead of blocking.
+        assert_eq!(
+            pool.enqueue(sample_job("overflow")),
+            Err(EnqueueError::Full)
+        );
+
+        let _ = release_tx.send(true);
+        pool.stop().await;
+        assert_eq!(
+            pool.enqueue(sample_job("after-stop")),
+            Err(EnqueueError::NotStarted)
+        );
     }
 }

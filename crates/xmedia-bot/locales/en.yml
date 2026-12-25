@@ -69,6 +69,7 @@ common:
   group_admin_verify_failed: "Could not verify your group administrator status."
   not_authorized: "Not authorized."
   rate_limited: "Too many requests — please wait a few seconds and try again."
+  queue_busy: "The bot is busy right now — please try again in a moment."
 
 hints:
   group_link_only: "Links are handled in private chat only — send me this link there, or use inline mode here."

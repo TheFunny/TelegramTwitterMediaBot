@@ -6,6 +6,10 @@ use super::page_select::{PageSelection, extract_following_selection, strip_url_p
 use std::collections::HashSet;
 use teloxide::types::{Message, MessageEntityKind};
 
+/// Maximum number of unique supported URL jobs extracted from a single message
+/// so one entity-packed message cannot flood the shared URL worker pool.
+pub(super) const MAX_URLS_PER_MESSAGE: usize = 10;
+
 /// One extracted supported link paired with its normalized cache key and
 /// optional `#p...` page selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +99,9 @@ fn dedupe_supported_urls(
                 cache_key,
                 pages,
             });
+            if out.len() >= MAX_URLS_PER_MESSAGE {
+                break;
+            }
         }
     }
     out
@@ -279,5 +286,46 @@ mod tests {
             .build();
         assert!(!has_supported_url(&unsupported));
         assert!(extract_supported_urls(&unsupported).is_empty());
+    }
+
+    #[test]
+    fn extract_supported_urls_enforces_per_message_cap_after_dedupe() {
+        use crate::ctx::test_support::MessageBuilder;
+
+        // Build a message containing an unsupported URL, a duplicate, and
+        // MAX_URLS_PER_MESSAGE + 5 distinct supported links (including `#p...`
+        // slices of the same post).
+        let mut parts: Vec<String> = vec![
+            "https://example.com/ignored".to_string(),
+            "https://x.com/u/status/1".to_string(),
+            "https://fxtwitter.com/u/status/1".to_string(),
+        ];
+        for p in 1..=(MAX_URLS_PER_MESSAGE + 4) {
+            parts.push(format!("https://www.pixiv.net/artworks/42#p{p}"));
+        }
+        let text = parts.join(" ");
+        let mut builder = MessageBuilder::private(1, &text);
+        let mut utf16_offset = 0usize;
+        for (i, part) in parts.iter().enumerate() {
+            let len = part.encode_utf16().count();
+            builder = builder.url_entity(utf16_offset, len);
+            utf16_offset += len;
+            if i + 1 < parts.len() {
+                utf16_offset += 1; // single ASCII space
+            }
+        }
+        let msg = builder.build();
+        let extracted = extract_supported_urls(&msg);
+        assert_eq!(extracted.len(), MAX_URLS_PER_MESSAGE);
+        // Unsupported URL and duplicate `fxtwitter` collapsed before the cap,
+        // so the first item is `twitter:1` followed by `#p1`..`#p9`.
+        assert_eq!(extracted[0].cache_key, "twitter:1");
+        assert_eq!(extracted[0].pages, None);
+        assert_eq!(extracted[1].cache_key, "pixiv:42");
+        assert_eq!(extracted[1].pages, PageSelection::parse("#p1"));
+        assert_eq!(
+            extracted[MAX_URLS_PER_MESSAGE - 1].pages,
+            PageSelection::parse(&format!("#p{}", MAX_URLS_PER_MESSAGE - 1))
+        );
     }
 }

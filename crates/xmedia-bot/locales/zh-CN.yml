@@ -68,6 +68,7 @@ common:
   group_admin_verify_failed: "无法验证你的群组管理员身份。"
   not_authorized: "无权限使用。"
   rate_limited: "请求过于频繁，请稍等几秒后再试。"
+  queue_busy: "机器人当前较忙，请稍后再试。"
 
 hints:
   group_link_only: "直发链接仅支持在私聊中处理——请私聊发送链接，或在群内使用内联模式。"

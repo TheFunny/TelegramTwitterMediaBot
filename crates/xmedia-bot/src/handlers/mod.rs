@@ -58,6 +58,35 @@ fn bot_username() -> &'static str {
     BOT_USERNAME.get().map(String::as_str).unwrap_or("")
 }
 
+/// True when `post` has a non-empty Telegram `file_id` for every media item
+/// that this request will send (all items when `pages` is `None`, or every
+/// resolved index when a `#p...` selection is present). Degraded entries (empty
+/// `file_id`) still download/re-encode/upload and must therefore count against
+/// the per-user fetch rate limit.
+fn cached_has_usable_file_ids(
+    post: &crate::link_cache::CachedPost,
+    pages: Option<&page_select::PageSelection>,
+) -> bool {
+    if post.media.is_empty() {
+        return false;
+    }
+    match pages {
+        Some(sel) => {
+            let indices = sel.resolve(post.media.len());
+            !indices.is_empty()
+                && indices.iter().all(|&i| {
+                    post.media
+                        .get(i)
+                        .is_some_and(crate::link_cache::CachedMedia::has_file_id)
+                })
+        }
+        None => post
+            .media
+            .iter()
+            .all(crate::link_cache::CachedMedia::has_file_id),
+    }
+}
+
 /// Non-admin per-user fetch throttle: consumes one fetch permit and replies
 /// when exhausted. Returns `false` if throttled.
 pub(crate) async fn check_user_fetch_limit(
@@ -398,13 +427,22 @@ pub(crate) async fn handle_message(
         }
         let chat_id = message.chat.id.0;
         let reply_to_message_id = message.id.0 as i64;
+        let single_url_message = urls.len() == 1;
         let mut resolved_locale = None;
         for extracted in urls {
             let url = extracted.url;
             let key = extracted.cache_key;
             let pages = extracted.pages;
             let cached = ctx.link_cache.get(&key, ctx.config.link_cache_ttl).await;
-            if cached.is_none() {
+            // Only a single non-degraded full cache hit in a message skips the
+            // per-user fetch throttle. Degraded cache hits still download/upload,
+            // and multi-link or `#p...` slice bursts must not bypass throttling.
+            let bypass_rate_limit = single_url_message
+                && pages.is_none()
+                && cached
+                    .as_ref()
+                    .is_some_and(|post| cached_has_usable_file_ids(post, pages.as_ref()));
+            if !bypass_rate_limit {
                 let locale = match resolved_locale {
                     Some(locale) => locale,
                     None => {
@@ -426,8 +464,23 @@ pub(crate) async fn handle_message(
                 pages,
                 user_lang: user_lang.map(str::to_string),
             };
-            match ctx.url_workers.enqueue(job).await {
+            match ctx.url_workers.enqueue(job) {
                 Ok(()) => {}
+                Err(EnqueueError::Full) => {
+                    log::warn!("url worker queue full; applying backpressure chat={chat_id}");
+                    let locale = match resolved_locale {
+                        Some(locale) => locale,
+                        None => resolve_locale(ctx, chat_id, user_lang).await,
+                    };
+                    let _ = reply(
+                        ctx.sender,
+                        chat_id,
+                        message.id,
+                        crate::tr!(locale, "common.queue_busy"),
+                    )
+                    .await;
+                    break;
+                }
                 Err(EnqueueError::NotStarted) => {
                     log::warn!("url workers not started; dropping link");
                     break;
@@ -828,6 +881,203 @@ mod tests {
         handle_message(&ctx, unsupported).await.unwrap();
         assert_eq!(received.lock().len(), 23);
 
+        ctx.url_workers.stop().await;
+    }
+
+    #[test]
+    fn cached_has_usable_file_ids_detects_degraded_and_partial_entries() {
+        use crate::ctx::test_support::cached_photo;
+        use crate::link_cache::{CachedMedia, CachedMediaKind};
+
+        let mut post = cached_photo();
+        assert!(cached_has_usable_file_ids(&post, None));
+
+        // Fully degraded entry (empty file_id) is not usable without rate limiting.
+        post.media[0].file_id.clear();
+        assert!(!cached_has_usable_file_ids(&post, None));
+
+        // Partial entry: page 1 has file_id, page 2 is degraded.
+        post.media = vec![
+            CachedMedia::new(
+                CachedMediaKind::Photo,
+                "file-1",
+                "https://example.com/1.jpg",
+            ),
+            CachedMedia::new(CachedMediaKind::Photo, "", "https://example.com/2.jpg"),
+        ];
+        assert!(!cached_has_usable_file_ids(&post, None));
+        assert!(cached_has_usable_file_ids(
+            &post,
+            page_select::PageSelection::parse("#p1").as_ref()
+        ));
+        assert!(!cached_has_usable_file_ids(
+            &post,
+            page_select::PageSelection::parse("#p2").as_ref()
+        ));
+        assert!(!cached_has_usable_file_ids(
+            &post,
+            page_select::PageSelection::parse("#p1-2").as_ref()
+        ));
+        assert!(!cached_has_usable_file_ids(
+            &post,
+            page_select::PageSelection::parse("#p9").as_ref()
+        ));
+
+        post.media.clear();
+        assert!(!cached_has_usable_file_ids(&post, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn degraded_cache_and_page_slice_bursts_are_rate_limited() {
+        use crate::ctx::test_support::cached_photo;
+        use crate::link_cache::{CachedMedia, CachedMediaKind};
+
+        let sender = MockSender::ok(vec![Outcome::MessageOk, Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        ctx.url_workers
+            .start_with(move |job| {
+                let done_tx = done_tx.clone();
+                async move {
+                    let _ = done_tx.send(job.cache_key);
+                }
+            })
+            .await;
+
+        // 1. Degraded cache hit (empty file_id) must NOT bypass rate limit.
+        let mut degraded = cached_photo();
+        degraded.media[0].file_id.clear();
+        stores.link_cache().put("twitter:10", &degraded).await;
+
+        for i in 1..=10 {
+            let msg = MessageBuilder::private(700, "https://x.com/u/status/1")
+                .id(i)
+                .user(700)
+                .url_entity(0, 24)
+                .build();
+            handle_message(&ctx, msg).await.unwrap();
+            assert_eq!(done_rx.recv().await.as_deref(), Some("twitter:1"));
+        }
+        let degraded_msg = MessageBuilder::private(700, "https://x.com/u/status/10")
+            .id(11)
+            .user(700)
+            .url_entity(0, 25)
+            .build();
+        handle_message(&ctx, degraded_msg).await.unwrap();
+        assert!(
+            done_rx.try_recv().is_err(),
+            "degraded hit must be throttled"
+        );
+        assert_eq!(sender.messages().len(), 1);
+        assert!(sender.messages()[0].contains("Too many requests"));
+
+        // 2. A message with 10 `#p...` slices of a fully-cached post must consume
+        //    the user's fetch burst so subsequent slices cannot bypass throttling.
+        let mut multi_page = cached_photo();
+        multi_page.url = "https://www.pixiv.net/artworks/42".into();
+        multi_page.media = (1..=12)
+            .map(|p| {
+                CachedMedia::new(
+                    CachedMediaKind::Photo,
+                    format!("file-{p}"),
+                    format!("https://i.pximg.net/img-original/{p}.jpg"),
+                )
+            })
+            .collect();
+        stores.link_cache().put("pixiv:42", &multi_page).await;
+
+        let slices: Vec<String> = (1..=10)
+            .map(|p| format!("https://www.pixiv.net/artworks/42#p{p}"))
+            .collect();
+        let text = slices.join(" ");
+        let mut builder = MessageBuilder::private(701, &text).id(20).user(701);
+        let mut offset = 0usize;
+        for (idx, slice) in slices.iter().enumerate() {
+            let len = slice.encode_utf16().count();
+            builder = builder.url_entity(offset, len);
+            offset += len;
+            if idx + 1 < slices.len() {
+                offset += 1;
+            }
+        }
+        handle_message(&ctx, builder.build()).await.unwrap();
+        for _ in 0..10 {
+            assert_eq!(done_rx.recv().await.as_deref(), Some("pixiv:42"));
+        }
+        assert_eq!(sender.messages().len(), 1);
+
+        // Next `#p11` slice for user 701 must be rate-limited immediately.
+        let overflow_slice = "https://www.pixiv.net/artworks/42#p11";
+        let overflow_msg = MessageBuilder::private(701, overflow_slice)
+            .id(21)
+            .user(701)
+            .url_entity(0, overflow_slice.encode_utf16().count())
+            .build();
+        handle_message(&ctx, overflow_msg).await.unwrap();
+        assert!(done_rx.try_recv().is_err());
+        assert_eq!(sender.messages().len(), 2);
+        assert!(sender.messages()[1].contains("Too many requests"));
+
+        ctx.url_workers.stop().await;
+    }
+
+    #[tokio::test]
+    async fn full_url_worker_queue_replies_busy_without_blocking() {
+        let sender = MockSender::ok(vec![Outcome::MessageOk]);
+        let stores = TestStores::new();
+        let ctx = stores.ctx(&sender);
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        ctx.url_workers
+            .start_with_capacity(1, move |_job| {
+                let entered_tx = entered_tx.clone();
+                let mut release_rx = release_rx.clone();
+                async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.wait_for(|&done| done).await;
+                }
+            })
+            .await;
+
+        let dummy_job = |n: usize| UrlJob {
+            chat_id: 1,
+            reply_to_message_id: n as i64,
+            url: format!("https://x.com/u/status/{n}"),
+            cache_key: format!("twitter:{n}"),
+            cached: None,
+            pages: None,
+            user_lang: None,
+        };
+        for i in 0..url_workers::URL_WORKERS {
+            ctx.url_workers.enqueue(dummy_job(i)).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("worker must dequeue job")
+                .unwrap();
+        }
+        // Fill the single queued buffer slot.
+        ctx.url_workers.enqueue(dummy_job(99)).unwrap();
+        assert_eq!(ctx.url_workers.status(), (true, 1));
+
+        // Incoming private message must fail fast with a busy reply instead of blocking.
+        let msg = MessageBuilder::private(800, "https://x.com/u/status/123")
+            .id(1)
+            .user(800)
+            .url_entity(0, 26)
+            .build();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle_message(&ctx, msg))
+            .await
+            .expect("handle_message must not block when the URL queue is full")
+            .unwrap();
+        assert_eq!(
+            sender.messages(),
+            vec![crate::tr!(Locale::En, "common.queue_busy")]
+        );
+
+        let _ = release_tx.send(true);
         ctx.url_workers.stop().await;
     }
 }

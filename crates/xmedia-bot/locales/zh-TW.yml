@@ -68,6 +68,7 @@ common:
   group_admin_verify_failed: "無法驗證您的群組管理員身分。"
   not_authorized: "無權限使用。"
   rate_limited: "請求過於頻繁，請稍候幾秒後再試。"
+  queue_busy: "機器人目前較忙，請稍後再試。"
 
 hints:
   group_link_only: "直接貼連結僅支援在私訊中處理——請私訊傳送連結，或在群組內使用行內模式。"
