@@ -53,7 +53,7 @@ jobs:
           fi
           echo "value=${ver}" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: git-cliff
       - name: Bump workspace version and refresh Cargo.lock
@@ -102,7 +102,7 @@ jobs:
             echo "EOF_RELEASE_NOTES"
           } >> "$GITHUB_OUTPUT"
       - name: Open release PR
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           branch: release/v${{ steps.version.outputs.value }}
           delete-branch: true
