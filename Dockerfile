@@ -4,7 +4,7 @@
 # Pinning the exact version prevents an upstream Rust upgrade from keeping the
 # Dockerfile hash unchanged (which would otherwise exact-hit a stale CI Cargo
 # cache and wipe /build/target on every run); Dependabot keeps the pin current.
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.101.0-bookworm AS builder
 
 ARG APP_NAME=telegram-twitter-media-bot
 ARG TARGETARCH
